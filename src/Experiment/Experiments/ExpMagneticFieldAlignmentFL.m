@@ -15,6 +15,8 @@ classdef ExpMagneticFieldAlignmentFL < Experiment
         axesTypes
         axesLowerLimits
         axesUpperLimits
+        frequency = 2870;
+        amplitude = -40;
 
         scanValues
         scanAxis
@@ -106,6 +108,8 @@ classdef ExpMagneticFieldAlignmentFL < Experiment
                 scan_perm = 1:length(obj.scanValues);
             end
 
+            k = 0; %added by rotem 19.10.26
+
             for t = scan_perm
                 if obj.currIter <= size(obj.signal, 3) && ...
                         sum(obj.signal(:, t, obj.currIter)) ~= 0
@@ -113,6 +117,8 @@ classdef ExpMagneticFieldAlignmentFL < Experiment
                 end
                 success = false;
                 
+                k = k + 1; %added by rotem 19.10.26
+
                 for trial = 1 : 10
                     if obj.checkEmergencyStop()
                         return;

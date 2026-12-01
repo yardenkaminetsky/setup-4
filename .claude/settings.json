@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell($a=\"C:\\\\lab\\\\NV_LAB\\\\src\\\\Physical\\\\PiezoMirrors\"; $b=\"G:\\\\My Drive\\\\NV Lab\\\\Control code\\\\prod\\\\Physical\\\\PiezoMirrors\"; Get-ChildItem $a | ForEach-Object { $o=Join-Path $b $_.Name; if \\(Test-Path $o\\) { $same=\\(Get-FileHash $_.FullName\\).Hash -eq \\(Get-FileHash $o\\).Hash; \"{0,-25} same={1}\" -f $_.Name,$same } else { \"{0,-25} only in repo\" -f $_.Name } }; git -C C:\\\\lab\\\\NV_LAB log --oneline -3 -- src/Physical/PiezoMirrors; git -C C:\\\\lab\\\\NV_LAB status --short -- src/Physical/PiezoMirrors)",
+      "PowerShell(& \"C:\\\\Program Files\\\\MATLAB\\\\R2022b\\\\bin\\\\matlab.exe\" -batch \"cd\\('C:\\\\lab\\\\NV_LAB\\\\src\\\\Physical\\\\PiezoMirrors'\\); a = testPiezoMirrors; b = testPiezoMirrorGui; if ~\\(a && b\\), exit\\(1\\); end\")",
+      "PowerShell(& \"C:\\\\Program Files\\\\MATLAB\\\\R2022b\\\\bin\\\\matlab.exe\" -batch \"cd\\('C:\\\\lab\\\\NV_LAB\\\\src\\\\Physical\\\\PiezoMirrors'\\); try, b = testPiezoMirrorGui; catch e, disp\\(getReport\\(e,'extended','hyperlinks','off'\\)\\); b = false; end, if ~b, exit\\(1\\); end\" 2>&1)",
+      "PowerShell($out = \"C:\\\\Users\\\\owner\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\8eef5038b369db04\\\\329ad693-762c-4680-8076-8cb6977c1f8d\\\\scratchpad\\\\gui.png\"; & \"C:\\\\Program Files\\\\MATLAB\\\\R2022b\\\\bin\\\\matlab.exe\" -batch \"cd\\('C:\\\\lab\\\\NV_LAB\\\\src\\\\Physical\\\\PiezoMirrors'\\); t=tempname; mkdir\\(t\\); cfg.positionFile=fullfile\\(t,'p.json'\\); cfg.controllers={struct\\('nickname','green','serial','simGreen','dummy',true\\), struct\\('nickname','sted','serial','simSted','dummy',true\\)}; cfg.mirrors={struct\\('name','green1','group','green','controller','green','channels',[1 2]\\), struct\\('name','sted1','group','sted','controller','sted','channels',[1 2],'invert',[true false],'limits',[-500 500;-500 500]\\)}; g=PiezoMirrorGui\\(cfg,[],t\\); g.moveBy\\([120 -40]\\); pause\\(1.5\\); pause\\(1\\); exportapp\\(g.fig,'$out'\\); g.close\\(\\); PiezoMirrors.close\\(\\);\" 2>&1 | Select-Object -Last 3)"
+    ]
+  }
+}

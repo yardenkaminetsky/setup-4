@@ -86,7 +86,7 @@ check(st0(1) == 0 && st0(2) > 50 && st0(2) <= 100 + 1e-9 && isfinite(st0(3)), ..
     sprintf('round start drawn at position 0 in its own colour (brightness %.0f%% of the best, ring %.2f)', st0(2:3)));
 seq = [res.rounds.axis];
 check(strncmp(seq, repmat('xy', 1, 10), numel(seq)) && numel(seq) >= 2, sprintf('rounds alternate: %s', seq));
-check(contains(res.stopReason, 'within 10%'), sprintf('stops because both axes are close: %s', res.stopReason));
+check(contains(res.stopReason, 'within 5%'), sprintf('stops because both axes are close: %s', res.stopReason));
 check(norm(d1) < 6 && b1 > b0 && norm(p - c0) <= 1, sprintf(['peak: beam at the iris %.1f -> %.1f from the centre in %d rounds, ' ...
     'brightness %.2f -> %.2f, spot %.2f px from the camera centre'], norm(d0), norm(d1), numel(seq), b0, b1, norm(p - c0)));
 est = [res.rounds.moveEst]; made = [res.rounds.moveDone];

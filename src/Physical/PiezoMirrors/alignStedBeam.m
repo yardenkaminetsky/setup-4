@@ -40,11 +40,11 @@ function res = alignStedBeam(opts)
 %   6. brightness after the round
 %
 % When it stops: when in the last x round and the last y round the middle
-% was within 10% of the edge-to-edge distance from where the round started
-% (the move was small) - or after maxRounds (12). Why 10%: on 30 Nov 2026
-% the x rounds found the middle 35%, 26%, 17% and then ~7% away and gained
-% +25, +4, +2.3 and +0.3%; y was 13% away and gained +0.8%. So below ~10%
-% another round gains well under 1%. A round that makes the spot brighter
+% was within doneFrac = 5% of the edge-to-edge distance from where the round
+% started (the move was small) - or after maxRounds (20; 12 until 2 Dec 2026). (It was 10% until
+% 2 Dec 2026: on 30 Nov the x rounds found the middle 35%, 26%, 17% and then
+% ~7% away and gained +25, +4, +2.3 and +0.3%; y was 13% away and gained
+% +0.8%. The user set 5% on 2 Dec 2026.) A round that makes the spot brighter
 % by less than minGain (1%) counts as "not brighter" in the printout.
 %
 % STOP / Esc / closing the window: stops at once, the mirrors stay where
@@ -55,8 +55,8 @@ function res = alignStedBeam(opts)
 % spot first), round<k>.mat / .png, green_after.png, summary.txt.
 
 if nargin < 1 || isempty(opts), opts = struct(); end
-o = struct('ask', false, 'useFit', 'A', 'withB', false, 'scanFrac', 0, 'maxRounds', 12, ...
-    'minGain', 0.01, 'doneFrac', 0.1, 'plot', false, 'greenFirst', true, 'greenTol_px', 2, 'greenAfter', true);
+o = struct('ask', false, 'useFit', 'A', 'withB', false, 'scanFrac', 0, 'maxRounds', 20, ...
+    'minGain', 0.01, 'doneFrac', 0.05, 'plot', false, 'greenFirst', true, 'greenTol_px', 2, 'greenAfter', true);
 fn = fieldnames(opts);
 for k = 1:numel(fn), o.(fn{k}) = opts.(fn{k}); end
 res = sweepAxis('xy', o);

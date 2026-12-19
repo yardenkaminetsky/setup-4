@@ -36,9 +36,28 @@ classdef NewStripScanPlan
                 'At most 2,000,000 points per scan. Reduce ranges or increase steps.');
             plan.Shape = [plan.Counts(2) plan.Counts(1) plan.Counts(3)];
             plan.Mode = 'scan';
-            plan.Simulated = true;
+            if ~isfield(plan, 'Acquisition'); plan.Acquisition = 'Random'; end
+            if ~isfield(plan, 'Detector'); plan.Detector = 'SPCM1'; end
+            if ~isfield(plan, 'WindowUs'); plan.WindowUs = 50; end
+            if ~isfield(plan, 'GapUs'); plan.GapUs = 50; end
+            assert(any(strcmp(plan.Acquisition, {'Random','Naive (direct)'})), ...
+                'NewStripScan:Acquisition', 'Unknown intensity acquisition mode.');
+            assert(any(strcmp(plan.Detector, {'SPCM1','SPCM2','Both'})), ...
+                'NewStripScan:Detector', 'Select SPCM1, SPCM2 or Both.');
+            plan.ChannelNames = {plan.Detector};
+            if strcmp(plan.Detector, 'Both'); plan.ChannelNames = {'SPCM1','SPCM2'}; end
+            plan.ChannelCount = numel(plan.ChannelNames);
+            plan.Simulated = strcmp(plan.Acquisition, 'Random');
             plan.Units = 'um';
             plan.IntensityUnits = 'simulated a.u.';
+            plan.IntensityLabel = 'SIMULATED intensity (a.u.)';
+            if ~plan.Simulated
+                assert(any(strcmp(plan.Laser, {'Green','Red'})), ...
+                    'NewStripScan:Laser', 'Select Green or Red AOM.');
+                NewStripScanAcquisition.timing(plan); % Pure validation; no hardware access.
+                plan.IntensityUnits = 'kcps';
+                plan.IntensityLabel = 'MEASURED intensity (kcps)';
+            end
             plan.PositionToleranceUm = 0.0025; % Layer crosshair display only; never a motion-completion check.
             plan.MoveTimeoutSeconds = 60;
         end

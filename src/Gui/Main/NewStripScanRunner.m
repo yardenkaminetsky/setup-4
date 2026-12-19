@@ -3,11 +3,16 @@ classdef NewStripScanRunner < handle
     properties (SetAccess = private)
         Plan
         Data
+        Counts
+        IntegrationMs
+        Windows
         Measured = 0
         Status = 'Ready'
         Message = ''
         Position = [NaN NaN NaN]
         Running = false
+        LastError = []
+        ErrorReport = ''
     end
     properties
         Updated = []
@@ -16,6 +21,8 @@ classdef NewStripScanRunner < handle
     properties (Access = private)
         Motion
         Measure
+        Acquisition = []
+        AcquisitionStarted = false
         Timer = []
         State = 'move'
         Next = 1
@@ -31,9 +38,17 @@ classdef NewStripScanRunner < handle
     methods
         function obj = NewStripScanRunner(plan, motion, measure)
             obj.Plan = plan;
-            obj.Data = nan(plan.Shape);
+            obj.Data = nan([plan.Shape plan.ChannelCount]);
+            obj.Counts = nan([plan.Shape plan.ChannelCount]);
+            obj.IntegrationMs = nan(plan.Shape);
+            obj.Windows = nan(plan.Shape);
             obj.Motion = motion;
-            obj.Measure = measure;
+            if isstruct(measure)
+                obj.Acquisition = measure;
+                obj.Measure = measure.Measure;
+            else
+                obj.Measure = measure;
+            end
         end
 
         function started = start(obj, useTimer)
@@ -46,6 +61,13 @@ classdef NewStripScanRunner < handle
                 obj.Acquired = true;
                 obj.Running = true;
                 obj.Status = 'Scanning';
+                obj.InTick = true;
+                startup = onCleanup(@() obj.leaveTick());
+                if ~isempty(obj.Acquisition)
+                    obj.AcquisitionStarted = true; % Also clean a partially failed Begin.
+                    obj.Acquisition.Begin(obj.Plan);
+                end
+                if obj.StopRequested; return; end
                 obj.PhaseTime = tic;
                 if useTimer
                     obj.Timer = timer('Name', 'NV_LAB_newStripScanRunner', ...
@@ -56,7 +78,7 @@ classdef NewStripScanRunner < handle
                 end
                 started = true;
             catch err
-                obj.fail(err.message);
+                obj.fail(err);
             end
         end
 
@@ -110,13 +132,27 @@ classdef NewStripScanRunner < handle
                             return
                         end
                         context = struct('Plan', obj.Plan, 'PointNumber', obj.Next, ...
-                            'Subscripts', obj.Sub, 'IsStopped', @() obj.isStopped());
+                            'Subscripts', obj.Sub, 'IsStopped', @() obj.isStopped(), ...
+                            'Check', @() obj.Motion.Check(), ...
+                            'CheckPosition', @() obj.checkPointPosition());
                         value = obj.Measure(obj.Plan.IntegrationMs, obj.Position, context);
                         % Stop during acquisition must never schedule another point.
                         if obj.StopRequested; obj.finish('Stopped', obj.Message); return; end
                         obj.Motion.Check();
-                        validateattributes(value, {'numeric'}, {'real','finite','scalar'});
-                        obj.Data(obj.Linear) = value;
+                        indices = obj.Linear + (0:obj.Plan.ChannelCount-1)*obj.Plan.TotalPoints;
+                        if isstruct(value)
+                            validateattributes(value.Counts, {'numeric'}, ...
+                                {'real','finite','nonnegative','numel',obj.Plan.ChannelCount});
+                            validateattributes(value.IntegrationMs, {'numeric'}, {'real','finite','scalar','positive'});
+                            validateattributes(value.Windows, {'numeric'}, {'real','finite','scalar','positive','integer'});
+                            validateattributes(value.Kcps, {'numeric'}, {'real','finite','numel',obj.Plan.ChannelCount});
+                            obj.Counts(indices) = value.Counts;
+                            obj.IntegrationMs(obj.Linear) = value.IntegrationMs;
+                            obj.Windows(obj.Linear) = value.Windows;
+                            value = value.Kcps;
+                        end
+                        validateattributes(value, {'numeric'}, {'real','finite','numel',obj.Plan.ChannelCount});
+                        obj.Data(indices) = value;
                         obj.Measured = obj.Measured + 1;
                         obj.Next = obj.Next + 1;
                         obj.publish();
@@ -141,7 +177,7 @@ classdef NewStripScanRunner < handle
                 if obj.StopRequested || strcmp(err.identifier, 'NewStripScan:Stopped')
                     obj.stop();
                 else
-                    obj.fail(err.message);
+                    obj.fail(err);
                 end
             end
         end
@@ -154,6 +190,13 @@ classdef NewStripScanRunner < handle
             end
             obj.StopRequested = true; % Latch BEFORE any call which may dispatch GUI events.
             obj.Message = 'Stopped; measured data retained.';
+            if obj.AcquisitionStarted
+                try
+                    obj.Acquisition.Stop();
+                catch err
+                    obj.Message = [obj.Message ' Acquisition stop: ' err.message];
+                end
+            end
             try
                 obj.Motion.Stop();
             catch err
@@ -163,7 +206,19 @@ classdef NewStripScanRunner < handle
         end
 
         function fail(obj, message)
+            if isa(message, 'MException')
+                obj.LastError = message; % Keep the original stack, before cleanup can fail.
+                obj.ErrorReport = getReport(message, 'extended', 'hyperlinks', 'off');
+                message = message.message;
+            end
             obj.StopRequested = true;
+            if obj.AcquisitionStarted
+                try
+                    obj.Acquisition.Stop();
+                catch err
+                    message = [message ' Acquisition stop: ' err.message];
+                end
+            end
             if obj.Acquired
                 try
                     obj.Motion.Stop();
@@ -184,6 +239,12 @@ classdef NewStripScanRunner < handle
         end
     end
     methods (Access = private)
+        function checkPointPosition(obj)
+            state = obj.Motion.Read();
+            obj.Position = state.Position;
+            assert(~state.Moving && all(state.InPosition), 'NewStripScan:AcquisitionMotion', ...
+                'Controller lost In position during acquisition. Point discarded.');
+        end
         function checkArrivalTimeout(obj, state)
             % Bound repeated loss of In position without treating encoder noise
             % as movement. The settling allowance is separate from move timeout.
@@ -207,6 +268,15 @@ classdef NewStripScanRunner < handle
             obj.Status = status;
             obj.Message = message;
             obj.disposeTimer();
+            if obj.AcquisitionStarted
+                obj.AcquisitionStarted = false;
+                try
+                    obj.Acquisition.End();
+                catch err
+                    obj.Status = 'Failed';
+                    obj.Message = [obj.Message ' Acquisition cleanup: ' err.message];
+                end
+            end
             if obj.Acquired
                 obj.Acquired = false;
                 try

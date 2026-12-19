@@ -8,6 +8,7 @@ classdef NewStripScanResult < handle
         Data
         Layer = 1
         Run = []
+        Channel = 1
     end
     properties (Access = private)
         PlotHandle = []
@@ -36,14 +37,15 @@ classdef NewStripScanResult < handle
         MoveRun = []
         LastMeasured = 0
         Constructed = false
+        ChannelControl
     end
     methods
         function obj = NewStripScanResult(plan, applyRegion, visibility)
             if nargin < 3; visibility = 'on'; end
             obj.Plan = plan;
-            obj.Data = nan(plan.Shape);
+            obj.Data = nan([plan.Shape plan.ChannelCount]);
             obj.ApplyRegion = applyRegion;
-            windowName = ['new - Strip scan result ' datestr(now, 'HH:MM:SS.FFF') ' - SIMULATED intensity'];
+            windowName = ['new - Strip scan result ' datestr(now, 'HH:MM:SS.FFF') ' - ' plan.IntensityLabel];
             obj.Figure = figure('Name', windowName, ...
                 'NumberTitle', 'off', 'Tag', 'NV_LAB_newStripScanResult', ...
                 'Position', [220 100 1000 730], 'Color', get(groot, 'DefaultUicontrolBackgroundColor'), ...
@@ -97,10 +99,16 @@ classdef NewStripScanResult < handle
             end
             info = uipanel('Parent', header, 'Title', 'Scan', 'Position', [0.66 0.06 0.33 0.91]);
             obj.StopButton = uicontrol(stopStyle{:}, 'Parent', info, ...
-                'Units', 'normalized', 'Position', [0.04 0.56 0.92 0.35], 'String', 'Stop Scan', ...
+                'Units', 'normalized', 'Position', [0.04 0.69 0.92 0.23], 'String', 'Stop Scan', ...
                 'Callback', @(~,~) obj.stop());
+            choices = plan.ChannelNames;
+            if plan.ChannelCount == 2; choices{end+1} = 'Sum'; end
+            obj.ChannelControl = uicontrol(popupStyle{:}, 'Parent', info, ...
+                'Units', 'normalized', 'Position', [0.04 0.43 0.92 0.22], ...
+                'String', choices, 'Callback', @(~,~) obj.selectChannel(obj.ChannelControl.Value));
             uicontrol(textStyle{:}, 'Parent', info, 'Units', 'normalized', ...
-                'Position', [0.04 0.08 0.92 0.38], 'String', sprintf('SIMULATED intensity (a.u.)\nREAL stage motion | Integration %g ms', plan.IntegrationMs));
+                'Position', [0.04 0.02 0.92 0.38], 'String', sprintf('%s\nREAL motion | Integration %g ms', ...
+                plan.IntensityLabel, plan.IntegrationMs));
 
             plotContainer = uipanel('Parent', obj.Figure, 'BorderType', 'none', ...
                 'Position', [0.01 0.23 0.98 0.54]);
@@ -108,7 +116,7 @@ classdef NewStripScanResult < handle
             names = 'XYZ';
             x = plan.Vectors{plan.Axes(1)};
             if numel(plan.Axes) == 1
-                AxesHelper.fill(obj.Axes, obj.Data, 1, x, [], sprintf('%s (um)', names(plan.Axes(1))), 'SIMULATED intensity (a.u.)');
+                AxesHelper.fill(obj.Axes, obj.displayData(), 1, x, [], sprintf('%s (um)', names(plan.Axes(1))), plan.IntensityLabel);
                 obj.PlotHandle = findobj(obj.Axes, 'Type', 'line');
                 if isempty(obj.PlotHandle)
                     obj.PlotHandle = plot(obj.Axes, x, nan(size(x)), '-o');
@@ -127,12 +135,12 @@ classdef NewStripScanResult < handle
                 obj.PlotHandle.AlphaData = zeros(size(obj.Data(:,:,1)));
                 axis(obj.Axes, 'xy');
                 cb = colorbar(obj.Axes);
-                cb.Label.String = 'SIMULATED intensity (a.u.)';
+                cb.Label.String = plan.IntensityLabel;
             end
             % AxesHelper skips an entirely NaN array: set labels after its fill.
             xlabel(obj.Axes, sprintf('%s (um)', names(plan.Axes(1))));
             if numel(plan.Axes) == 1
-                ylabel(obj.Axes, 'SIMULATED intensity (a.u.)');
+                ylabel(obj.Axes, plan.IntensityLabel);
             else
                 ylabel(obj.Axes, sprintf('%s (um)', names(plan.Axes(2))));
             end
@@ -147,7 +155,7 @@ classdef NewStripScanResult < handle
             obj.Figure.WindowButtonDownFcn = @(~,~) obj.click();
             obj.Figure.WindowButtonUpFcn = @(~,~) obj.endRegion();
             obj.Figure.KeyPressFcn = @(~,event) obj.key(event);
-            obj.StatusLabel = obj.label([0.02 0.01 0.96 0.035], 'Ready - SIMULATED intensity; real stage motion');
+            obj.StatusLabel = obj.label([0.02 0.01 0.96 0.035], ['Ready - ' plan.IntensityLabel '; real stage motion']);
             obj.HoverLabel = obj.label([0.02 0.06 0.96 0.035], 'Hover over a point/pixel for coordinates and intensity');
             obj.PinLabel = obj.label([0.02 0.10 0.96 0.035], 'Marker: click to pin a point');
             obj.PositionLabel = obj.label([0.02 0.14 0.96 0.035], 'Stage: position not available');
@@ -181,15 +189,18 @@ classdef NewStripScanResult < handle
             if ~isgraphics(obj.Figure); return; end
             obj.Data = run.Data;
             setappdata(obj.Figure, 'ScanData', struct('Plan', obj.Plan, 'Intensity', obj.Data, ...
-                'Measured', run.Measured, 'Status', run.Status, 'Message', run.Message));
+                'Counts', run.Counts, 'IntegrationMs', run.IntegrationMs, 'Windows', run.Windows, ...
+                'ChannelNames', {obj.Plan.ChannelNames}, ...
+                'Measured', run.Measured, 'Status', run.Status, 'Message', run.Message, ...
+                'ErrorReport', run.ErrorReport));
             if obj.Follow.Value && run.Measured > obj.LastMeasured
                 [~, sub] = NewStripScanPlan.point(obj.Plan, run.Measured);
                 obj.Layer = sub(3);
                 obj.LayerSlider.Value = obj.Layer;
             end
             obj.LastMeasured = run.Measured;
-            obj.StatusLabel.String = sprintf('%s | %d / %d | SIMULATED intensity | %s', ...
-                run.Status, run.Measured, obj.Plan.TotalPoints, run.Message);
+            obj.StatusLabel.String = sprintf('%s | %d / %d | %s | %s', ...
+                run.Status, run.Measured, obj.Plan.TotalPoints, obj.Plan.IntensityLabel, run.Message);
             obj.StopButton.Enable = BooleanHelper.boolToOnOff(run.Running);
             obj.render();
         end
@@ -203,9 +214,18 @@ classdef NewStripScanResult < handle
 
         function [text, xyz, value] = inspectPoint(obj, xy)
             [xyz, ~, index] = NewStripScanPlan.nearest(obj.Plan, xy, obj.Layer);
-            value = obj.Data(index);
+            data = obj.displayData();
+            value = data(index);
             text = obj.pointText(xyz, value);
             obj.HoverLabel.String = ['Hover: ' text];
+        end
+
+        function selectChannel(obj, channel)
+            validateattributes(channel, {'numeric'}, {'scalar','integer','>=',1, ...
+                '<=',obj.Plan.ChannelCount + double(obj.Plan.ChannelCount == 2)});
+            obj.Channel = channel;
+            obj.ChannelControl.Value = channel;
+            obj.render();
         end
 
         function pinPoint(obj, xy)
@@ -248,10 +268,11 @@ classdef NewStripScanResult < handle
         end
 
         function render(obj)
+            displayed = obj.displayData();
             if numel(obj.Plan.Axes) == 1
-                obj.PlotHandle.YData = obj.Data(1,:,1);
+                obj.PlotHandle.YData = displayed(1,:,1);
             else
-                data = obj.Data(:,:,obj.Layer);
+                data = displayed(:,:,obj.Layer);
                 obj.PlotHandle.CData = data;
                 obj.PlotHandle.AlphaData = double(isfinite(data)); % unmeasured is transparent, never zero
             end
@@ -269,7 +290,8 @@ classdef NewStripScanResult < handle
             maps = ImageScanResult.COLORMAP_OPTIONS;
             colormap(obj.Axes, lower(maps{obj.Map.Value}));
             if obj.Auto.Value
-                values = obj.Data(isfinite(obj.Data));
+                displayed = obj.displayData();
+                values = displayed(isfinite(displayed));
                 limits = [0 1];
                 if ~isempty(values)
                     limits = [min(values) max(values)];
@@ -340,7 +362,8 @@ classdef NewStripScanResult < handle
             for k = 1:numel(obj.Plan.Axes)
                 a = obj.Plan.Axes(k); xyz(a) = obj.Plan.Vectors{a}(indices(k));
             end
-            value = obj.Data(sub(1), sub(2), sub(3));
+            data = obj.displayData();
+            value = data(sub(1), sub(2), sub(3));
             obj.PinLabel.String = ['Pinned: ' obj.pointText(xyz, value)];
             obj.Pin.XData = xyz(obj.Plan.Axes(1));
             if numel(obj.Plan.Axes) == 1
@@ -352,13 +375,23 @@ classdef NewStripScanResult < handle
             end
         end
 
-        function text = pointText(~, xyz, value)
+        function text = pointText(obj, xyz, value)
             if isnan(value)
                 intensity = 'unmeasured';
             else
-                intensity = sprintf('SIMULATED intensity = %.6g a.u.', value);
+                choices = obj.ChannelControl.String;
+                intensity = sprintf('%s | %s = %.6g %s', obj.Plan.IntensityLabel, ...
+                    choices{obj.Channel}, value, obj.Plan.IntensityUnits);
             end
             text = sprintf('X %.4f | Y %.4f | Z %.4f um | %s', xyz, intensity);
+        end
+
+        function data = displayData(obj)
+            if obj.Channel > obj.Plan.ChannelCount
+                data = sum(obj.Data, 4); % NaNs stay blank, including Sum.
+            else
+                data = obj.Data(:,:,:,obj.Channel);
+            end
         end
 
         function selectionRectangle(obj, from, to)

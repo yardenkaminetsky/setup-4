@@ -34,7 +34,7 @@ function motion = newStripScanStageInterface(parent)
         assert(~state.tiltCorrectionEnable, 'NewStripScan:Tilt', ...
             'Disable tilt correction for a scan in physical XYZ coordinates.');
         deviceId = state.id;
-        allowHaltRecovery = logical(state.forceStop);
+        allowHaltRecovery = state.forceStop; % stageProperties returns scalar logical flags.
         checkOtherActivity();
         validateBounds(plan);
         initial = read();
@@ -55,9 +55,11 @@ function motion = newStripScanStageInterface(parent)
                 v = plan.Vectors{a};
                 lines{a} = sprintf('%s: %.4f ... %.4f um', names(a), v(1), v(end));
             end
-            text = sprintf(['REAL stage movement; SIMULATED intensity only.\n\n%s\n\n' ...
+            label = plan.IntensityLabel;
+            if strcmp(plan.Mode, 'move'); label = 'Move only; no acquisition'; end
+            text = sprintf(['REAL stage movement; %s.\n\n%s\n\n' ...
                 '%d points. Integration time: %g ms. Settle: %g ms.\nReturn to centre: %s.'], ...
-                strjoin(lines, newline), plan.TotalPoints, plan.IntegrationMs, plan.SettleMs, ...
+                label, strjoin(lines, newline), plan.TotalPoints, plan.IntegrationMs, plan.SettleMs, ...
                 BooleanHelper.boolToOnOff(plan.ReturnToCentre));
             if strcmp(parent.Tag, 'NV_LAB_stripScanWindow')
                 answer = uiconfirm(parent, text, 'Confirm real stage movement', ...
@@ -230,6 +232,7 @@ function motion = newStripScanStageInterface(parent)
         warnings = warning('off', 'MATLAB:structOnObject');
         restore = onCleanup(@() warning(warnings));
         props = struct(stage); % read-only access, as in the existing SmarAct window
+        props = newStripScanStageFlags(props);
     end
 
     function lockMainGui()
@@ -237,9 +240,9 @@ function motion = newStripScanStageInterface(parent)
         for f = reshape(mains, 1, [])
             ui = findall(f, 'Type', 'uicontrol');
             for h = reshape(ui, 1, [])
-                text = h.String;
-                if iscell(text); text = strjoin(text, ' '); end
-                if ~isempty(strfind(lower(text), 'halt')); continue; end %#ok<STREMP>
+                % Unlabelled controls may return numeric [] for String.
+                % Only real text labels may be searched for a HALT button.
+                if newStripScanIsHaltLabel(h.String); continue; end
                 controls{end+1} = {h, h.Enable}; %#ok<AGROW>
                 h.Enable = 'off';
             end

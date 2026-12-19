@@ -2,9 +2,8 @@ function openStripScanWindow()
 %OPENSTRIPSCANWINDOW Strip scan window, opened by the "new" button together
 %   with the SmarAct MCS2 window (openNewScanWindow).
 %
-%   Point scans with REAL stage movement and SIMULATED intensity. The
-%   existing ClassMCS2.move path handles motion; no photon acquisition or
-%   gating is performed. Each scan has a separate persistent result window.
+%   Point scans with REAL stage movement and Random or Naive photon acquisition.
+%   The existing ClassMCS2.move path handles motion. Every run owns its result.
 %
 %   CENTRE (um): editable. "Get current centre" (ticked) makes the centre
 %     follow the position the SmarAct window last read (taken from that
@@ -64,7 +63,7 @@ function openStripScanWindow()
 
     % next to the SmarAct window if the screen is wide enough
     scr = get(groot, 'ScreenSize');
-    W = 820; H = 760;
+    W = 820; H = 820;
     if scr(3) >= 1060 + W
         figPos = [1060 80 W H];
     else
@@ -75,13 +74,13 @@ function openStripScanWindow()
     fig = uifigure('Name', 'new - Strip scan', 'Tag', WINDOW_TAG, ...
         'Position', figPos, 'Color', [0.97 0.97 0.98]);
     root = uigridlayout(fig, [8 1], ...
-        'RowHeight', {30, 66, 172, 24, 82, 40, '1x', 22}, ...
+        'RowHeight', {30, 66, 172, 24, 142, 40, '1x', 22}, ...
         'Padding', [12 10 12 10], 'RowSpacing', 8);
 
     % header
     hdr = uigridlayout(root, [1 2], 'ColumnWidth', {'fit', '1x'}, 'Padding', [0 0 0 0]);
     uilabel(hdr, 'Text', 'Strip scan', 'FontSize', 18, 'FontWeight', 'bold');
-    uilabel(hdr, 'Text', 'REAL stage motion | SIMULATED intensity', ...
+    lblMode = uilabel(hdr, 'Text', 'REAL stage motion | SIMULATED intensity', ...
         'FontSize', 12, 'FontColor', C_GREY, 'HorizontalAlignment', 'right');
 
     % centre
@@ -156,13 +155,13 @@ function openStripScanWindow()
     % options
     pnlO = uipanel(root, 'Title', 'Options', 'FontWeight', 'bold', 'FontSize', 13, ...
         'BackgroundColor', 'white');
-    gO = uigridlayout(pnlO, [2 6], 'RowHeight', {24, 24}, ...
+    gO = uigridlayout(pnlO, [4 6], 'RowHeight', {24, 24, 24, 24}, ...
         'ColumnWidth', {'fit', 80, 'fit', 80, 'fit', '1x'}, ...
         'Padding', [10 6 10 6], 'ColumnSpacing', 8, 'RowSpacing', 6, 'BackgroundColor', 'white');
     uilabel(gO, 'Text', 'Integration time (ms)', 'FontSize', 12);
     edtIntegration = uieditfield(gO, 'numeric', 'Value', 10, 'ValueDisplayFormat', '%g', ...
         'Limits', [0 Inf], 'LowerLimitInclusive', 'off', 'FontSize', 13, ...
-        'Tooltip', 'Photon acquisition duration per point, passed to the measurement callback (currently simulated)', ...
+        'Tooltip', 'Total photon counting ON time per point; OFF gaps and stage settling are separate', ...
         'ValueChangedFcn', @(~,~) updateAll());
     uilabel(gO, 'Text', 'Settle (ms)', 'FontSize', 12);
     edtSettle = uieditfield(gO, 'numeric', 'Value', 5, 'ValueDisplayFormat', '%g', ...
@@ -170,22 +169,41 @@ function openStripScanWindow()
         'Tooltip', 'Separate settling delay after movement completes, before measuring', ...
         'ValueChangedFcn', @(~,~) updateAll());
     uilabel(gO, 'Text', 'Laser', 'FontSize', 12);
-    ddLaser = uidropdown(gO, 'Items', {'Green', 'STED'}, 'Value', 'Green', 'FontSize', 12, ...
-        'Enable', 'off', 'Tooltip', 'Reserved for future acquisition; simulated measurement does not control lasers');
+    ddLaser = uidropdown(gO, 'Items', {'Green', 'Red'}, 'Value', 'Green', 'FontSize', 12, ...
+        'Tooltip', 'Green = greenLaser; Red = configured STEDLaser fast switch', ...
+        'ValueChangedFcn', @(~,~) updateAll());
+    uilabel(gO, 'Text', 'Intensity acquisition', 'FontSize', 12);
+    ddAcquisition = uidropdown(gO, 'Items', {'Random','Naive (direct)'}, ...
+        'Value', 'Random', 'FontSize', 12, 'ValueChangedFcn', @(~,~) updateAll());
+    ddAcquisition.Layout.Column = [2 4]; ddAcquisition.Layout.Row = 2;
+    h = uilabel(gO, 'Text', 'Detector', 'FontSize', 12);
+    h.Layout.Column = 5; h.Layout.Row = 2;
+    ddDetector = uidropdown(gO, 'Items', {'SPCM1','SPCM2','Both'}, ...
+        'Value', 'SPCM1', 'FontSize', 12, 'ValueChangedFcn', @(~,~) updateAll());
+    ddDetector.Layout.Column = 6; ddDetector.Layout.Row = 2;
+    uilabel(gO, 'Text', 'Counting window (us)', 'FontSize', 12);
+    edtWindow = uieditfield(gO, 'numeric', 'Value', 50, 'Limits', [1 Inf], ...
+        'FontSize', 13, 'ValueChangedFcn', @(~,~) updateAll());
+    uilabel(gO, 'Text', 'OFF gap (us)', 'FontSize', 12);
+    edtGap = uieditfield(gO, 'numeric', 'Value', 50, 'Limits', [1 Inf], ...
+        'FontSize', 13, 'ValueChangedFcn', @(~,~) updateAll());
+    h = uilabel(gO, 'Text', 'AOM + counting gate OFF', 'FontSize', 11, 'FontColor', C_GREY);
+    h.Layout.Column = [5 6];
 
     chkBF = uicheckbox(gO, 'Text', 'Back and forth', 'Value', false, 'FontSize', 12, ...
         'Tooltip', 'Unticked: every strip runs in the same direction', ...
         'ValueChangedFcn', @(~,~) updateAll());
     chkBF.Layout.Column = [1 2];
+    chkBF.Layout.Row = 4;
     chkRet = uicheckbox(gO, 'Text', 'Return to centre when done', 'Value', true, 'FontSize', 12);
-    chkRet.Layout.Row = 2; chkRet.Layout.Column = [3 6];
+    chkRet.Layout.Row = 4; chkRet.Layout.Column = [3 6];
 
     % buttons
     gB = uigridlayout(root, [1 3], 'ColumnWidth', {130, 130, '1x'}, 'Padding', [0 0 0 0], ...
         'ColumnSpacing', 10);
     btnStart = uibutton(gB, 'Text', 'Scan', 'FontSize', 16, 'FontWeight', 'bold', ...
         'FontColor', 'white', 'BackgroundColor', C_OFF, 'Enable', 'off', ...
-        'Tooltip', 'REAL stage movement; SIMULATED intensity in a new result window', ...
+        'Tooltip', 'REAL stage movement; selected acquisition in a new result window', ...
         'ButtonPushedFcn', @(~,~) startScan());
     btnStop = uibutton(gB, 'Text', 'Stop', 'FontSize', 16, 'FontWeight', 'bold', ...
         'FontColor', 'white', 'BackgroundColor', C_OFF, 'Enable', 'off', ...
@@ -344,9 +362,13 @@ function openStripScanWindow()
 
     % =================== state of the form ===================
     function updateAll()
-        if ~isvalid(fig)
-            return
-        end
+        if ~isvalid(fig); return; end
+        direct = strcmp(ddAcquisition.Value, 'Naive (direct)');
+        ddLaser.Enable = ternary(direct, 'on', 'off');
+        edtWindow.Enable = ternary(direct, 'on', 'off');
+        edtGap.Enable = ternary(direct, 'on', 'off');
+        lblMode.Text = ternary(direct, 'REAL motion | MEASURED intensity (kcps)', ...
+            'REAL motion | SIMULATED intensity');
         centre = [edtC.Value];
         [negLim, posLim, limOk] = getLimits();
         nOn = nnz(order);
@@ -402,11 +424,15 @@ function openStripScanWindow()
             end
             perStrip = ternary(chkBF.Value, STRIP_S_BF, STRIP_S_SAME);
             tSec = nPix * (edtSettle.Value + MOVE_MS) / 1000 + nStrips * perStrip;
+            if direct
+                gates = ceil(edtIntegration.Value*1000/edtWindow.Value);
+                tSec = tSec + nPix*(edtIntegration.Value+gates*edtGap.Value/1000)/1000;
+            end
             lblSum.Text = sprintf('%s · about %s', head, fmtDuration(tSec));
             lblSum.FontColor = C_TEXT;
             lblSum.Tooltip = sprintf(['Motion/settling estimate: per pixel settle + %d ms (move), ', ...
-                'per strip %.1f s. Simulated measurement returns immediately; ', ...
-                'integration time is passed to acquisition, not used as an idle delay.'], MOVE_MS, perStrip);
+                'per strip %.1f s. Naive adds ON time and OFF gaps; USB/arming overhead is additional. ', ...
+                'Random returns immediately. Integration is never an idle delay.'], MOVE_MS, perStrip);
         end
 
         % messages
@@ -457,9 +483,17 @@ function openStripScanWindow()
             config = struct('Centre', centre, 'Order', order, 'Vectors', {vectors}, ...
                 'IntegrationMs', edtIntegration.Value, 'SettleMs', edtSettle.Value, ...
                 'BackAndForth', chkBF.Value, 'ReturnToCentre', chkRet.Value, 'Laser', ddLaser.Value);
+            config.Acquisition = ddAcquisition.Value;
+            config.Detector = ddDetector.Value;
+            config.WindowUs = edtWindow.Value;
+            config.GapUs = edtGap.Value;
             plan = NewStripScanPlan.build(config);
             measure = getappdata(fig, 'MeasurementFcn');
             assert(isa(measure, 'function_handle'), 'MeasurementFcn must be a function handle.');
+            if ~plan.Simulated
+                acquisition = NewStripScanAcquisition();
+                measure = acquisition.interface();
+            end
             scanRun = NewStripScanRunner(plan, newStripScanStageInterface(fig), measure);
             result = NewStripScanResult(plan, @newStripScanApplyRegion, 'off');
             scanRun.Updated = @(r) scanUpdated(r, result);
@@ -468,7 +502,7 @@ function openStripScanWindow()
             if scanRun.start()
                 result.attach(scanRun);
                 result.Figure.Visible = 'on';
-                lblStatus.Text = 'Scanning: REAL motion / SIMULATED intensity';
+                lblStatus.Text = ['Scanning: REAL motion / ' plan.IntensityLabel];
             elseif strcmp(scanRun.Status, 'Failed')
                 result.attach(scanRun);
                 result.Figure.Visible = 'on';
@@ -479,7 +513,7 @@ function openStripScanWindow()
         catch err
             if isRunning(); scanRun.stop(); end
             if ~isempty(result) && isvalid(result); delete(result); end
-            if isvalid(fig); lblStatus.Text = err.message; end
+            reportScanError(err);
         end
     end
 
@@ -495,7 +529,8 @@ function openStripScanWindow()
     function scanUpdated(run, result)
         if isvalid(result); result.sync(run); end
         if isvalid(fig)
-            lblStatus.Text = sprintf('%s: %d / %d (SIMULATED)', run.Status, run.Measured, run.Plan.TotalPoints);
+            lblStatus.Text = sprintf('%s: %d / %d | %s', run.Status, run.Measured, ...
+                run.Plan.TotalPoints, run.Plan.IntensityLabel);
         end
     end
 
@@ -503,7 +538,24 @@ function openStripScanWindow()
         scanUpdated(run, result);
         if isvalid(fig)
             lblStatus.Text = [run.Status ': ' run.Message];
+            if ~isempty(run.LastError); reportScanError(run.LastError); end
             updateAll();
+        end
+    end
+
+    function reportScanError(err)
+        % Record the caught exception itself; lasterror may already refer to
+        % a later timer/graphics cleanup error by the time it is inspected.
+        report = getReport(err, 'extended', 'hyperlinks', 'off');
+        fprintf(2, 'new Strip scan failed:\n%s\n', report);
+        if ~isvalid(fig); return; end
+        setappdata(fig, 'LastScanError', err);
+        setappdata(fig, 'LastScanErrorReport', report);
+        lblStatus.Text = err.message;
+        lblStatus.Tooltip = report;
+        if ~isempty(err.stack)
+            origin = err.stack(1);
+            lblStatus.Text = sprintf('%s [%s:%d]', err.message, origin.name, origin.line);
         end
     end
 

@@ -1,24 +1,35 @@
-function io = newStripScanPhotonInterface()
+function io = newStripScanPhotonInterface(resources)
 % Adapter to ALREADY registered ESR hardware. No constructors/IO until Begin.
 % No legacy acquisition/reset/checkOverflows routines are used: their shared
 % tasks and warning-only overflow handling cannot own a new finite pixel.
+% Optional resources inject test doubles; the application uses the registry.
+    if nargin < 1; resources = []; end
     pg = []; ps = []; spcm = []; tt = []; counter = [];
     snapshot = []; saved = struct(); oldTrigger = []; oldMode = [];
     tasks = {}; group = []; controls = {};
     touched = false; enableTouched = false; settingsTouched = false;
     safeProgram = false;
     channels = {}; marker = []; markerEnd = []; expected = 0;
+    programValid = false; cachedWidths = []; cachedGap = []; cachedLaser = '';
+    loadedSequence = [];
+    countersSize = 0;
+    statistics = struct('Uploads',0,'Reuses',0,'CounterGroups',0,'Batches',0);
     io = struct('Begin', @begin, 'Enable', @enable, 'Check', @check, ...
         'Arm', @arm, 'Start', @startPulse, 'Finished', @finished, ...
         'Ready', @ready, 'Read', @read, 'Off', @off, 'CloseBatch', @closeBatch, ...
+        'CompleteBatch', @completeBatch, 'Statistics', @statisticsSnapshot, ...
         'Fence', @fence, 'FenceReady', @fenceReady, 'Overflows', @overflows, 'End', @release);
 
     function begin(plan)
-        pg = getObjByName(PulseGenerator.NAME);
-        spcm = getObjByName(Spcm.NAME);
-        assert(isa(pg, 'PulseStreamerNewClass'), 'NewStripScan:PulseStreamer', ...
+        if isempty(resources)
+            pg = getObjByName(PulseGenerator.NAME);
+            spcm = getObjByName(Spcm.NAME);
+        else
+            pg = resources.PG; spcm = resources.SPCM;
+        end
+        assert(~isempty(resources) || isa(pg, 'PulseStreamerNewClass'), 'NewStripScan:PulseStreamer', ...
             'Naive acquisition requires the connected PulseStreamerNewClass used by ESR.');
-        assert(isa(spcm, 'SpcmTimeTaggerControlledNiDaqEnabled'), 'NewStripScan:SPCM', ...
+        assert(~isempty(resources) || isa(spcm, 'SpcmTimeTaggerControlledNiDaqEnabled'), 'NewStripScan:SPCM', ...
             'Naive acquisition requires the existing Time Tagger / NI-DAQ SPCM backend.');
         snapshot = propertiesOf(spcm);
         assert(~spcm.bUseAltCounter, 'NewStripScan:Detector', ...
@@ -40,13 +51,18 @@ function io = newStripScanPhotonInterface()
         end
         marker = snapshot.timeTaggerPGChannelName;
         markerEnd = tt.getInvertedChannel(marker);
-        assert(markerEnd ~= TimeTaggerWrapper.CHANNEL_UNUSED, ...
+        if isempty(resources)
+            unused = TimeTaggerWrapper.CHANNEL_UNUSED;
+        else
+            unused = resources.UnusedChannel;
+        end
+        assert(markerEnd ~= unused, ...
             'NewStripScan:Marker', 'The configured Pulse Streamer marker has no falling edge.');
         oldTrigger = ps.triggerStart; oldMode = ps.triggerMode;
         fields = {'sequence','userSequence','delayFixed','delayFixedSequence', ...
             'delayFixedSequenceMap','repeats','fixDelays','sequencePeriodMultiple'};
         for k = 1:numel(fields); saved.(fields{k}) = pg.(fields{k}); end
-        counter = getObjByName(SpcmCounter.NAME);
+        if isempty(resources); counter = getObjByName(SpcmCounter.NAME); end
         stack = dbstack;
         assert((isempty(counter) || ~counter.isRunning) && ...
             ~any(strcmp({stack.name}, 'SpcmCounter.run')), 'NewStripScan:Busy', ...
@@ -59,7 +75,9 @@ function io = newStripScanPhotonInterface()
         ps.constant(OutputState(0,0,0));
         pg.onChannelsBinary = 0;
         settingsTouched = true;
-        ps.setTrigger(PSTriggerStart.Software, PSTriggerMode.Single);
+        % Normal rearms automatically, but SOFTWARE still needs one explicit
+        % startNow per point. It never starts a second pixel on its own.
+        ps.setTrigger(PSTriggerStart.Software, PSTriggerMode.Normal);
         check();
     end
     function enable(tf)
@@ -67,33 +85,55 @@ function io = newStripScanPhotonInterface()
         spcm.setSPCMEnable(tf);
     end
     function check()
-        assert(isequal(pg, getObjByName(PulseGenerator.NAME)) && ...
-            isequal(spcm, getObjByName(Spcm.NAME)), 'NewStripScan:Disconnected', ...
+        assert(~isempty(resources) || (isequal(pg, getObjByName(PulseGenerator.NAME)) && ...
+            isequal(spcm, getObjByName(Spcm.NAME))), 'NewStripScan:Disconnected', ...
             'Acquisition hardware was disconnected or replaced.');
         assert(isempty(counter) || ~counter.isRunning, 'NewStripScan:Busy', ...
             'Live counter resumed during scan. Point discarded.');
         assert(~spcm.bUseAltCounter, 'NewStripScan:Detector', 'Detector configuration changed during scan.');
-        assert(ps.triggerStart == PSTriggerStart.Software && ps.triggerMode == PSTriggerMode.Single, ...
+        assert(ps.triggerStart == PSTriggerStart.Software && ps.triggerMode == PSTriggerMode.Normal, ...
             'NewStripScan:Trigger', 'Pulse Streamer trigger configuration changed during scan.');
+        if programValid
+            assert(isscalar(pg.sequence) && pg.sequence == loadedSequence && pg.repeats == 1, ...
+                'NewStripScan:Program', 'Pulse program changed during scan.');
+        end
     end
     function arm(widths, gap, plan, context)
-        closeBatch();
         expected = numel(widths);
-        sequence = newStripScanPulseSequence(widths, gap, plan.Laser, pg, @keepGoing);
         keepGoing();
-        pg.setSequence(sequence);
-        pg.repeats = 1;
-        % Finite delays already compensated by the helper, using configured
-        % channel delays. Public sendToHardware avoids the blocking pg.run().
-        pg.sendToHardware(); % Software-triggered: upload does NOT start it.
-        keepGoing();
-        group = tt.createMeasurement('SynchronizedMeasurements');
-        proxy = group.getTagger();
-        for k = 1:numel(channels)
-            tasks{k} = tt.createMeasurement('CountBetweenMarkers', ...
-                proxy, channels{k}, marker, markerEnd, expected);
+        if programValid && isequal(widths,cachedWidths) && gap == cachedGap && strcmp(plan.Laser,cachedLaser)
+            statistics.Reuses = statistics.Reuses+1;
+        else
+            sequence = newStripScanPulseSequence(widths, gap, plan.Laser, pg, @keepGoing);
+            keepGoing();
+            pg.setSequence(sequence);
+            pg.repeats = 1;
+            % Finite delays are already compensated. The existing uploader
+            % programs an ALL-OFF final state and never starts Software mode.
+            pg.sendToHardware();
+            loadedSequence = pg.sequence;
+            cachedWidths = widths; cachedGap = gap; cachedLaser = plan.Laser;
+            programValid = true;
+            statistics.Uploads = statistics.Uploads+1;
         end
-        group.stop(); group.clear(); group.start();
+        keepGoing();
+        if isempty(group) || countersSize ~= expected
+            closeBatch();
+            group = tt.createMeasurement('SynchronizedMeasurements');
+            proxy = group.getTagger();
+            for k = 1:numel(channels)
+                tasks{k} = tt.createMeasurement('CountBetweenMarkers', ...
+                    proxy, channels{k}, marker, markerEnd, expected);
+            end
+            countersSize = expected;
+            statistics.CounterGroups = statistics.CounterGroups+1;
+        end
+        % Synchronized children start disabled; completed finite counters stop
+        % themselves when full. No extra stop/synchronization is needed here.
+        % Reset counts AND marker index before restarting. The arm fence still
+        % excludes old tags before the next Pulse Streamer trigger.
+        group.clear(); group.start();
+        statistics.Batches = statistics.Batches+1;
         function keepGoing()
             drawnow;
             assert(~context.IsStopped(), 'NewStripScan:Stopped', 'Photon acquisition stopped.');
@@ -135,9 +175,18 @@ function io = newStripScanPhotonInterface()
     end
     function off()
         if touched
+            programValid = false; % constant() may discard the reusable stream.
             ps.constant(OutputState(0,0,0));
             pg.onChannelsBinary = 0;
         end
+    end
+    function completeBatch()
+        % Each CountBetweenMarkers stops automatically when its vector fills.
+        % Keep its completed buffer intact until the next explicit clear/start.
+        assert(ready(), 'NewStripScan:Incomplete', 'Cannot complete an unfinished counting batch.');
+    end
+    function value = statisticsSnapshot()
+        value = statistics;
     end
     function closeBatch()
         failures = {};
@@ -164,6 +213,7 @@ function io = newStripScanPhotonInterface()
             end
         end
         group = [];
+        countersSize = 0;
         assert(isempty(failures), 'NewStripScan:Cleanup', '%s', strjoin(failures, '; '));
     end
     function release()
@@ -183,6 +233,7 @@ function io = newStripScanPhotonInterface()
         controls = {};
         touched = false;
         settingsTouched = false;
+        programValid = false;
         assert(isempty(failures), 'NewStripScan:Cleanup', '%s', strjoin(failures, '; '));
     end
     function disable()

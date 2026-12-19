@@ -13,6 +13,8 @@ classdef NewStripScanRunner < handle
         Running = false
         LastError = []
         ErrorReport = ''
+        Timing = struct('Points',0,'TotalMs',0,'PeriodMs',0,'PublishMs',0, ...
+            'MoveMs',0,'PrepareMs',0,'AcquisitionMs',0,'Last',[])
     end
     properties
         Updated = []
@@ -34,6 +36,10 @@ classdef NewStripScanRunner < handle
         InTick = false
         StopRequested = false
         Acquired = false
+        PointTime
+        LastMoveMs = 0
+        LastPrepareMs = 0
+        LastPointTime = []
     end
     methods
         function obj = NewStripScanRunner(plan, motion, measure)
@@ -71,8 +77,8 @@ classdef NewStripScanRunner < handle
                 obj.PhaseTime = tic;
                 if useTimer
                     obj.Timer = timer('Name', 'NV_LAB_newStripScanRunner', ...
-                        'ExecutionMode', 'fixedSpacing', 'Period', 0.03, 'BusyMode', 'drop', ...
-                        'TimerFcn', @(~,~) obj.advance(), ...
+                        'ExecutionMode', 'fixedSpacing', 'Period', 0.005, 'BusyMode', 'drop', ...
+                        'TimerFcn', @(~,~) obj.advance(true), ...
                         'ErrorFcn', @(~,~) obj.fail('Scan timer failed.'));
                     start(obj.Timer);
                 end
@@ -82,93 +88,145 @@ classdef NewStripScanRunner < handle
             end
         end
 
-        function advance(obj)
+        function advance(obj, drainReady)
+            % Manual stepping retains one phase per call for diagnostics.
+            % The real timer drains ready phases without extra timer delays.
+            if nargin < 2; drainReady = false; end
             if ~obj.Running || obj.InTick; return; end
             obj.InTick = true;
             cleanup = onCleanup(@() obj.leaveTick());
             try
                 obj.Motion.Check();
                 if obj.StopRequested; obj.finish('Stopped', obj.Message); return; end
-                switch obj.State
-                    case 'move'
-                        [obj.Target, obj.Sub, obj.Linear] = NewStripScanPlan.point(obj.Plan, obj.Next);
-                        obj.MoveTime = tic;
-                        obj.Motion.Move(obj.Target); % Existing move path waits and pumps GUI events.
-                        obj.State = 'wait';
-                    case {'wait', 'returnWait'}
-                        state = obj.Motion.Read();
-                        obj.Position = state.Position;
-                        if ~state.Moving && all(state.InPosition)
-                            if strcmp(obj.State, 'returnWait')
-                                obj.finish('Completed', 'Scan complete; returned to centre.');
-                            elseif isempty(obj.Measure)
-                                obj.finish('Completed', 'Move complete.');
-                            else
-                                obj.PhaseTime = tic;
-                                obj.State = 'settle';
+                readyState = [];
+                while obj.Running && ~obj.StopRequested
+                    proceed = false;
+                    switch obj.State
+                        case 'move'
+                            obj.PointTime = tic;
+                            [obj.Target, obj.Sub, obj.Linear] = NewStripScanPlan.point(obj.Plan, obj.Next);
+                            obj.LastPrepareMs = 0;
+                            if ~isempty(obj.Acquisition) && isfield(obj.Acquisition,'Prepare')
+                                obj.Acquisition.Prepare(obj.Plan.IntegrationMs, obj.pointContext());
+                                obj.LastPrepareMs = toc(obj.PointTime)*1000;
+                                obj.Motion.Check();
+                                if obj.StopRequested; return; end
                             end
-                        else
-                            obj.checkArrivalTimeout(state);
-                        end
-                        obj.publish();
-                    case 'settle'
-                        % Settling is separate from the acquisition integration time.
-                        state = obj.Motion.Read();
-                        obj.Position = state.Position;
-                        if state.Moving || ~all(state.InPosition)
-                            obj.State = 'wait'; % Wait for the controller, then restart the full settling delay.
-                            obj.checkArrivalTimeout(state);
-                            return
-                        end
-                        if toc(obj.PhaseTime) >= obj.Plan.SettleMs / 1000
-                            obj.State = 'measure';
-                        end
-                    case 'measure'
-                        state = obj.Motion.Read();
-                        obj.Position = state.Position;
-                        if state.Moving || ~all(state.InPosition)
+                            obj.MoveTime = tic;
+                            obj.Motion.Move(obj.Target); % Existing move path waits and pumps GUI events.
+                            obj.LastMoveMs = toc(obj.MoveTime)*1000;
                             obj.State = 'wait';
-                            obj.checkArrivalTimeout(state);
-                            return
-                        end
-                        context = struct('Plan', obj.Plan, 'PointNumber', obj.Next, ...
-                            'Subscripts', obj.Sub, 'IsStopped', @() obj.isStopped(), ...
-                            'Check', @() obj.Motion.Check(), ...
-                            'CheckPosition', @() obj.checkPointPosition());
-                        value = obj.Measure(obj.Plan.IntegrationMs, obj.Position, context);
-                        % Stop during acquisition must never schedule another point.
-                        if obj.StopRequested; obj.finish('Stopped', obj.Message); return; end
-                        obj.Motion.Check();
-                        indices = obj.Linear + (0:obj.Plan.ChannelCount-1)*obj.Plan.TotalPoints;
-                        if isstruct(value)
-                            validateattributes(value.Counts, {'numeric'}, ...
-                                {'real','finite','nonnegative','numel',obj.Plan.ChannelCount});
-                            validateattributes(value.IntegrationMs, {'numeric'}, {'real','finite','scalar','positive'});
-                            validateattributes(value.Windows, {'numeric'}, {'real','finite','scalar','positive','integer'});
-                            validateattributes(value.Kcps, {'numeric'}, {'real','finite','numel',obj.Plan.ChannelCount});
-                            obj.Counts(indices) = value.Counts;
-                            obj.IntegrationMs(obj.Linear) = value.IntegrationMs;
-                            obj.Windows(obj.Linear) = value.Windows;
-                            value = value.Kcps;
-                        end
-                        validateattributes(value, {'numeric'}, {'real','finite','numel',obj.Plan.ChannelCount});
-                        obj.Data(indices) = value;
-                        obj.Measured = obj.Measured + 1;
-                        obj.Next = obj.Next + 1;
-                        obj.publish();
-                        if obj.StopRequested; obj.finish('Stopped', obj.Message); return; end
-                        if obj.Next > obj.Plan.TotalPoints
-                            if obj.Plan.ReturnToCentre
-                                obj.Target = obj.Plan.Centre;
-                                obj.MoveTime = tic;
-                                obj.Motion.Move(obj.Target);
-                                obj.State = 'returnWait';
+                            proceed = true;
+                        case {'wait', 'returnWait'}
+                            state = obj.readState();
+                            obj.Position = state.Position;
+                            if ~state.Moving && all(state.InPosition)
+                                if strcmp(obj.State, 'returnWait')
+                                    if isfield(obj.Motion,'State')
+                                        state = obj.Motion.Read(); obj.Position = state.Position;
+                                    end
+                                    obj.finish('Completed', 'Scan complete; returned to centre.');
+                                elseif isempty(obj.Measure)
+                                    if isfield(obj.Motion,'State')
+                                        state = obj.Motion.Read(); obj.Position = state.Position;
+                                    end
+                                    obj.finish('Completed', 'Move complete.');
+                                else
+                                    obj.PhaseTime = tic;
+                                    obj.State = 'settle';
+                                    proceed = true;
+                                end
                             else
-                                obj.finish('Completed', 'Scan complete.');
+                                obj.checkArrivalTimeout(state);
                             end
-                        else
-                            obj.State = 'move';
-                        end
+                            obj.publish();
+                        case 'settle'
+                            % Settling is separate from the acquisition integration time.
+                            if drainReady && toc(obj.PhaseTime) < obj.Plan.SettleMs/1000; return; end
+                            state = obj.Motion.Read();
+                            obj.Position = state.Position;
+                            if state.Moving || ~all(state.InPosition)
+                                obj.State = 'wait'; % Wait for the controller, then restart the full settling delay.
+                                obj.checkArrivalTimeout(state);
+                                return
+                            end
+                            if toc(obj.PhaseTime) >= obj.Plan.SettleMs / 1000
+                                obj.State = 'measure';
+                                readyState = state;
+                                proceed = true;
+                            end
+                        case 'measure'
+                            if drainReady && ~isempty(readyState)
+                                state = readyState; % Same callback, no duplicate hardware snapshot.
+                            else
+                                state = obj.Motion.Read();
+                            end
+                            obj.Position = state.Position;
+                            if state.Moving || ~all(state.InPosition)
+                                obj.State = 'wait';
+                                obj.checkArrivalTimeout(state);
+                                return
+                            end
+                            context = obj.pointContext();
+                            acquisitionTime = tic;
+                            value = obj.Measure(obj.Plan.IntegrationMs, obj.Position, context);
+                            acquisitionMs = toc(acquisitionTime)*1000;
+                            % Stop during acquisition must never schedule another point.
+                            if obj.StopRequested; obj.finish('Stopped', obj.Message); return; end
+                            obj.Motion.Check();
+                            indices = obj.Linear + (0:obj.Plan.ChannelCount-1)*obj.Plan.TotalPoints;
+                            if isstruct(value)
+                                validateattributes(value.Counts, {'numeric'}, ...
+                                    {'real','finite','nonnegative','numel',obj.Plan.ChannelCount});
+                                validateattributes(value.IntegrationMs, {'numeric'}, {'real','finite','scalar','positive'});
+                                validateattributes(value.Windows, {'numeric'}, {'real','finite','scalar','positive','integer'});
+                                validateattributes(value.Kcps, {'numeric'}, {'real','finite','numel',obj.Plan.ChannelCount});
+                                obj.Counts(indices) = value.Counts;
+                                obj.IntegrationMs(obj.Linear) = value.IntegrationMs;
+                                obj.Windows(obj.Linear) = value.Windows;
+                                value = value.Kcps;
+                            end
+                            validateattributes(value, {'numeric'}, {'real','finite','numel',obj.Plan.ChannelCount});
+                            obj.Data(indices) = value;
+                            obj.Measured = obj.Measured + 1;
+                            obj.Next = obj.Next + 1;
+                            obj.Timing.Points = obj.Measured;
+                            obj.Timing.MoveMs = obj.Timing.MoveMs + obj.LastMoveMs;
+                            obj.Timing.PrepareMs = obj.Timing.PrepareMs + obj.LastPrepareMs;
+                            obj.Timing.AcquisitionMs = obj.Timing.AcquisitionMs + acquisitionMs;
+                            lastTiming = struct('MoveMs',obj.LastMoveMs,'PrepareMs',obj.LastPrepareMs,'AcquisitionMs',acquisitionMs, ...
+                                'TotalMs',toc(obj.PointTime)*1000);
+                            lastTiming.ReadyMs = max(0,lastTiming.TotalMs-obj.LastPrepareMs-obj.LastMoveMs-acquisitionMs);
+                            lastTiming.PeriodMs = lastTiming.TotalMs;
+                            if ~isempty(obj.LastPointTime); lastTiming.PeriodMs = toc(obj.LastPointTime)*1000; end
+                            obj.LastPointTime = tic;
+                            if ~isempty(obj.Acquisition) && isfield(obj.Acquisition,'Timing')
+                                lastTiming.Acquisition = obj.Acquisition.Timing();
+                            end
+                            obj.Timing.Last = lastTiming;
+                            obj.Timing.TotalMs = obj.Timing.TotalMs + lastTiming.TotalMs;
+                            obj.Timing.PeriodMs = obj.Timing.PeriodMs + lastTiming.PeriodMs;
+                            publishTime = tic;
+                            obj.publish();
+                            obj.Timing.Last.PublishMs = toc(publishTime)*1000;
+                            obj.Timing.PublishMs = obj.Timing.PublishMs + obj.Timing.Last.PublishMs;
+                            obj.Timing.TotalMs = obj.Timing.TotalMs + obj.Timing.Last.PublishMs;
+                            obj.Timing.Last.TotalMs = obj.Timing.Last.TotalMs + obj.Timing.Last.PublishMs;
+                            if obj.StopRequested; obj.finish('Stopped', obj.Message); return; end
+                            if obj.Next > obj.Plan.TotalPoints
+                                if obj.Plan.ReturnToCentre
+                                    obj.Target = obj.Plan.Centre;
+                                    obj.MoveTime = tic;
+                                    obj.Motion.Move(obj.Target);
+                                    obj.State = 'returnWait';
+                                else
+                                    obj.finish('Completed', 'Scan complete.');
+                                end
+                            else
+                                obj.State = 'move';
+                            end
+                    end
+                    if ~drainReady || ~proceed; break; end
                 end
                 if obj.StopRequested && obj.Running
                     obj.finish('Stopped', obj.Message);
@@ -239,11 +297,23 @@ classdef NewStripScanRunner < handle
         end
     end
     methods (Access = private)
+        function context = pointContext(obj)
+            context = struct('Plan',obj.Plan,'PointNumber',obj.Next, ...
+                'Subscripts',obj.Sub,'IsStopped',@() obj.isStopped(), ...
+                'Check',@() obj.Motion.Check(),'CheckPosition',@() obj.checkPointPosition());
+        end
         function checkPointPosition(obj)
-            state = obj.Motion.Read();
+            state = obj.readState();
             obj.Position = state.Position;
             assert(~state.Moving && all(state.InPosition), 'NewStripScan:AcquisitionMotion', ...
                 'Controller lost In position during acquisition. Point discarded.');
+        end
+        function state = readState(obj)
+            if isfield(obj.Motion,'State')
+                state = obj.Motion.State();
+            else
+                state = obj.Motion.Read();
+            end
         end
         function checkArrivalTimeout(obj, state)
             % Bound repeated loss of In position without treating encoder noise

@@ -2,7 +2,7 @@ function motion = newStripScanStageInterface(parent)
 % Adapter for the existing ClassMCS2.move / limits / HALT paths.
 % Constructing this adapter never opens hardware or sends a command.
 % Only Begin/Move/Read/Stop, called after the user's Scan/Move action, do so.
-% The SmarAct window source and callbacks are left untouched.
+% The SmarAct motion callbacks are unchanged; its read-only monitor stays live.
     stage = [];
     scanner = [];
     deviceId = [];
@@ -15,9 +15,13 @@ function motion = newStripScanStageInterface(parent)
     active = false;
     allowHaltRecovery = false;
     lastTarget = nan(1, 3);
+    lastPosition = nan(1,3);
+    positionTime = [];
+    pendingState = [];
+    pendingTime = [];
     LIB = 'MCS2';
     KEY = 'NV_LAB_newStripScanLease';
-    motion = struct('Begin', @begin, 'Move', @move, 'Read', @read, ...
+    motion = struct('Begin', @begin, 'Move', @move, 'Read', @read, 'State', @stateOnly, ...
         'Check', @check, 'Stop', @halt, 'End', @release);
 
     function started = begin(plan)
@@ -83,8 +87,8 @@ function motion = newStripScanStageInterface(parent)
         stopped = false;
         lastTarget(:) = NaN;
         try
-            % Reuse the legacy scan interlock. The ready SmarAct window already
-            % pauses reads and refuses GO/steps while this flag is set.
+            % Reserve the scan interlock. The SmarAct window refuses GO/steps
+            % but continues read-only monitoring while this new lease exists.
             scanner.mCurrentlyScanning = true;
             lockMainGui();
             if ~isempty(haltButton)
@@ -146,20 +150,23 @@ function motion = newStripScanStageInterface(parent)
         hi = min(hi(:)', ClassMCS2.POSITIVE_HARD_LIMITS);
         assert(all(isfinite(target)) && all(target >= lo & target <= hi) && stage.PointIsInRange('xyz', target), ...
             'NewStripScan:Limits', 'Movement is outside the current stage limits.');
-        % One existing validated move at a time. Its WaitFor pumps drawnow;
+        % One existing validated Move at a time. Its WaitFor pumps drawnow;
         % cancellation is checked between axes, so a HALT cannot start axis 2/3.
         names = 'xyz';
+        pendingState = [];
+        state = readSnapshot(false);
+        assert(~state.Moving, 'NewStripScan:Busy', 'Unexpected stage movement.');
         for a = 1:3
             check();
-            state = read();
-            assert(~state.Moving, 'NewStripScan:Busy', 'Unexpected stage movement.');
             % Compare requested commands, not noisy encoder readings. The first
             % point commands all axes; subsequent points only change targets.
             if target(a) ~= lastTarget(a) || ~state.InPosition(a) || allowHaltRecovery
-                stage.move(names(a), target(a));
+                % Move is the same validated driver implementation used by
+                % move(), without emitting a legacy GUI refresh at every pixel.
+                stage.Move(names(a), target(a));
                 allowHaltRecovery = false; % the existing driver asks to recover from a previous HALT
                 check();
-                state = read();
+                state = readSnapshot(false);
                 assert(~state.Moving, 'NewStripScan:MoveFailed', ...
                     'The controller still reports movement after the existing movement wait.');
                 lastTarget(a) = target(a);
@@ -167,10 +174,30 @@ function motion = newStripScanStageInterface(parent)
                 % The scan runner polls that controller flag before settling.
             end
         end
+        pendingState = state;
+        pendingTime = tic;
     end
 
     function state = read()
-        pos = nan(1, 3);
+        pendingState = [];
+        state = readSnapshot(true);
+    end
+
+    function state = stateOnly()
+        % Share only the just-completed move's arrival snapshot, once, within
+        % the same fast callback. Settling/acquisition still get fresh checks.
+        if ~isempty(pendingState) && toc(pendingTime) <= 0.005
+            state = pendingState;
+            pendingState = [];
+        else
+            pendingState = [];
+            state = readSnapshot(false);
+        end
+    end
+
+    function state = readSnapshot(withPosition)
+        withPosition = withPosition || isempty(positionTime) || toc(positionTime) >= 0.25;
+        pos = lastPosition;
         moving = false;
         inPosition = false(1, 3);
         for a = 1:3
@@ -187,13 +214,19 @@ function motion = newStripScanStageInterface(parent)
             moving = moving || bitand(bits, uint32(1)) ~= 0;
             % Same controller "In position" indication as the SmarAct window.
             inPosition(a) = bitand(bits, uint32(hex2dec('80000'))) ~= 0;
-            commDelay();
-            [rc, p] = calllib(LIB, 'SA_CTL_GetProperty_i64', deviceId, a-1, hex2dec('0305001D'), 0, 1);
-            assert(rc == 0, 'NewStripScan:Read', 'Could not read the stage position.');
-            pos(a) = double(p) * 1e-6; % pm -> um, identical to both existing paths
+            if withPosition
+                commDelay();
+                [rc, p] = calllib(LIB, 'SA_CTL_GetProperty_i64', deviceId, a-1, hex2dec('0305001D'), 0, 1);
+                assert(rc == 0, 'NewStripScan:Read', 'Could not read the stage position.');
+                pos(a) = double(p) * 1e-6; % pm -> um, identical to both existing paths
+            end
         end
         state = struct('Position', pos, 'Moving', moving, 'InPosition', inPosition);
-        setappdata(groot, 'NV_LAB_newStripScanPosition', struct('Position', pos, 'Time', now));
+        if withPosition
+            lastPosition = pos;
+            positionTime = tic;
+            setappdata(groot, 'NV_LAB_newStripScanPosition', struct('Position', pos, 'Time', now));
+        end
     end
 
     function latchHalt()

@@ -10,6 +10,9 @@ classdef NewStripScanAcquisition < handle
         Active = false
         Stopped = false
         PositionTime = []
+        BatchActive = false
+        LastTiming = []
+        Prepared = []
     end
     methods
         function obj = NewStripScanAcquisition(io)
@@ -18,8 +21,9 @@ classdef NewStripScanAcquisition < handle
         end
         function callbacks = interface(obj)
             callbacks = struct('Begin', @(p) obj.begin(p), ...
+                'Prepare', @(ms,c) obj.prepare(ms,c), ...
                 'Measure', @(ms,xyz,c) obj.measure(ms,xyz,c), ...
-                'Stop', @() obj.stop(), 'End', @() obj.release());
+                'Stop', @() obj.stop(), 'End', @() obj.release(), 'Timing', @() obj.LastTiming);
         end
         function begin(obj, plan)
             NewStripScanAcquisition.timing(plan);
@@ -27,10 +31,23 @@ classdef NewStripScanAcquisition < handle
             obj.Active = true; % End must clean up even when hardware setup fails.
             obj.Stopped = false;
             obj.PositionTime = [];
+            obj.Prepared = [];
             obj.IO.Begin(plan);
             obj.IO.Off();
             obj.IO.Overflows(); % Baseline only; no scan data exist yet.
             obj.IO.Enable(true); % Once per scan, not once per counting window.
+        end
+        function prepare(obj, ms, context)
+            % Arm while outputs are OFF, before moving to the next point.
+            % The USB arm fence can progress during motion and settling. The
+            % software pulse trigger remains exclusively inside measure().
+            assert(ms == context.Plan.IntegrationMs && isempty(obj.Prepared), ...
+                'NewStripScan:Integration', 'Unexpected prepared counting batch.');
+            [total, window, gap] = NewStripScanAcquisition.timing(context.Plan);
+            n = min(obj.MaxWindows, ceil(total/window));
+            widths = repmat(window,n,1);
+            widths(end) = min(window,total-(n-1)*window);
+            obj.Prepared = obj.prepareBatch(widths,gap,context);
         end
         function result = measure(obj, ms, ~, context)
             plan = context.Plan;
@@ -38,30 +55,56 @@ classdef NewStripScanAcquisition < handle
             [remaining, window, gap] = NewStripScanAcquisition.timing(plan);
             counts = zeros(1, plan.ChannelCount);
             totalNs = 0; repetitions = 0;
+            obj.PositionTime = tic;
+            timing = struct('PrepareMs',0,'ArmFenceMs',0,'RunMs',0,'DrainMs',0,'ReadMs',0, ...
+                'StartMs',0,'FinishMs',0,'PositionMs',0,'Batches',0);
             while remaining > 0
-                obj.check(context);
-                context.CheckPosition(); % Fresh controller flags/crosshair between batches.
                 n = min(obj.MaxWindows, ceil(remaining/window));
                 widths = repmat(window, n, 1);
                 widths(end) = min(window, remaining-(n-1)*window);
-                obj.IO.Arm(widths, gap, plan, context);
+                if isempty(obj.Prepared)
+                    batch = obj.prepareBatch(widths,gap,context);
+                else
+                    batch = obj.Prepared;
+                    obj.Prepared = [];
+                end
                 batchCleanup = onCleanup(@() obj.cleanBatch());
+                assert(batch.Point == context.PointNumber && isequal(batch.Widths,widths) && batch.Gap == gap, ...
+                    'NewStripScan:Integration', 'Prepared counting batch does not match this point.');
+                timing.PrepareMs = timing.PrepareMs + batch.PrepareMs;
                 deadline = tic;
-                obj.waitFence(context, deadline); % TT started and settings physically active.
+                obj.waitFence(context, deadline, batch.Fence); % TT started and settings physically active.
+                timing.ArmFenceMs = timing.ArmFenceMs + toc(deadline)*1000;
                 obj.check(context);
+                positionRead = tic;
+                context.CheckPosition(); % Final hardware readiness check after all preparation.
+                timing.PositionMs = timing.PositionMs + toc(positionRead)*1000;
+                obj.PositionTime = tic;
+                phase = tic;
                 obj.IO.Start(); % Software trigger only AFTER the TT arm fence.
+                timing.StartMs = timing.StartMs + toc(phase)*1000;
                 deadline = tic;
                 timeout = obj.TimeoutSeconds + (sum(widths)+n*gap)/1e9;
                 while ~obj.IO.Finished()
                     obj.check(context);
                     obj.waitTick(deadline, timeout);
                 end
-                obj.IO.Off(); % AOM/marker OFF throughout USB drain and transfer.
+                % Finished finite trains already end in the programmed ALL-OFF
+                % output state. Do not cancel the reusable program via constant().
+                timing.RunMs = timing.RunMs + toc(phase)*1000;
+                timing.FinishMs = timing.FinishMs + toc(deadline)*1000;
                 deadline = tic;
-                obj.waitFence(context, deadline); % Includes the final falling marker.
+                % ready() proves every finite counter processed its last falling
+                % marker. Await actual data rather than injecting a second USB
+                % fence after the train. The arm fence excludes previous tags.
+                while ~obj.IO.Ready()
+                    obj.check(context);
+                    obj.waitTick(deadline, obj.TimeoutSeconds, 'NewStripScan:Incomplete', ...
+                        'Time Tagger did not receive every counting window. Point discarded.');
+                end
+                timing.DrainMs = timing.DrainMs + toc(deadline)*1000;
                 obj.check(context);
-                assert(obj.IO.Ready(), 'NewStripScan:Incomplete', ...
-                    'Time Tagger did not receive every counting window. Point discarded.');
+                phase = tic;
                 data = obj.IO.Read();
                 expected = repmat(widths*1000, 1, plan.ChannelCount); % TT uses ps.
                 assert(isequal(size(data.Counts), size(expected)) && ...
@@ -74,15 +117,26 @@ classdef NewStripScanAcquisition < handle
                     all(abs(data.WidthsPs(:)-expected(:)) <= tolerancePs(:)), ...
                     'NewStripScan:GateWidth', 'Missing/incorrect counting gate widths. Point discarded.');
                 obj.check(context); % Check overflow AFTER read too; never use the legacy warning-only reader.
+                positionRead = tic;
                 context.CheckPosition();
+                timing.PositionMs = timing.PositionMs + toc(positionRead)*1000;
                 counts = counts + sum(double(data.Counts), 1);
                 assert(all(counts <= flintmax), 'NewStripScan:CountRange', 'Photon total exceeds exact numeric range.');
                 totalNs = totalNs + sum(widths);
                 repetitions = repetitions + n;
                 remaining = remaining-sum(widths);
-                obj.IO.CloseBatch();
-                clear batchCleanup % Delete only this batch's measurement objects.
+                if isfield(obj.IO,'CompleteBatch')
+                    obj.IO.CompleteBatch(); % Keep buffers allocated for the next point.
+                else
+                    obj.IO.CloseBatch();
+                end
+                timing.ReadMs = timing.ReadMs + toc(phase)*1000;
+                timing.Batches = timing.Batches+1;
+                obj.BatchActive = false;
+                clear batchCleanup
             end
+            obj.LastTiming = timing;
+            if isfield(obj.IO,'Statistics'); obj.LastTiming.Hardware = obj.IO.Statistics(); end
             result = struct('Counts', counts, 'IntegrationMs', totalNs/1e6, ...
                 'Windows', repetitions, 'Kcps', counts/(totalNs/1e6));
         end
@@ -94,37 +148,63 @@ classdef NewStripScanAcquisition < handle
             if ~obj.Active; return; end
             obj.Active = false;
             obj.Stopped = true;
+            obj.Prepared = [];
+            obj.BatchActive = false;
             obj.IO.End(); % Adapter attempts every cleanup, even if one command fails.
         end
     end
     methods (Access = private)
+        function batch = prepareBatch(obj, widths, gap, context)
+            obj.check(context, false); % The stage need not be in position until triggering.
+            obj.BatchActive = true;
+            try
+                phase = tic;
+                obj.IO.Arm(widths,gap,context.Plan,context);
+                fence = obj.IO.Fence(); % Request now; await it only after reaching the point.
+                obj.check(context, false);
+                batch = struct('Point',context.PointNumber,'Widths',widths,'Gap',gap, ...
+                    'Fence',fence,'PrepareMs',toc(phase)*1000);
+            catch err
+                try
+                    obj.cleanBatch();
+                catch cleanupError
+                    err = addCause(err,cleanupError);
+                end
+                rethrow(err)
+            end
+        end
         function cleanBatch(obj)
             % An exception must turn light OFF before destroying the counters.
+            if ~obj.BatchActive; return; end
+            obj.BatchActive = false;
             cleanup = onCleanup(@() obj.IO.CloseBatch());
             obj.IO.Off();
         end
-        function check(obj, context)
+        function check(obj, context, checkPosition)
+            if nargin < 3; checkPosition = true; end
             assert(obj.Active && ~obj.Stopped && ~context.IsStopped(), ...
                 'NewStripScan:Stopped', 'Photon acquisition stopped.');
             context.Check();
             obj.IO.Check();
-            if isempty(obj.PositionTime) || toc(obj.PositionTime) >= 0.5
+            if checkPosition && (isempty(obj.PositionTime) || toc(obj.PositionTime) >= 0.5)
                 context.CheckPosition();
                 obj.PositionTime = tic;
             end
             assert(obj.IO.Overflows() == 0, 'NewStripScan:Overflow', ...
                 'Time Tagger overflow: point discarded; reduce photon rate or increase OFF gap.');
         end
-        function waitFence(obj, context, deadline)
-            fence = obj.IO.Fence();
+        function waitFence(obj, context, deadline, fence)
             while ~obj.IO.FenceReady(fence)
                 obj.check(context);
                 obj.waitTick(deadline, obj.TimeoutSeconds);
             end
         end
-        function waitTick(~, deadline, timeout)
-            assert(toc(deadline) <= timeout, 'NewStripScan:AcquisitionTimeout', ...
-                'Timed out waiting for Pulse Streamer/Time Tagger; point discarded.');
+        function waitTick(~, deadline, timeout, identifier, message)
+            if nargin < 4
+                identifier = 'NewStripScan:AcquisitionTimeout';
+                message = 'Timed out waiting for Pulse Streamer/Time Tagger; point discarded.';
+            end
+            assert(toc(deadline) <= timeout, identifier, message);
             pause(0.01); % GUI polling only; does not define integration or window timing.
         end
     end

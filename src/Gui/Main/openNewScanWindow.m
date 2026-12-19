@@ -23,9 +23,10 @@ function openNewScanWindow()
 %   SETTINGS / TRIGGERS tabs: read when the window opens and on Refresh.
 %
 %   Safety:
-%   * While a StageScanner scan runs, nothing is sent to the stage except
-%     an explicit HALT: the live values are kept, greyed, under a
-%     "SCAN RUNNING" banner, and GO is disabled.
+%   * During a new Strip scan/move, read-only live monitoring continues at
+%     4 Hz. GO and steps stay disabled; HALT remains available.
+%   * During an original StageScanner scan, live reads remain paused and
+%     the last values are greyed under the "SCAN RUNNING" banner.
 %   * Besides GO (move mode + move) and HALT (stop), only
 %     SA_CTL_GetProperty_* calls are used.
 %   * Calls go to the DLL directly with the stage's open handle (not
@@ -138,7 +139,7 @@ function openNewScanWindow()
         'Tooltip', 'Stop X, Y and Z now (SA_CTL_Stop)', 'ButtonPushedFcn', @(~,~) haltAll());
 
     % scan banner (row height 0 when hidden)
-    uilabel(root, 'Text', 'SCAN RUNNING  -  live paused, showing the last values', ...
+    lblScan = uilabel(root, 'Text', 'SCAN RUNNING  -  live paused, showing the last values', ...
         'FontSize', 14, 'FontWeight', 'bold', 'FontColor', [0.35 0.2 0], ...
         'BackgroundColor', [1 0.85 0.35], 'HorizontalAlignment', 'center');
 
@@ -295,16 +296,14 @@ function openNewScanWindow()
             return
         end
         tickCount = tickCount + 1;
-        if ~motionActive && ~anyMoving && mod(tickCount, IDLE_EVERY) ~= 0
-            return      % idle: read at 2 Hz; while moving: every tick (4 Hz)
+        policy = monitorPolicy();
+        showScanBanner(policy.ScanActive, policy.ReadLive);
+        updateGoEnable();
+        if ~policy.PollNow && ~wasScanning
+            return      % idle: 2 Hz; moving or new scan: every tick (4 Hz)
         end
-        if isScanning()
-            showScanBanner(true);
-            wasScanning = true;
-            updateGoEnable();
-            return
-        end
-        showScanBanner(false);
+        wasScanning = wasScanning || policy.ScanActive;
+        if ~policy.ReadLive; return; end
         [id, msg] = stageHandle();
         if isempty(id)
             setConn(C_RED, msg);
@@ -397,17 +396,22 @@ function openNewScanWindow()
         end
         updateGoEnable();
 
-        if wasScanning
+        if wasScanning && ~isScanning()
             wasScanning = false;
             refreshSettings();      % a scan may have changed trigger settings
         end
     end
 
-    function showScanBanner(on)
+    function showScanBanner(on, readLive)
         if on
             root.RowHeight{2} = 30;
-            set([lblPos lblTgt], 'FontColor', C_GREY);
-            setConn(C_AMBER, 'scan running - no stage commands sent');
+            if readLive
+                lblScan.Text = 'STAGE BUSY  -  live monitoring; GO and steps locked';
+            else
+                lblScan.Text = 'SCAN RUNNING  -  live paused, showing the last values';
+                set([lblPos lblTgt], 'FontColor', C_GREY);
+                setConn(C_AMBER, 'scan running - no stage commands sent');
+            end
         else
             root.RowHeight{2} = 0;
         end
@@ -760,11 +764,19 @@ function openNewScanWindow()
 
     % =================== helpers ===================
     function tf = isScanning()
-        tf = false;
+        policy = monitorPolicy();
+        tf = policy.ScanActive;
+    end
+
+    function policy = monitorPolicy()
+        legacyScanning = false;
         scanner = getObjByName(StageScanner.NAME);
         if ~isempty(scanner) && isprop(scanner, 'mCurrentlyScanning')
-            tf = logical(scanner.mCurrentlyScanning);
+            legacyScanning = logical(scanner.mCurrentlyScanning);
         end
+        policy = newStripScanMonitorPolicy(legacyScanning, ...
+            isappdata(groot, 'NV_LAB_newStripScanLease'), ...
+            motionActive || anyMoving, tickCount, IDLE_EVERY);
     end
 
     function [id, msg] = stageHandle()

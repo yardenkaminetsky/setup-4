@@ -38,6 +38,7 @@ classdef NewStripScanResult < handle
         LastMeasured = 0
         Constructed = false
         ChannelControl
+        RenderTime = []
     end
     methods
         function obj = NewStripScanResult(plan, applyRegion, visibility)
@@ -185,14 +186,20 @@ classdef NewStripScanResult < handle
             obj.sync(run);
         end
 
-        function sync(obj, run)
+        function sync(obj, run, throttle)
+            if nargin < 3; throttle = false; end
             if ~isgraphics(obj.Figure); return; end
+            if throttle && run.Running && run.Measured < run.Plan.TotalPoints && ...
+                    ~isempty(obj.RenderTime) && toc(obj.RenderTime) < 0.1
+                return
+            end
+            obj.RenderTime = tic;
             obj.Data = run.Data;
             setappdata(obj.Figure, 'ScanData', struct('Plan', obj.Plan, 'Intensity', obj.Data, ...
                 'Counts', run.Counts, 'IntegrationMs', run.IntegrationMs, 'Windows', run.Windows, ...
                 'ChannelNames', {obj.Plan.ChannelNames}, ...
                 'Measured', run.Measured, 'Status', run.Status, 'Message', run.Message, ...
-                'ErrorReport', run.ErrorReport));
+                'ErrorReport', run.ErrorReport, 'Timing',run.Timing));
             if obj.Follow.Value && run.Measured > obj.LastMeasured
                 [~, sub] = NewStripScanPlan.point(obj.Plan, run.Measured);
                 obj.Layer = sub(3);
@@ -387,10 +394,14 @@ classdef NewStripScanResult < handle
         end
 
         function data = displayData(obj)
+            source = obj.Data;
+            if ~isempty(obj.Run) && isvalid(obj.Run) && obj.Run.Running
+                source = obj.Run.Data; % Hover/pins use the newest data between renders.
+            end
             if obj.Channel > obj.Plan.ChannelCount
-                data = sum(obj.Data, 4); % NaNs stay blank, including Sum.
+                data = sum(source, 4); % NaNs stay blank, including Sum.
             else
-                data = obj.Data(:,:,:,obj.Channel);
+                data = source(:,:,:,obj.Channel);
             end
         end
 
@@ -486,8 +497,9 @@ classdef NewStripScanResult < handle
         end
 
         function saveData(obj)
-            [file, path] = uiputfile('*.mat', 'Save simulated scan data');
+            [file, path] = uiputfile('*.mat', 'Save Strip scan data');
             if isequal(file, 0); return; end
+            if ~isempty(obj.Run) && isvalid(obj.Run); obj.sync(obj.Run); end
             scan = getappdata(obj.Figure, 'ScanData'); %#ok<NASGU>
             save(fullfile(path, file), 'scan');
         end

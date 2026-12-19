@@ -227,6 +227,8 @@ function openStripScanWindow()
     lastCentre = nan(1, 3);
     scanRun = [];
     scanStarting = false;
+    lastPreview = [];
+    lastStatusTime = [];
     setappdata(fig, 'ApplyRegion', @applyRegion);
     setappdata(fig, 'MeasurementFcn', @newStripScanSimulatedMeasurement);
     for iAx = 1:3
@@ -527,8 +529,10 @@ function openStripScanWindow()
     end
 
     function scanUpdated(run, result)
-        if isvalid(result); result.sync(run); end
-        if isvalid(fig)
+        if isvalid(result); result.sync(run, true); end
+        if isvalid(fig) && (~run.Running || run.Measured == run.Plan.TotalPoints || ...
+                isempty(lastStatusTime) || toc(lastStatusTime) >= 0.1)
+            lastStatusTime = tic;
             lblStatus.Text = sprintf('%s: %d / %d | %s', run.Status, run.Measured, ...
                 run.Plan.TotalPoints, run.Plan.IntensityLabel);
         end
@@ -584,6 +588,9 @@ function openStripScanWindow()
     end
 
     function drawPlan(centre, axOrder, isBad)
+        signature = {centre,axOrder,isBad,wantRange,nPts,[edtStep.Value]};
+        if isequal(signature,lastPreview); return; end
+        lastPreview = signature;
         % The planned scan area: a line, or the rectangle of axes 1 and 2.
         cla(axPlan);
         hold(axPlan, 'on');

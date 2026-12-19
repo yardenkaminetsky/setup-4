@@ -1,0 +1,288 @@
+function motion = newStripScanStageInterface(parent)
+% Adapter for the existing ClassMCS2.move / limits / HALT paths.
+% Constructing this adapter never opens hardware or sends a command.
+% Only Begin/Move/Read/Stop, called after the user's Scan/Move action, do so.
+% The SmarAct window source and callbacks are left untouched.
+    stage = [];
+    scanner = [];
+    deviceId = [];
+    lease = [];
+    stopped = false;
+    listeners = {};
+    controls = {};
+    graphCallbacks = {};
+    haltButton = [];
+    active = false;
+    allowHaltRecovery = false;
+    lastTarget = nan(1, 3);
+    LIB = 'MCS2';
+    KEY = 'NV_LAB_newStripScanLease';
+    motion = struct('Begin', @begin, 'Move', @move, 'Read', @read, ...
+        'Check', @check, 'Stop', @halt, 'End', @release);
+
+    function started = begin(plan)
+        started = false;
+        assert(~isappdata(groot, KEY), 'NewStripScan:Busy', 'Another new scan or move is active.');
+        stage = getObjByName(ClassMCS2.NAME);
+        scanner = getObjByName(StageScanner.NAME);
+        assert(~isempty(stage) && ~isempty(scanner), 'NewStripScan:MissingStage', ...
+            'Open the main GUI and connect the SmarAct stage first.');
+        assert(~scanner.mCurrentlyScanning, 'NewStripScan:Busy', 'The main GUI is scanning.');
+        assert(libisloaded(LIB), 'NewStripScan:Disconnected', 'MCS2 library is not loaded.');
+        state = stageProperties();
+        assert(~state.scanRunning, 'NewStripScan:Busy', 'A stage scan is already active.');
+        assert(~state.tiltCorrectionEnable, 'NewStripScan:Tilt', ...
+            'Disable tilt correction for a scan in physical XYZ coordinates.');
+        deviceId = state.id;
+        allowHaltRecovery = logical(state.forceStop);
+        checkOtherActivity();
+        validateBounds(plan);
+        initial = read();
+        assert(~initial.Moving, 'NewStripScan:Busy', 'Wait for the current stage movement to finish.');
+
+        % Read the existing preference; do not change the SmarAct window.
+        sm = findall(groot, 'Type', 'figure', 'Tag', 'NV_LAB_newScanWindow');
+        confirm = true;
+        if ~isempty(sm)
+            cb = findall(sm(1), '-property', 'Text', 'Text', 'Requires confirmation');
+            if ~isempty(cb); confirm = cb(1).Value; end
+            haltButton = findall(sm(1), '-property', 'Text', 'Text', 'HALT ALL');
+        end
+        if confirm
+            names = 'XYZ';
+            lines = cell(1, 3);
+            for a = 1:3
+                v = plan.Vectors{a};
+                lines{a} = sprintf('%s: %.4f ... %.4f um', names(a), v(1), v(end));
+            end
+            text = sprintf(['REAL stage movement; SIMULATED intensity only.\n\n%s\n\n' ...
+                '%d points. Integration time: %g ms. Settle: %g ms.\nReturn to centre: %s.'], ...
+                strjoin(lines, newline), plan.TotalPoints, plan.IntegrationMs, plan.SettleMs, ...
+                BooleanHelper.boolToOnOff(plan.ReturnToCentre));
+            if strcmp(parent.Tag, 'NV_LAB_stripScanWindow')
+                answer = uiconfirm(parent, text, 'Confirm real stage movement', ...
+                    'Options', {'GO', 'Cancel'}, 'DefaultOption', 2, 'CancelOption', 2, 'Icon', 'warning');
+            else
+                answer = questdlg(text, 'Confirm real stage movement', 'GO', 'Cancel', 'Cancel');
+            end
+            if ~strcmp(answer, 'GO'); return; end
+        end
+        % Recheck after the confirmation dialog, which dispatches callbacks.
+        assert(isgraphics(parent), 'NewStripScan:Stopped', 'The scan setup was closed.');
+        assert(~isappdata(groot, KEY) && ~scanner.mCurrentlyScanning, ...
+            'NewStripScan:Busy', 'Another scan started while confirmation was open.');
+        checkOtherActivity();
+        validateBounds(plan);
+        initial = read();
+        assert(~initial.Moving, 'NewStripScan:Busy', 'The stage moved while confirmation was open.');
+        lease = tempname;
+        setappdata(groot, KEY, lease);
+        active = true;
+        stopped = false;
+        lastTarget(:) = NaN;
+        try
+            % Reuse the legacy scan interlock. The ready SmarAct window already
+            % pauses reads and refuses GO/steps while this flag is set.
+            scanner.mCurrentlyScanning = true;
+            lockMainGui();
+            if ~isempty(haltButton)
+                % Subscribe to the existing event; its callback is not replaced.
+                buttons = [haltButton(:); findall(sm(1), '-property', 'ButtonPushedFcn', 'Text', 'HALT')];
+                for h = reshape(buttons, 1, [])
+                    listeners{end+1} = addlistener(h, 'ButtonPushed', @(~,~) latchHalt()); %#ok<AGROW>
+                end
+            end
+            started = true;
+        catch err
+            release();
+            rethrow(err)
+        end
+    end
+
+    function checkOtherActivity()
+        experiment = getObjByName(Experiment.current);
+        assert(isempty(experiment) || isa(experiment, 'SpcmCounter') || ~experiment.isRunning, ...
+            'NewStripScan:Busy', 'Stop the running experiment before moving the stage.');
+        joystick = getObjByName(Joystick.NAME);
+        assert(isempty(joystick) || ~joystick.isEnabled, ...
+            'NewStripScan:Busy', 'Disable the joystick before scanning.');
+    end
+
+    function validateBounds(plan)
+        [lo, hi] = stage.ReturnLimits('xyz');
+        lo = max(lo(:)', ClassMCS2.NEGATIVE_HARD_LIMITS);
+        hi = min(hi(:)', ClassMCS2.POSITIVE_HARD_LIMITS);
+        assert(numel(lo) == 3 && numel(hi) == 3 && all(isfinite([lo hi])) && all(lo <= hi), ...
+            'NewStripScan:Limits', 'Valid main GUI soft limits are required.');
+        for a = 1:3
+            v = plan.Vectors{a};
+            assert(all(v >= lo(a) & v <= hi(a)) && plan.Centre(a) >= lo(a) && plan.Centre(a) <= hi(a), ...
+                'NewStripScan:Limits', 'The scan/return position is outside the main GUI limits.');
+        end
+    end
+
+    function check()
+        assert(active && ~stopped && isappdata(groot, KEY) && isequal(getappdata(groot, KEY), lease), ...
+            'NewStripScan:Stopped', 'Motion was stopped.');
+        assert(isvalid(scanner) && scanner.mCurrentlyScanning, ...
+            'NewStripScan:Stopped', 'The main GUI stopped the scan.');
+        assert(isgraphics(parent), 'NewStripScan:Stopped', 'The scan setup was closed.');
+        assert(isequal(stage, getObjByName(ClassMCS2.NAME)) && libisloaded(LIB), ...
+            'NewStripScan:Disconnected', 'The stage was disconnected or replaced.');
+        props = stageProperties();
+        assert(~props.forceStop || allowHaltRecovery, 'NewStripScan:Stopped', 'The stage was halted.');
+        assert(~props.scanRunning && isequal(props.id, deviceId), ...
+            'NewStripScan:Busy', 'Another stage operation changed the controller.');
+        assert(~props.tiltCorrectionEnable, 'NewStripScan:Tilt', 'Tilt correction changed during the scan.');
+        checkOtherActivity();
+    end
+
+    function move(target)
+        check();
+        [lo, hi] = stage.ReturnLimits('xyz');
+        lo = max(lo(:)', ClassMCS2.NEGATIVE_HARD_LIMITS);
+        hi = min(hi(:)', ClassMCS2.POSITIVE_HARD_LIMITS);
+        assert(all(isfinite(target)) && all(target >= lo & target <= hi) && stage.PointIsInRange('xyz', target), ...
+            'NewStripScan:Limits', 'Movement is outside the current stage limits.');
+        % One existing validated move at a time. Its WaitFor pumps drawnow;
+        % cancellation is checked between axes, so a HALT cannot start axis 2/3.
+        names = 'xyz';
+        for a = 1:3
+            check();
+            state = read();
+            assert(~state.Moving, 'NewStripScan:Busy', 'Unexpected stage movement.');
+            % Compare requested commands, not noisy encoder readings. The first
+            % point commands all axes; subsequent points only change targets.
+            if target(a) ~= lastTarget(a) || ~state.InPosition(a) || allowHaltRecovery
+                stage.move(names(a), target(a));
+                allowHaltRecovery = false; % the existing driver asks to recover from a previous HALT
+                check();
+                state = read();
+                assert(~state.Moving, 'NewStripScan:MoveFailed', ...
+                    'The controller still reports movement after the existing movement wait.');
+                lastTarget(a) = target(a);
+                % In position may become true after the movement wait returns.
+                % The scan runner polls that controller flag before settling.
+            end
+        end
+    end
+
+    function state = read()
+        pos = nan(1, 3);
+        moving = false;
+        inPosition = false(1, 3);
+        for a = 1:3
+            commDelay();
+            [rc, bits] = calllib(LIB, 'SA_CTL_GetProperty_i32', deviceId, a-1, hex2dec('0305000F'), 0, 1);
+            assert(rc == 0, 'NewStripScan:Read', 'Could not read the stage state.');
+            bits = typecast(int32(bits), 'uint32');
+            assert(bitand(bits, uint32(hex2dec('80'))) ~= 0, ...
+                'NewStripScan:Reference', 'All stage axes must be referenced.');
+            faults = uint32(hex2dec('26F00')); % same fault flags as the SmarAct monitor
+            assert(bitand(bits, faults) == 0, 'NewStripScan:StageFault', 'The stage reports a motion fault.');
+            assert(bitand(bits, uint32(hex2dec('1C'))) == 0, ...
+                'NewStripScan:Busy', 'An axis is calibrating/referencing or its move is delayed.');
+            moving = moving || bitand(bits, uint32(1)) ~= 0;
+            % Same controller "In position" indication as the SmarAct window.
+            inPosition(a) = bitand(bits, uint32(hex2dec('80000'))) ~= 0;
+            commDelay();
+            [rc, p] = calllib(LIB, 'SA_CTL_GetProperty_i64', deviceId, a-1, hex2dec('0305001D'), 0, 1);
+            assert(rc == 0, 'NewStripScan:Read', 'Could not read the stage position.');
+            pos(a) = double(p) * 1e-6; % pm -> um, identical to both existing paths
+        end
+        state = struct('Position', pos, 'Moving', moving, 'InPosition', inPosition);
+        setappdata(groot, 'NV_LAB_newStripScanPosition', struct('Position', pos, 'Time', now));
+    end
+
+    function latchHalt()
+        stopped = true;
+        stage.Halt(); % latch in the existing driver too; existing button sends immediate STOP
+    end
+
+    function halt()
+        if ~active; return; end
+        stopped = true;
+        stage.Halt();
+        if ~isempty(haltButton) && isgraphics(haltButton(1))
+            callback = haltButton(1).ButtonPushedFcn;
+            callback(haltButton(1), []); % reuse existing immediate SA_CTL_Stop on XYZ
+            monitor = ancestor(haltButton(1), 'figure');
+            messages = findall(monitor, '-property', 'Text', '-regexp', 'Text', '^HALT: stop failed|^HALT not sent');
+            assert(isempty(messages), 'NewStripScan:HaltFailed', 'STOP failed; check the SmarAct HALT status.');
+        else
+            % The monitor may have been closed during a scan. Keep the same
+            % emergency stop available, without issuing a new movement.
+            failures = [];
+            for ch = 0:2
+                commDelay();
+                try
+                    rc = calllib(LIB, 'SA_CTL_Stop', deviceId, ch, 0);
+                catch
+                    rc = -1;
+                end
+                failures(end+1) = rc; %#ok<AGROW>
+            end
+            assert(all(failures == 0), 'NewStripScan:HaltFailed', 'STOP failed; use the controller emergency stop.');
+        end
+    end
+
+    function props = stageProperties()
+        warnings = warning('off', 'MATLAB:structOnObject');
+        restore = onCleanup(@() warning(warnings));
+        props = struct(stage); % read-only access, as in the existing SmarAct window
+    end
+
+    function lockMainGui()
+        mains = findall(groot, 'Type', 'figure', '-regexp', 'Name', 'ImageNVC');
+        for f = reshape(mains, 1, [])
+            ui = findall(f, 'Type', 'uicontrol');
+            for h = reshape(ui, 1, [])
+                text = h.String;
+                if iscell(text); text = strjoin(text, ' '); end
+                if ~isempty(strfind(lower(text), 'halt')); continue; end %#ok<STREMP>
+                controls{end+1} = {h, h.Enable}; %#ok<AGROW>
+                h.Enable = 'off';
+            end
+            % The old main image can otherwise still dispatch its Move-to callback.
+            graphics = findall(f, '-property', 'ButtonDownFcn', '-property', 'PickableParts');
+            for h = reshape(graphics, 1, [])
+                if isprop(h, 'XData') || strcmp(h.Type, 'axes')
+                    graphCallbacks{end+1} = {h, h.ButtonDownFcn, h.PickableParts}; %#ok<AGROW>
+                    h.ButtonDownFcn = [];
+                    h.PickableParts = 'none';
+                end
+            end
+        end
+    end
+
+    function release()
+        for i = 1:numel(listeners)
+            if isvalid(listeners{i}); delete(listeners{i}); end
+        end
+        listeners = {};
+        for i = 1:numel(controls)
+            item = controls{i};
+            if isgraphics(item{1}); item{1}.Enable = item{2}; end
+        end
+        controls = {};
+        for i = 1:numel(graphCallbacks)
+            item = graphCallbacks{i};
+            if isgraphics(item{1})
+                item{1}.ButtonDownFcn = item{2};
+                item{1}.PickableParts = item{3};
+            end
+        end
+        graphCallbacks = {};
+        if active && isappdata(groot, KEY) && isequal(getappdata(groot, KEY), lease)
+            if ~isempty(scanner) && isvalid(scanner); scanner.mCurrentlyScanning = false; end
+            rmappdata(groot, KEY);
+        end
+        active = false;
+    end
+
+    function commDelay()
+        % Same inter-command gap as the original movement/monitor code.
+        clock = tic;
+        while toc(clock) < ClassMCS2.COMM_DELAY; end
+    end
+end

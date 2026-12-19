@@ -1,0 +1,239 @@
+classdef NewStripScanRunner < handle
+    % Point scan state machine. Injected motion/measurement permit hardware-free tests.
+    properties (SetAccess = private)
+        Plan
+        Data
+        Measured = 0
+        Status = 'Ready'
+        Message = ''
+        Position = [NaN NaN NaN]
+        Running = false
+    end
+    properties
+        Updated = []
+        Finished = []
+    end
+    properties (Access = private)
+        Motion
+        Measure
+        Timer = []
+        State = 'move'
+        Next = 1
+        Target
+        Sub
+        Linear
+        PhaseTime
+        MoveTime
+        InTick = false
+        StopRequested = false
+        Acquired = false
+    end
+    methods
+        function obj = NewStripScanRunner(plan, motion, measure)
+            obj.Plan = plan;
+            obj.Data = nan(plan.Shape);
+            obj.Motion = motion;
+            obj.Measure = measure;
+        end
+
+        function started = start(obj, useTimer)
+            if nargin < 2; useTimer = true; end
+            assert(~obj.Running && strcmp(obj.Status, 'Ready'), ...
+                'NewStripScan:Restart', 'Create a new run for each scan.');
+            started = false;
+            try
+                if ~obj.Motion.Begin(obj.Plan); return; end
+                obj.Acquired = true;
+                obj.Running = true;
+                obj.Status = 'Scanning';
+                obj.PhaseTime = tic;
+                if useTimer
+                    obj.Timer = timer('Name', 'NV_LAB_newStripScanRunner', ...
+                        'ExecutionMode', 'fixedSpacing', 'Period', 0.03, 'BusyMode', 'drop', ...
+                        'TimerFcn', @(~,~) obj.advance(), ...
+                        'ErrorFcn', @(~,~) obj.fail('Scan timer failed.'));
+                    start(obj.Timer);
+                end
+                started = true;
+            catch err
+                obj.fail(err.message);
+            end
+        end
+
+        function advance(obj)
+            if ~obj.Running || obj.InTick; return; end
+            obj.InTick = true;
+            cleanup = onCleanup(@() obj.leaveTick());
+            try
+                obj.Motion.Check();
+                if obj.StopRequested; obj.finish('Stopped', obj.Message); return; end
+                switch obj.State
+                    case 'move'
+                        [obj.Target, obj.Sub, obj.Linear] = NewStripScanPlan.point(obj.Plan, obj.Next);
+                        obj.MoveTime = tic;
+                        obj.Motion.Move(obj.Target); % Existing move path waits and pumps GUI events.
+                        obj.State = 'wait';
+                    case {'wait', 'returnWait'}
+                        state = obj.Motion.Read();
+                        obj.Position = state.Position;
+                        if ~state.Moving && all(state.InPosition)
+                            if strcmp(obj.State, 'returnWait')
+                                obj.finish('Completed', 'Scan complete; returned to centre.');
+                            elseif isempty(obj.Measure)
+                                obj.finish('Completed', 'Move complete.');
+                            else
+                                obj.PhaseTime = tic;
+                                obj.State = 'settle';
+                            end
+                        else
+                            obj.checkArrivalTimeout(state);
+                        end
+                        obj.publish();
+                    case 'settle'
+                        % Settling is separate from the acquisition integration time.
+                        state = obj.Motion.Read();
+                        obj.Position = state.Position;
+                        if state.Moving || ~all(state.InPosition)
+                            obj.State = 'wait'; % Wait for the controller, then restart the full settling delay.
+                            obj.checkArrivalTimeout(state);
+                            return
+                        end
+                        if toc(obj.PhaseTime) >= obj.Plan.SettleMs / 1000
+                            obj.State = 'measure';
+                        end
+                    case 'measure'
+                        state = obj.Motion.Read();
+                        obj.Position = state.Position;
+                        if state.Moving || ~all(state.InPosition)
+                            obj.State = 'wait';
+                            obj.checkArrivalTimeout(state);
+                            return
+                        end
+                        context = struct('Plan', obj.Plan, 'PointNumber', obj.Next, ...
+                            'Subscripts', obj.Sub, 'IsStopped', @() obj.isStopped());
+                        value = obj.Measure(obj.Plan.IntegrationMs, obj.Position, context);
+                        % Stop during acquisition must never schedule another point.
+                        if obj.StopRequested; obj.finish('Stopped', obj.Message); return; end
+                        obj.Motion.Check();
+                        validateattributes(value, {'numeric'}, {'real','finite','scalar'});
+                        obj.Data(obj.Linear) = value;
+                        obj.Measured = obj.Measured + 1;
+                        obj.Next = obj.Next + 1;
+                        obj.publish();
+                        if obj.StopRequested; obj.finish('Stopped', obj.Message); return; end
+                        if obj.Next > obj.Plan.TotalPoints
+                            if obj.Plan.ReturnToCentre
+                                obj.Target = obj.Plan.Centre;
+                                obj.MoveTime = tic;
+                                obj.Motion.Move(obj.Target);
+                                obj.State = 'returnWait';
+                            else
+                                obj.finish('Completed', 'Scan complete.');
+                            end
+                        else
+                            obj.State = 'move';
+                        end
+                end
+                if obj.StopRequested && obj.Running
+                    obj.finish('Stopped', obj.Message);
+                end
+            catch err
+                if obj.StopRequested || strcmp(err.identifier, 'NewStripScan:Stopped')
+                    obj.stop();
+                else
+                    obj.fail(err.message);
+                end
+            end
+        end
+
+        function stop(obj)
+            if ~obj.Running; return; end
+            if obj.StopRequested
+                if ~obj.InTick; obj.finish('Stopped', obj.Message); end
+                return
+            end
+            obj.StopRequested = true; % Latch BEFORE any call which may dispatch GUI events.
+            obj.Message = 'Stopped; measured data retained.';
+            try
+                obj.Motion.Stop();
+            catch err
+                obj.Message = ['Stopped; HALT failed: ' err.message];
+            end
+            if ~obj.InTick; obj.finish('Stopped', obj.Message); end
+        end
+
+        function fail(obj, message)
+            obj.StopRequested = true;
+            if obj.Acquired
+                try
+                    obj.Motion.Stop();
+                catch err
+                    message = [message ' HALT failed: ' err.message];
+                end
+            end
+            obj.finish('Failed', message);
+        end
+
+        function tf = isStopped(obj)
+            tf = obj.StopRequested || ~obj.Running;
+        end
+
+        function delete(obj)
+            obj.stop();
+            obj.disposeTimer();
+        end
+    end
+    methods (Access = private)
+        function checkArrivalTimeout(obj, state)
+            % Bound repeated loss of In position without treating encoder noise
+            % as movement. The settling allowance is separate from move timeout.
+            if toc(obj.MoveTime) > obj.Plan.MoveTimeoutSeconds + obj.Plan.SettleMs / 1000
+                error('NewStripScan:Timeout', ...
+                    'Timed out waiting for controller readiness: Moving=%d; In position X=%d, Y=%d, Z=%d.', ...
+                    state.Moving, state.InPosition(1), state.InPosition(2), state.InPosition(3));
+            end
+        end
+        function leaveTick(obj)
+            obj.InTick = false;
+            if obj.StopRequested && obj.Running
+                obj.finish('Stopped', obj.Message);
+            end
+        end
+        function publish(obj)
+            if ~isempty(obj.Updated); obj.Updated(obj); end
+        end
+        function finish(obj, status, message)
+            obj.Running = false;
+            obj.Status = status;
+            obj.Message = message;
+            obj.disposeTimer();
+            if obj.Acquired
+                obj.Acquired = false;
+                try
+                    obj.Motion.End();
+                catch err
+                    obj.Message = [obj.Message ' Cleanup: ' err.message];
+                end
+            end
+            try
+                obj.publish();
+            catch err
+                obj.Message = [obj.Message ' Result update: ' err.message];
+            end
+            if ~isempty(obj.Finished)
+                try
+                    obj.Finished(obj);
+                catch err
+                    obj.Message = [obj.Message ' UI cleanup: ' err.message];
+                end
+            end
+        end
+        function disposeTimer(obj)
+            if ~isempty(obj.Timer) && isvalid(obj.Timer)
+                stop(obj.Timer);
+                delete(obj.Timer);
+            end
+            obj.Timer = [];
+        end
+    end
+end

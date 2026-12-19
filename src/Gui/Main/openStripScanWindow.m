@@ -2,16 +2,16 @@ function openStripScanWindow()
 %OPENSTRIPSCANWINDOW Strip scan window, opened by the "new" button together
 %   with the SmarAct MCS2 window (openNewScanWindow).
 %
-%   INTERFACE ONLY (19 Dec 2026): sets up a line, 2D or 3D scan around a
-%   centre point. START and STOP are disabled. This window calls no device
-%   and never moves the stage.
+%   Point scans with REAL stage movement and SIMULATED intensity. The
+%   existing ClassMCS2.move path handles motion; no photon acquisition or
+%   gating is performed. Each scan has a separate persistent result window.
 %
 %   CENTRE (um): editable. "Get current centre" (ticked) makes the centre
 %     follow the position the SmarAct window last read (taken from that
 %     window, not from the controller); the boxes are then greyed.
 %   PER AXIS: Order (off / 1 / 2 / 3), Range (um) and Step (nm) are set by
 %     the user; Points, From and To (um) = centre -/+ range/2 are shown.
-%     Order 1 = strip axis (one Time Tagger read per strip),
+%     Order 1 = strip axis (fastest point sequence),
 %           2 = steps once after each strip,
 %           3 = steps once after each 2D image.
 %     1 axis on = line, 2 = 2D (any pair), 3 = 3D (2D images repeated
@@ -23,7 +23,7 @@ function openStripScanWindow()
 %     Step*(Points-1), so pixels are exactly one step apart.
 %   LIMITS: main GUI soft limits (ClassMCS2.ReturnLimits, stored values
 %     only) within the hard limits. From / To outside them turn red.
-%   OPTIONS: dwell and settle (ms), laser, "Back and forth" (unticked =
+%   OPTIONS: integration time and settle (ms), "Back and forth" (unticked =
 %     every strip in the same direction), "Return to centre when done".
 %   The plot shows the planned scan area. The time is a rough estimate.
 %   Only one window is open at a time; "new" again brings it to the front.
@@ -41,8 +41,8 @@ function openStripScanWindow()
     MAX_DOTS = 2500;        % plot pixel dots only up to this many
     % rough time estimate (guesses until measured on the stage)
     MOVE_MS = 30;           % one pixel move + software, ms
-    STRIP_S_SAME = 0.5;     % per strip, same direction (return move + read), s
-    STRIP_S_BF = 0.1;       % per strip, back and forth (read), s
+    STRIP_S_SAME = 0.5;     % rough per-strip turnaround/software overhead, s
+    STRIP_S_BF = 0.1;       % rough per-strip overhead when snaking, s
 
     C_ON    = [0.20 0.70 0.30];
     C_OFF   = [0.82 0.82 0.82];
@@ -75,13 +75,13 @@ function openStripScanWindow()
     fig = uifigure('Name', 'new - Strip scan', 'Tag', WINDOW_TAG, ...
         'Position', figPos, 'Color', [0.97 0.97 0.98]);
     root = uigridlayout(fig, [8 1], ...
-        'RowHeight', {30, 66, 172, 24, 62, 40, '1x', 22}, ...
+        'RowHeight', {30, 66, 172, 24, 82, 40, '1x', 22}, ...
         'Padding', [12 10 12 10], 'RowSpacing', 8);
 
     % header
     hdr = uigridlayout(root, [1 2], 'ColumnWidth', {'fit', '1x'}, 'Padding', [0 0 0 0]);
     uilabel(hdr, 'Text', 'Strip scan', 'FontSize', 18, 'FontWeight', 'bold');
-    uilabel(hdr, 'Text', 'Interface only: START is not active yet, nothing is sent to any device', ...
+    uilabel(hdr, 'Text', 'REAL stage motion | SIMULATED intensity', ...
         'FontSize', 12, 'FontColor', C_GREY, 'HorizontalAlignment', 'right');
 
     % centre
@@ -156,38 +156,41 @@ function openStripScanWindow()
     % options
     pnlO = uipanel(root, 'Title', 'Options', 'FontWeight', 'bold', 'FontSize', 13, ...
         'BackgroundColor', 'white');
-    gO = uigridlayout(pnlO, [1 9], ...
-        'ColumnWidth', {'fit', 70, 'fit', 70, 'fit', 90, 'fit', 'fit', '1x'}, ...
-        'Padding', [10 6 10 6], 'ColumnSpacing', 8, 'BackgroundColor', 'white');
-    uilabel(gO, 'Text', 'Dwell (ms)', 'FontSize', 12);
-    edtDwell = uieditfield(gO, 'numeric', 'Value', 10, 'ValueDisplayFormat', '%g', ...
+    gO = uigridlayout(pnlO, [2 6], 'RowHeight', {24, 24}, ...
+        'ColumnWidth', {'fit', 80, 'fit', 80, 'fit', '1x'}, ...
+        'Padding', [10 6 10 6], 'ColumnSpacing', 8, 'RowSpacing', 6, 'BackgroundColor', 'white');
+    uilabel(gO, 'Text', 'Integration time (ms)', 'FontSize', 12);
+    edtIntegration = uieditfield(gO, 'numeric', 'Value', 10, 'ValueDisplayFormat', '%g', ...
         'Limits', [0 Inf], 'LowerLimitInclusive', 'off', 'FontSize', 13, ...
-        'Tooltip', 'Gate length per pixel (Pulse Streamer)', 'ValueChangedFcn', @(~,~) updateAll());
+        'Tooltip', 'Photon acquisition duration per point, passed to the measurement callback (currently simulated)', ...
+        'ValueChangedFcn', @(~,~) updateAll());
     uilabel(gO, 'Text', 'Settle (ms)', 'FontSize', 12);
     edtSettle = uieditfield(gO, 'numeric', 'Value', 5, 'ValueDisplayFormat', '%g', ...
         'Limits', [0 Inf], 'FontSize', 13, ...
-        'Tooltip', 'Wait after the stage arrives, before the gate opens', ...
+        'Tooltip', 'Separate settling delay after movement completes, before measuring', ...
         'ValueChangedFcn', @(~,~) updateAll());
     uilabel(gO, 'Text', 'Laser', 'FontSize', 12);
-    % (ddLaser and chkRet are read by START, which is not active yet)
     ddLaser = uidropdown(gO, 'Items', {'Green', 'STED'}, 'Value', 'Green', 'FontSize', 12, ...
-        'Tooltip', 'The AOM the Pulse Streamer opens during the gate'); %#ok<NASGU>
+        'Enable', 'off', 'Tooltip', 'Reserved for future acquisition; simulated measurement does not control lasers');
 
     chkBF = uicheckbox(gO, 'Text', 'Back and forth', 'Value', false, 'FontSize', 12, ...
         'Tooltip', 'Unticked: every strip runs in the same direction', ...
         'ValueChangedFcn', @(~,~) updateAll());
-    chkRet = uicheckbox(gO, 'Text', 'Return to centre when done', 'Value', true, 'FontSize', 12); %#ok<NASGU>
+    chkBF.Layout.Column = [1 2];
+    chkRet = uicheckbox(gO, 'Text', 'Return to centre when done', 'Value', true, 'FontSize', 12);
+    chkRet.Layout.Row = 2; chkRet.Layout.Column = [3 6];
 
     % buttons
     gB = uigridlayout(root, [1 3], 'ColumnWidth', {130, 130, '1x'}, 'Padding', [0 0 0 0], ...
         'ColumnSpacing', 10);
-    btnStart = uibutton(gB, 'Text', 'START', 'FontSize', 16, 'FontWeight', 'bold', ...
+    btnStart = uibutton(gB, 'Text', 'Scan', 'FontSize', 16, 'FontWeight', 'bold', ...
         'FontColor', 'white', 'BackgroundColor', C_OFF, 'Enable', 'off', ...
-        'Tooltip', 'Not active yet: interface only');
-    uibutton(gB, 'Text', 'STOP', 'FontSize', 16, 'FontWeight', 'bold', ...
+        'Tooltip', 'REAL stage movement; SIMULATED intensity in a new result window', ...
+        'ButtonPushedFcn', @(~,~) startScan());
+    btnStop = uibutton(gB, 'Text', 'Stop', 'FontSize', 16, 'FontWeight', 'bold', ...
         'FontColor', 'white', 'BackgroundColor', C_OFF, 'Enable', 'off', ...
-        'Tooltip', 'Not active yet: interface only');
-    uilabel(gB, 'Text', 'Not started', 'FontSize', 13, 'FontColor', C_GREY);
+        'Tooltip', 'Halt motion and retain all measured data', 'ButtonPushedFcn', @(~,~) stopScan());
+    lblStatus = uilabel(gB, 'Text', 'SIMULATED intensity; real stage motion', 'FontSize', 12, 'FontColor', C_GREY);
 
     % plan / live plot (in its own panel and grid)
     pnlP = uipanel(root, 'Title', 'Scan area', 'FontWeight', 'bold', 'FontSize', 13, ...
@@ -204,6 +207,10 @@ function openStripScanWindow()
     % =================== start ===================
     order = [1 2 0];        % default: 2D XY, strips along X
     lastCentre = nan(1, 3);
+    scanRun = [];
+    scanStarting = false;
+    setappdata(fig, 'ApplyRegion', @applyRegion);
+    setappdata(fig, 'MeasurementFcn', @newStripScanSimulatedMeasurement);
     for iAx = 1:3
         calcPoints(iAx);
     end
@@ -212,19 +219,16 @@ function openStripScanWindow()
 
     t = timer('Name', TIMER_NAME, 'Period', 1, 'ExecutionMode', 'fixedSpacing', ...
         'BusyMode', 'drop', 'TimerFcn', @(~,~) safeTick());
-    % Close: plain MATLAB calls only (no function of this file), so the
-    % window still closes if this file was edited while it was open.
-    % Stops and deletes the timer (if any), then the window.
-    fig.CloseRequestFcn = @(src,~) cellfun(@feval, { ...
-        @() arrayfun(@stop, timerfind('Name', TIMER_NAME)), ...
-        @() arrayfun(@delete, timerfind('Name', TIMER_NAME)), ...
-        @() delete(src)});
+    fig.CloseRequestFcn = @(~,~) closeWindow();
     start(t);
 
     % =================== callbacks ===================
     function safeTick()
         try
-            if isvalid(fig) && chkCur.Value && pullCurrent()
+            if isvalid(fig)
+                if chkCur.Value && ~isRunning() && ~isappdata(groot, 'NV_LAB_newStripScanLease')
+                    pullCurrent();
+                end
                 updateAll();
             end
         catch err
@@ -397,11 +401,12 @@ function openStripScanWindow()
                         pts(3), names(3), pts(1), pts(2), pts(3), nPix);
             end
             perStrip = ternary(chkBF.Value, STRIP_S_BF, STRIP_S_SAME);
-            tSec = nPix * (edtDwell.Value + edtSettle.Value + MOVE_MS) / 1000 + nStrips * perStrip;
+            tSec = nPix * (edtSettle.Value + MOVE_MS) / 1000 + nStrips * perStrip;
             lblSum.Text = sprintf('%s · about %s', head, fmtDuration(tSec));
             lblSum.FontColor = C_TEXT;
-            lblSum.Tooltip = sprintf(['Rough estimate: per pixel dwell + settle + %d ms (move), ', ...
-                'per strip %.1f s. To be measured on the stage.'], MOVE_MS, perStrip);
+            lblSum.Tooltip = sprintf(['Motion/settling estimate: per pixel settle + %d ms (move), ', ...
+                'per strip %.1f s. Simulated measurement returns immediately; ', ...
+                'integration time is passed to acquisition, not used as an idle delay.'], MOVE_MS, perStrip);
         end
 
         % messages
@@ -412,16 +417,118 @@ function openStripScanWindow()
             msgs{end+1} = ['Outside the limits: ' strjoin(parts, '; ')];
         end
         if ~limOk
-            msgs{end+1} = 'Main GUI soft limits not available (stage object not found): hard limits used.';
+            msgs{end+1} = 'Main GUI soft limits not available: hard limits used for preview only; Scan is disabled.';
         end
         lblMsg.Text = strjoin(msgs, '   ');
         lblMsg.FontColor = ternary(isempty(badAxes), C_AMBER, C_RED);
 
-        % START stays disabled in this version (interface only)
-        btnStart.Enable = 'off';
-        btnStart.BackgroundColor = C_OFF;
+        busy = isRunning() || scanStarting || isappdata(groot, 'NV_LAB_newStripScanLease');
+        scanner = getObjByName(StageScanner.NAME);
+        busy = busy || (~isempty(scanner) && scanner.mCurrentlyScanning);
+        canStart = nOn > 0 && isempty(badAxes) && limOk && ~busy;
+        if nOn > 0 && prod(nPts(axOrder)) > 2e6
+            canStart = false;
+            lblMsg.Text = 'At most 2,000,000 points per scan. Reduce ranges or increase steps.';
+        end
+        btnStart.Enable = ternary(canStart, 'on', 'off');
+        btnStart.BackgroundColor = ternary(canStart, C_ON, C_OFF);
+        btnStop.Enable = ternary(isRunning(), 'on', 'off');
+        btnStop.BackgroundColor = ternary(isRunning(), C_RED, C_OFF);
 
         drawPlan(centre, axOrder, ~isempty(badAxes));
+    end
+
+    % =================== scan execution (new button only) ===================
+    function tf = isRunning()
+        tf = ~isempty(scanRun) && isvalid(scanRun) && scanRun.Running;
+    end
+
+    function startScan()
+        if isRunning() || scanStarting; return; end
+        scanStarting = true;
+        cleanup = onCleanup(@() endStart());
+        result = [];
+        try
+            centre = [edtC.Value];
+            vectors = num2cell(centre);
+            for a = find(order > 0)
+                vectors{a} = axisPoints(a, centre);
+            end
+            config = struct('Centre', centre, 'Order', order, 'Vectors', {vectors}, ...
+                'IntegrationMs', edtIntegration.Value, 'SettleMs', edtSettle.Value, ...
+                'BackAndForth', chkBF.Value, 'ReturnToCentre', chkRet.Value, 'Laser', ddLaser.Value);
+            plan = NewStripScanPlan.build(config);
+            measure = getappdata(fig, 'MeasurementFcn');
+            assert(isa(measure, 'function_handle'), 'MeasurementFcn must be a function handle.');
+            scanRun = NewStripScanRunner(plan, newStripScanStageInterface(fig), measure);
+            result = NewStripScanResult(plan, @newStripScanApplyRegion, 'off');
+            scanRun.Updated = @(r) scanUpdated(r, result);
+            scanRun.Finished = @(r) scanFinished(r, result);
+            setappdata(fig, 'ScanRun', scanRun);
+            if scanRun.start()
+                result.attach(scanRun);
+                result.Figure.Visible = 'on';
+                lblStatus.Text = 'Scanning: REAL motion / SIMULATED intensity';
+            elseif strcmp(scanRun.Status, 'Failed')
+                result.attach(scanRun);
+                result.Figure.Visible = 'on';
+            else
+                delete(result);
+                lblStatus.Text = 'Cancelled; no motion sent.';
+            end
+        catch err
+            if isRunning(); scanRun.stop(); end
+            if ~isempty(result) && isvalid(result); delete(result); end
+            if isvalid(fig); lblStatus.Text = err.message; end
+        end
+    end
+
+    function endStart()
+        scanStarting = false;
+        if isvalid(fig); updateAll(); end
+    end
+
+    function stopScan()
+        if isRunning(); scanRun.stop(); end
+    end
+
+    function scanUpdated(run, result)
+        if isvalid(result); result.sync(run); end
+        if isvalid(fig)
+            lblStatus.Text = sprintf('%s: %d / %d (SIMULATED)', run.Status, run.Measured, run.Plan.TotalPoints);
+        end
+    end
+
+    function scanFinished(run, result)
+        scanUpdated(run, result);
+        if isvalid(fig)
+            lblStatus.Text = [run.Status ': ' run.Message];
+            updateAll();
+        end
+    end
+
+    function applyRegion(plan)
+        % Only edits this form; an active run owns its separate plan snapshot.
+        chkCur.Value = false;
+        order = plan.Order;
+        for a = 1:3
+            edtC(a).Value = plan.Centre(a);
+            v = plan.Vectors{a};
+            if numel(v) > 1
+                edtStep(a).Value = (v(2)-v(1)) * 1000; % um -> nm
+                wantRange(a) = v(end)-v(1);
+                calcPoints(a);
+            end
+        end
+        refreshOrderItems();
+        curChanged();
+        lblStatus.Text = 'Selected region ready for NEXT scan; active parameters are unchanged.';
+    end
+
+    function closeWindow()
+        stopScan();
+        if isvalid(t); stop(t); delete(t); end
+        delete(fig); % result windows and their data remain open
     end
 
     function drawPlan(centre, axOrder, isBad)

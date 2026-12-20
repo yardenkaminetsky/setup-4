@@ -77,7 +77,10 @@ function res = alignStedTilt(opts)
 %   S = scanFcn(kind, c, oo) with kind 'xy' | 'xz' | 'yz', c = [x y z] the
 %   scan's centre, oo.window [a b], oo.points [na nb]; S.img (rows = b),
 %   S.a, S.b the two axes), turnFcn [] (tests: tf = turnFcn(q) after each
-%   pass scan, true = as the 'Wrong way - turn around' button).
+%   pass scan, true = as the 'Wrong way - turn around' button),
+%   leanPart 'all' ('upper': steer by the angle of the UPPER part only -
+%   rows from upperFrom 0.8 um above the bead's centre, see upperLean; the
+%   centre still follows the bead; used by alignStedTail with sted2).
 % 'Wrong way - turn around' (the button above the row, any time in a pass):
 % the pass ends after the scan that is running, as if it reached its edge.
 % In pass 1 the mirror then goes the other way (pass 2); in pass 2 or a
@@ -199,7 +202,9 @@ if o.live, V = makeView(); end
 settingsLine = sprintf(['mirror %s only (xz: its %s, yz: its %s); axes %s; aligned when both %s; steered by the %s; ' ...
     'edge = %s; at most %d rounds, %d steps each way; steps %d (%d..%d); %d points on every ' ...
     'axis (x, y, z); xy %.1f x %.1f um, xz/yz %.1f x %.1f um; %g ms per point, %s scans'], o.mirror, ...
-    axLetter(o.mirrorAxes(1)), axLetter(o.mirrorAxes(2)), strjoin(axisList, ' then '), doneWords(), o.steerBy, edgeWords(), ...
+    axLetter(o.mirrorAxes(1)), axLetter(o.mirrorAxes(2)), strjoin(axisList, ' then '), doneWords(), ...
+    ifelse(strcmp(o.leanPart, 'upper'), sprintf('lean of the UPPER part (z > centre + %.1f um)', o.upperFrom), o.steerBy), ...
+    edgeWords(), ...
     o.maxRounds, o.maxTravel, o.step, o.minStep, o.maxStep, o.points, o.xyWindow, o.xyWindow, o.tiltWindow(1), ...
     o.tiltWindow(2), 1000 * o.pixelTime, ifelse(o.fastScan, 'fast', 'slow'));
 fprintf(['\nalignStedTilt: the bead at x %.3f, y %.3f, z %.3f um.\n%s\n' ...
@@ -674,6 +679,15 @@ end
                 end
             end
             q = tiltSymmetry(S.img, S.a, S.b, struct('hint', [c(hIdx) c(3)]));
+            if strcmp(o.leanPart, 'upper') && ~q.lost
+                % steer by the UPPER part's angle (the tilted line above the
+                % bead); the centre still follows the bead itself
+                U = upperLean(S.img, S.a, S.b, q, struct('upperFrom', o.upperFrom));
+                q.leanAll = q.lean; q.lean = U.lean; q.angle = U.angle;
+                if ~isfinite(U.lean)
+                    fprintf('      (no upper part to measure: %d rows with light above the bead - this scan does not steer)\n', U.nRows);
+                end
+            end
             note = jumpNote; stopNote = '';
             if ~q.lost
                 newC = c; newC(hIdx) = q.c(1); newC(3) = q.c(2); newC = snapC(newC);
@@ -1211,7 +1225,8 @@ o = struct('centre', [], 'z', [], 'mirror', 'sted1', 'mirrorAxes', [1 2], 'axes'
     'maxScansPass', 40, 'tolLean', 0.005, 'tolSym', 0.03, 'maxGuide', 8, 'maxJump', 1.0, 'xyWindow', 2.5, ...
     'points', 25, 'tiltWindow', [3 4.5], 'pixelTime', 0.005, 'fastScan', false, ...
     'autoSave', [], 'scanRetries', 2, 'zeroWait_s', 0, 'jumpCheck', true, 'settle_s', 0.2, 'ask', true, 'answerFcn', [], 'live', true, ...
-    'outDir', 'C:\lab\piezoMirrorCalibration', 'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', [], 'turnFcn', []);
+    'outDir', 'C:\lab\piezoMirrorCalibration', 'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', [], 'turnFcn', [], ...
+    'leanPart', 'all', 'upperFrom', 0.8);
 fn = fieldnames(opts);
 for k = 1:numel(fn)
     if ~isfield(o, fn{k}), error('alignStedTilt:opts', 'Unknown option "%s".', fn{k}); end
@@ -1229,6 +1244,9 @@ if numel(o.mirrorAxes) ~= 2 || ~all(ismember(o.mirrorAxes, [1 2]))
     error('alignStedTilt:opts', 'mirrorAxes = [axis for xz, axis for yz], each 1 (x) or 2 (y).');
 end
 o.steerBy = lower(char(o.steerBy));
+if ~any(strcmp(o.leanPart, {'all', 'upper'}))
+    error('alignStedTilt:opts', 'leanPart: ''all'' (default: the whole bead''s lean) or ''upper'' (the part above the bead).');
+end
 if ~any(strcmp(o.steerBy, {'lean', 'sym'}))
     error('alignStedTilt:opts', 'steerBy: ''lean'' (default: aim for lean 0) or ''sym'' (aim for the best symmetry).');
 end

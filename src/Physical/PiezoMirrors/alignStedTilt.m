@@ -22,10 +22,11 @@ function res = alignStedTilt(opts)
 %      (lines after the jump moved back; IMAGE FIXED is printed) and measured.
 %   STEERED BY THE LEAN (steerBy 'lean', the default since 20 Dec 2026):
 %   3. |lean| already <= doneLean: nothing to do on this axis this round.
-%   4. pass 1: the mirror steps + (one scan per step) until the lean has
+%   4. pass 1: the mirror steps (step 200 each; xz +, yz -: firstDir), one
+%      scan per step, until the lean has
 %      crossed 0 by leanPast, or |lean| is leanGrow worse than its best
 %      (the wrong way), dimFrac, or maxTravel. Smaller steps near lean 0.
-%   5. pass 2: steps - back across the start, to the edge on the other side.
+%   5. pass 2: the other way, back across the start, to the edge on the other side.
 %   6. the best point: where a straight line through pass 2's leans
 %      crosses 0. 7. as below, steered to lean 0 (within tolLean).
 %   Rounds repeat until both axes have |lean| <= doneLean one after the
@@ -36,7 +37,7 @@ function res = alignStedTilt(opts)
 %      edgeDrop below the best seen so far (the edge), the bead is dimmer
 %      than dimFrac of its start, or maxTravel steps. Smaller steps near
 %      the edge.
-%   5. pass 2: steps - back across the start, to the edge on the other side.
+%   5. pass 2: the other way, back across the start, to the edge on the other side.
 %   6. the best point, from pass 2's scans (all moved the same way, so their
 %      counters agree): the middle between the two sides where the symmetry
 %      is edgeDrop/2 below its best (else the most symmetric scan), and the
@@ -56,8 +57,10 @@ function res = alignStedTilt(opts)
 %   moves for xz and for yz), axes 'yx' ('xy' = xz first, 'x' = xz only, 'y' = yz only;
 %   the order is the order of the letters), maxRounds 4, steerBy 'lean'
 %   ('sym' = the old way), doneLean 0.03, leanPast 0.05, leanGrow 0.1, doneSym 0.95,
-%   edgeDrop 0.1, dimFrac 0.3, step 50, minStep 5 (steering), passMinStep 20
-%   (the smallest step in a pass), maxStep 80, maxTravel
+%   edgeDrop 0.1, dimFrac 0.3, step 200 (every step of a pass; passAdapt true =
+%   grow and shrink it as before), minStep 5 (steering), passMinStep 20
+%   (the smallest step in a pass), firstDir [1 -1] (pass 1's direction for
+%   [xz yz]: xz starts +, yz starts -), maxStep 80, maxTravel
 %   600 (steps each way from the axis' start), maxScansPass 40, tolLean
 %   0.03, tolSym 0.03, maxGuide 8, maxJump 1.0 um (the bead between two
 %   scans, + 1 nm per mirror step moved), points 25 (the same number of
@@ -275,21 +278,22 @@ end
             finish(sprintf('already symmetric (%.3f >= %.2f): no move', q.sym, o.doneSym)); return
         end
 
-        % ---- pass 1: + to the edge ----
+        % ---- pass 1: firstDir (xz +, yz -) to the edge ----
+        d1 = o.firstDir(ax);
         if byLean
             edgeTxt = sprintf('until the lean is %.2f past 0 (the edge), or %.2f worse than its best', o.leanPast, o.leanGrow);
         else
             edgeTxt = sprintf('until the symmetry is %.2f below its best (the edge)', o.edgeDrop);
         end
-        status(sprintf('ROUND %d, %s - PASS 1: %s %s + steps', iRound, upper(kn), o.mirror, axLetter(mAx)), ...
+        status(sprintf('ROUND %d, %s - PASS 1: %s %s %s steps', iRound, upper(kn), o.mirror, axLetter(mAx), sgnTxt(d1)), ...
             sprintf('one %s scan per step, %s', kn, edgeTxt));
-        [P.edge1, P.why1] = sweep(+1, 1);
+        [P.edge1, P.why1] = sweep(d1, 1);
         if stayAligned, P.choice = 'stay'; P.reached = true; finish(P.why1); return; end
         if ~isempty(userKind), finish(P.why1); return; end
         % ---- pass 2: - across to the other edge ----
-        status(sprintf('ROUND %d, %s - PASS 2: %s %s - steps', iRound, upper(kn), o.mirror, axLetter(mAx)), ...
+        status(sprintf('ROUND %d, %s - PASS 2: %s %s %s steps', iRound, upper(kn), o.mirror, axLetter(mAx), sgnTxt(-d1)), ...
             sprintf('back across the start to the edge on the other side, %s', edgeTxt));
-        [P.edge2, P.why2] = sweep(-1, 2);
+        [P.edge2, P.why2] = sweep(-d1, 2);
         if stayAligned, P.choice = 'stay'; P.reached = true; finish(P.why2); return; end
         if ~isempty(userKind), finish(P.why2); return; end
 
@@ -371,7 +375,9 @@ end
                 why = sprintf('the edge: symmetry %.3f, %.3f below the best %.3f', q.sym, best - q.sym, best);
                 edgeCnt = counter(); return
             end
-            if q.sym <= best - 0.6 * o.edgeDrop
+            if ~o.passAdapt
+                % fixed step: always o.step
+            elseif q.sym <= best - 0.6 * o.edgeDrop
                 S = max(o.minStep, round(S / 2));           % near the edge: small steps
             elseif abs(q.sym - prev) < 0.02
                 S = min(o.maxStep, 2 * S);                  % hardly changes: bigger steps
@@ -416,7 +422,9 @@ end
                     abs(q.lean) - best, best);
                 edgeCnt = counter(); return
             end
-            if abs(q.lean - prev) < 0.02
+            if ~o.passAdapt
+                % fixed step: always o.step (200)
+            elseif abs(q.lean - prev) < 0.02
                 S = min(o.maxStep, 2 * S);                  % the lean hardly changes: bigger steps
             elseif abs(q.lean) < abs(prev) && abs(q.lean) <= 2 * o.leanPast
                 S = max(o.passMinStep, round(S / 2));       % really getting closer to 0: smaller steps
@@ -469,7 +477,10 @@ end
         % steerBy 'lean': where a straight line through pass 2's leans
         % (against the counter) crosses 0
         k = find(rec.pass == 2 & isfinite(rec.lean));
-        if numel(k) < 3, B.why = sprintf('only %d usable scans in pass 2', numel(k)); return; end
+        if numel(k) < 3      % few pass-2 scans (big steps): use pass 1's and the start too
+            k = find(ismember(rec.pass, [0 1 2]) & isfinite(rec.lean));
+        end
+        if numel(k) < 3, B.why = sprintf('only %d usable scans', numel(k)); return; end
         cc = rec.cnt(k); L = rec.lean(k); s = rec.sym(k);
         near = abs(L) <= 0.3;
         if nnz(near) < 3, [~, ord] = sort(abs(L)); near = false(size(L)); near(ord(1:3)) = true; end
@@ -1058,7 +1069,7 @@ k = find(strcmp(kn, {'xz', 'yz'}));
 end
 
 function s = passName(p)
-names = {'start', 'pass+', 'pass-', 'to-best', 'to-start'};
+names = {'start', 'pass1', 'pass2', 'to-best', 'to-start'};
 s = names{p + 1};
 end
 
@@ -1091,7 +1102,7 @@ end
 function o = defaults(opts)
 o = struct('centre', [], 'z', [], 'mirror', 'sted1', 'mirrorAxes', [1 2], 'axes', 'yx', 'maxRounds', 4, ...
     'steerBy', 'lean', 'doneLean', 0.03, 'leanPast', 0.05, 'leanGrow', 0.1, ...
-    'doneSym', 0.95, 'edgeDrop', 0.1, 'dimFrac', 0.3, 'step', 50, 'minStep', 5, 'passMinStep', 20, 'maxStep', 80, 'maxTravel', 600, ...
+    'doneSym', 0.95, 'edgeDrop', 0.1, 'dimFrac', 0.3, 'step', 200, 'passAdapt', false, 'firstDir', [1 -1], 'minStep', 5, 'passMinStep', 20, 'maxStep', 80, 'maxTravel', 600, ...
     'maxScansPass', 40, 'tolLean', 0.03, 'tolSym', 0.03, 'maxGuide', 8, 'maxJump', 1.0, 'xyWindow', 4.4, ...
     'points', 25, 'tiltWindow', [3 4.5], 'pixelTime', 0.005, 'fastScan', false, ...
     'autoSave', [], 'scanRetries', 2, 'zeroWait_s', 30, 'jumpCheck', true, 'settle_s', 0.2, 'ask', true, 'answerFcn', [], 'live', true, ...
@@ -1127,4 +1138,8 @@ end
 function s = axLetter(k)
 s = 'xy';
 s = s(k);
+end
+
+function s = sgnTxt(d)
+if d > 0, s = '+'; else, s = '-'; end
 end

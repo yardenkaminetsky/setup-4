@@ -61,7 +61,7 @@ T1 = readtable(fullfile(d1(1).folder, d1(1).name, 'scans.csv'), 'Delimiter', ','
 walked = A1(~[A1.skipped] & strcmp({A1.choice}, 'go'));
 nTo = nnz(strcmp(T1.pass, 'to-best'));
 check(~isempty(walked) && all([walked.reached]) && nTo >= numel(walked), sprintf(['to the best point steered by ' ...
-    'scans: %d to-best scans for %d walks, all reached'], nTo, numel(walked)));
+    'scans: %d to-best scans for %d walks, reached %s'], nTo, numel(walked), mat2str([walked.reached])));
 check(all(ismember(T1.kind, {'xy', 'xz', 'yz'})) && nnz(strcmp(T1.kind, 'xy')) >= 2, sprintf('scans.csv: %d scans (%d xy, %d xz, %d yz)', ...
     height(T1), nnz(strcmp(T1.kind, 'xy')), nnz(strcmp(T1.kind, 'xz')), nnz(strcmp(T1.kind, 'yz'))));
 check(all(T1.na == 25 & T1.nb == 25), sprintf('the same number of points on x, y and z in every scan: %s x %s', ...
@@ -176,7 +176,7 @@ check(~isempty(st12) && contains(string(T12.note(st12)), 'IMAGE FIXED') && abs(l
 
 % ---------------- 13. an aligned point during a pass: "stay here" ends the axis there ----------------
 resetBead([0.30 -0.25]); nScan = 0;
-o13 = common; o13.axes = 'x'; o13.maxRounds = 1; o13.answerFcn = @(P) answer13(P);
+o13 = common; o13.axes = 'x'; o13.maxRounds = 1; o13.answerFcn = @(P) answer13(P); o13.step = 20; o13.passAdapt = true;   % small steps, so a pass scan lands on lean ~0
 res13 = alignStedTilt(o13);
 l13 = truth();
 check(strcmp(res13.axes(1).choice, 'stay') && contains(res13.axes(1).why, 'aligned point') && abs(l13(1)) <= 0.06, ...

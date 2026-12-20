@@ -141,6 +141,8 @@ end
 userKind = '';          % '' | 'now' (STOP) | 'abort' (a check stopped the run)
 abortWhy = '';
 autoGo = false;         % "Go, and don't ask again"
+stayAligned = false;    % this axis: you chose to stay at an aligned point found during a pass
+askedAligned = false;   % this axis: already asked (asked once per axis and round)
 nScans = 0; scanLog = {};
 iRound = 0; kindNow = 'xz'; mAx = o.mirrorAxes(1); hIdx = 1; cnt0 = 0; peak0 = NaN;
 movedSince = 0;         % mirror steps since the last scan (the jump guard)
@@ -230,7 +232,7 @@ end
             'cntEnd', NaN, 'symStart', NaN, 'leanStart', NaN, 'skipped', false, 'edge1', NaN, 'why1', '', ...
             'edge2', NaN, 'why2', '', 'best', [], 'choice', '', 'reached', false, 'symEnd', NaN, 'leanEnd', NaN, ...
             'nScans', 0, 'why', '', 'resultLine', '');
-        rec = emptyRec();
+        rec = emptyRec(); stayAligned = false; askedAligned = false;
         cnt0 = counter(); P.cntStart = cnt0; n0 = nScans;
         fprintf('\n======== round %d: %s | %s %s ========\n', iRound, upper(kn), o.mirror, axLetter(mAx));
         status(sprintf('ROUND %d, %s: xy scan to find the bead''s middle', iRound, upper(kn)), ...
@@ -268,11 +270,13 @@ end
         status(sprintf('ROUND %d, %s - PASS 1: %s %s + steps', iRound, upper(kn), o.mirror, axLetter(mAx)), ...
             sprintf('one %s scan per step, %s', kn, edgeTxt));
         [P.edge1, P.why1] = sweep(+1, 1);
+        if stayAligned, P.choice = 'stay'; P.reached = true; finish(P.why1); return; end
         if ~isempty(userKind), finish(P.why1); return; end
         % ---- pass 2: - across to the other edge ----
         status(sprintf('ROUND %d, %s - PASS 2: %s %s - steps', iRound, upper(kn), o.mirror, axLetter(mAx)), ...
             sprintf('back across the start to the edge on the other side, %s', edgeTxt));
         [P.edge2, P.why2] = sweep(-1, 2);
+        if stayAligned, P.choice = 'stay'; P.reached = true; finish(P.why2); return; end
         if ~isempty(userKind), finish(P.why2); return; end
 
         % ---- the best point ----
@@ -347,6 +351,7 @@ end
             if q.peak < o.dimFrac * peak0
                 why = sprintf('too dim (%.0f%% of the start)', 100 * q.peak / peak0); edgeCnt = counter(); return
             end
+            if alignedHere(q), why = sprintf('aligned point (symmetry %.3f): you chose to stay here', q.sym); edgeCnt = counter(); return; end
             best = max(best, q.sym);
             if q.sym <= best - o.edgeDrop
                 why = sprintf('the edge: symmetry %.3f, %.3f below the best %.3f', q.sym, best - q.sym, best);
@@ -385,6 +390,7 @@ end
                 why = sprintf('too dim (%.0f%% of the start)', 100 * q.peak / peak0); edgeCnt = counter(); return
             end
             if ~isfinite(q.lean), continue; end
+            if alignedHere(q), why = sprintf('aligned point (lean %+.3f): you chose to stay here', q.lean); edgeCnt = counter(); return; end
             if isnan(sgn0) && abs(q.lean) > o.leanPast, sgn0 = sign(q.lean); end   % pass 2: the side it starts on
             if isfinite(sgn0) && sgn0 ~= 0 && sign(q.lean) == -sgn0 && abs(q.lean) >= o.leanPast
                 why = sprintf('the edge: lean %+.3f, past 0 by %.2f or more', q.lean, o.leanPast);
@@ -760,6 +766,56 @@ end
         if strcmp(choice, 'goall'), autoGo = true; choice = 'go'; end
         if ~any(strcmp(choice, {'go', 'back', 'stay'})), choice = 'stay'; end
         fprintf('   your answer: %s\n', choice);
+    end
+
+    function tf = alignedHere(q)
+        % during a pass: this scan is aligned (|lean| <= doneLean, or with
+        % steerBy 'sym' symmetry >= doneSym). Asked once per axis and round:
+        % stay here (the pass ends, the mirror stays) or continue the pass.
+        tf = false;
+        if askedAligned || halted() || q.lost, return; end
+        if byLean, ok_ = abs(q.lean) <= o.doneLean; else, ok_ = q.sym >= o.doneSym; end
+        if ~ok_, return; end
+        askedAligned = true;
+        qq = sprintf(['ALIGNED POINT REACHED: %s %s at %+d steps from this axis'' start, lean %+.3f, symmetry %.3f ' ...
+            '(%s). Stay here, or continue the pass?'], o.mirror, axLetter(mAx), counter() - cnt0, q.lean, q.sym, doneWords());
+        fprintf('\n   <strong>%s</strong>\n   Stay here (aligned)  /  Continue the pass\n', qq);
+        if ~o.ask
+            ch = 'continue';
+        elseif ~isempty(o.answerFcn)
+            ch = lower(char(o.answerFcn(struct('question', 'aligned', 'lean', q.lean, 'sym', q.sym))));
+        elseif ~isempty(V) && isvalid(V.fig)
+            status('WHAT TO DO: an aligned point is reached - stay here or continue the pass?', qq);
+            ch = waitButtons({'Stay here (aligned)', 'Continue the pass'}, {'here', 'continue'});
+        else
+            r = input('   [s]tay here / [c]ontinue: ', 's');
+            ch = ifelse(any(strcmpi(strtrim(r), {'s', 'stay', 'here'})), 'here', 'continue');
+        end
+        tf = any(strcmp(ch, {'here', 'stay'})) && isempty(userKind);
+        stayAligned = tf;
+        fprintf('   your answer: %s\n', ifelse(tf, 'stay here', 'continue'));
+    end
+
+    function ch = waitButtons(labels, keys)
+        % buttons 2.. relabelled for one question, then put back
+        old = get(V.btn(2:end), 'String'); oldCb = get(V.btn(2:end), 'Callback');
+        n_ = numel(labels);
+        for kb = 1:n_
+            set(V.btn(kb + 1), 'String', labels{kb}, 'Callback', @(~, ~) onButton(keys{kb}));
+        end
+        answer = '';
+        set(V.btn(2:n_ + 1), 'Enable', 'on');
+        while isempty(answer) && isvalid(V.fig)
+            drawnow; pause(0.1);
+        end
+        if isvalid(V.fig)
+            for kb = 2:numel(V.btn), set(V.btn(kb), 'String', old{kb - 1}, 'Callback', oldCb{kb - 1}, 'Enable', 'off'); end
+        end
+        if strcmp(answer, 'stop') || isempty(answer)
+            userKind = 'now'; ch = 'continue';
+        else
+            ch = answer;
+        end
     end
 
     function abort(why)

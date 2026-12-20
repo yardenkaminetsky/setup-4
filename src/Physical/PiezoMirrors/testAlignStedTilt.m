@@ -174,6 +174,14 @@ l12 = NaN; if ~isempty(st12), l12 = T12.lean(st12); end
 check(~isempty(st12) && contains(string(T12.note(st12)), 'IMAGE FIXED') && abs(l12 - 0.30) <= 0.06, ...
     sprintf('every scan jumps: the start scan fixed and used, lean %+.3f (true +0.30)', l12));
 
+% ---------------- 13. an aligned point during a pass: "stay here" ends the axis there ----------------
+resetBead([0.30 -0.25]); nScan = 0;
+o13 = common; o13.axes = 'x'; o13.maxRounds = 1; o13.answerFcn = @(P) answer13(P);
+res13 = alignStedTilt(o13);
+l13 = truth();
+check(strcmp(res13.axes(1).choice, 'stay') && contains(res13.axes(1).why, 'aligned point') && abs(l13(1)) <= 0.06, ...
+    sprintf('aligned point in pass: stayed there (%s), true xz lean %+.3f, %d scans', res13.axes(1).why, l13(1), nScan));
+
 fprintf('\n%d passed, %d failed\n', nPass, nFail);
 ok = nFail == 0;
 if ok, fprintf('ALL CHECKS PASSED\n'); end
@@ -235,4 +243,9 @@ if ok, fprintf('ALL CHECKS PASSED\n'); end
             nFail = nFail + 1; fprintf('  FAIL  %s\n', msg);
         end
     end
+end
+
+function a = answer13(P)
+% test 13: stay at an aligned point found in a pass; otherwise go
+if isfield(P, 'question') && strcmp(P.question, 'aligned'), a = 'here'; else, a = 'go'; end
 end

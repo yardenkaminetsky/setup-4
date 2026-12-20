@@ -95,7 +95,20 @@ if isempty(inst)
 else
     have = cellfun(@(mm) mm.name, inst.mirrors, 'UniformOutput', false);
     if ~any(strcmpi(have, o.mirror))
-        error('alignGreenTilt:mirror', 'Mirror %s is not in the open PiezoMirrors connection.', o.mirror);
+        % the open connection was made without the green mirrors (e.g. for
+        % STED): reconnect with what was open + green1 and green2, as the
+        % GUI does. Nothing moves; the KIM101s keep their step counters.
+        want = unique([have(:)', {'green1', 'green2'}], 'stable');
+        fprintf(['The open mirror connection has %s, not %s: reconnecting with %s (nothing moves, the step ' ...
+            'counters are kept; reopen PiezoMirrorGui afterwards)\n'], strjoin(have, ', '), o.mirror, strjoin(want, ', '));
+        PiezoMirrors.close();
+        PiezoMirrors.init(o.json, want);
+        inst = PiezoMirrors.getInstanceIfExists();
+        have = cellfun(@(mm) mm.name, inst.mirrors, 'UniformOutput', false);
+        if ~any(strcmpi(have, o.mirror))
+            error('alignGreenTilt:mirror', 'Mirror %s is still not in the PiezoMirrors connection (%s).', o.mirror, ...
+                strjoin(have, ', '));
+        end
     end
 end
 m = PiezoMirrors.get(o.mirror);

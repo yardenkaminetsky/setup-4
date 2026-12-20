@@ -1326,6 +1326,27 @@ classdef ClassMCS2 < ClassStage
             end
         end
         
+        function PrepareRescanFromLine(obj, lineIndex)
+            % Prepares line lineIndex (1 = the first line of this scan) to
+            % be scanned again by "ScanNextLine", in the same direction as
+            % the first time. Like "PrepareRescanLine", for any earlier
+            % line: StageScanner.redoJumpLines scans the lines before a
+            % sideways jump again (Dec 2026).
+            if ~obj.scanRunning
+                obj.sendError('No scan detected. Function can only be called after ''PrepareScanXX''');
+            end
+            if lineIndex < 1 || lineIndex > numel(obj.macroNormalScanVector) || lineIndex ~= round(lineIndex)
+                obj.sendError(sprintf('There is no line %g in this scan', lineIndex));
+            end
+            obj.macroIndex = lineIndex;
+            % Go to start point
+            if mod(obj.macroIndex, 2) % Odd scans, start from 1 and go to 2
+                MovePrivate(obj, obj.macroScanAxis, obj.macroScanStartEndVector(1));
+            else % Even scans, start from 2 and go to 1
+                MovePrivate(obj, obj.macroScanAxis, obj.macroScanStartEndVector(2));
+            end
+        end
+
         function AbortScan(obj)
             % Aborts the 2D scan defined by 'PrepareScanXX';
             if obj.scanRunning

@@ -50,7 +50,8 @@ function res = alignStedTilt(opts)
 % Rounds repeat until both axes are measured >= doneSym one after the other
 % with no mirror move in between (then it is aligned), or maxRounds.
 %
-% Options (struct): centre [x y] and z (um, the bead; default the stage's
+% Options (struct): centre [x y] and z (um, the bead; z default: where the
+%   last run left the bead (outDir\stedTilt_last.mat), else the stage's; centre default the stage's
 %   position), mirror 'sted1', mirrorAxes [1 2] (the mirror's axis that
 %   moves for xz and for yz), axes 'yx' ('xy' = xz first, 'x' = xz only, 'y' = yz only;
 %   the order is the order of the letters), maxRounds 4, steerBy 'lean'
@@ -109,7 +110,15 @@ if isempty(o.scanFcn)
     end
     stage = getObjByName(stageName);
     if isempty(o.centre), o.centre = [stage.Pos('x') stage.Pos('y')]; end
-    if isempty(o.z), o.z = stage.Pos('z'); end
+    if isempty(o.z)
+        lastF = fullfile(o.outDir, 'stedTilt_last.mat');      % the bead's z where the last run ended
+        if ~isempty(o.outDir) && isfile(lastF)
+            Ls = load(lastF); o.z = Ls.lastC(3);
+            fprintf('z %.3f um: where the last run (%s) left the bead (give ''z'' to choose another)\n', o.z, Ls.lastTime);
+        else
+            o.z = stage.Pos('z');
+        end
+    end
     if isempty(o.autoSave)
         try, o.autoSave = logical(stage.scanParams.autoSave); catch, o.autoSave = false; end
     end
@@ -191,6 +200,10 @@ else
     stopReason = sprintf('maxRounds = %d done, not yet aligned (%s; aligned = all %s)', o.maxRounds, symWords(), doneWords());
 end
 endPos = m.getPosition();
+if ~isempty(o.outDir) && all(isfinite(c))            % the next run starts from this z
+    lastC = c; lastTime = datestr(now, 'yyyy-mm-dd HH:MM'); %#ok<NASGU>
+    try, save(fullfile(o.outDir, 'stedTilt_last.mat'), 'lastC', 'lastTime'); catch, end
+end
 
 res = struct();
 res.ok = alignedNow() && isempty(userKind);

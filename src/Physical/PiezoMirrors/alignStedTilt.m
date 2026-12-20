@@ -981,7 +981,8 @@ end
         for kp = 1:2
             ax = ifelse(kp == 1, V.axSym, V.axLean);
             y = ifelse(kp == 1, rec.sym, rec.lean);
-            cla(ax); hold(ax, 'on');
+            cla(ax); delete(findall(ax, 'Type', 'ConstantLine'));   % cla keeps the hidden best / target lines
+            hold(ax, 'on');
             for pn = 0:4
                 s = rec.pass == pn;
                 if any(s), plot(ax, x(s), y(s), mk{pn + 1}, 'Color', col{pn + 1}, 'MarkerFaceColor', col{pn + 1}, ...

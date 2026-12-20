@@ -20,6 +20,17 @@ function res = alignStedTilt(opts)
 %      the mirror moves the bead too. A scan whose picture jumps sideways
 %      from one line on (the stage, not the bead: rowJump) is fixed at once
 %      (lines after the jump moved back; IMAGE FIXED is printed) and measured.
+%   STEERED BY THE LEAN (steerBy 'lean', the default since 20 Dec 2026):
+%   3. |lean| already <= doneLean: nothing to do on this axis this round.
+%   4. pass 1: the mirror steps + (one scan per step) until the lean has
+%      crossed 0 by leanPast, or |lean| is leanGrow worse than its best
+%      (the wrong way), dimFrac, or maxTravel. Smaller steps near lean 0.
+%   5. pass 2: steps - back across the start, to the edge on the other side.
+%   6. the best point: where a straight line through pass 2's leans
+%      crosses 0. 7. as below, steered to lean 0 (within tolLean).
+%   Rounds repeat until both axes have |lean| <= doneLean one after the
+%   other with no mirror move in between.
+%   steerBy 'sym' (the old way, by the symmetry):
 %   3. symmetry already >= doneSym: nothing to do on this axis this round.
 %   4. pass 1: the mirror steps + (one scan per step) until the symmetry is
 %      edgeDrop below the best seen so far (the edge), the bead is dimmer
@@ -42,7 +53,8 @@ function res = alignStedTilt(opts)
 % Options (struct): centre [x y] and z (um, the bead; default the stage's
 %   position), mirror 'sted1', mirrorAxes [1 2] (the mirror's axis that
 %   moves for xz and for yz), axes 'yx' ('xy' = xz first, 'x' = xz only, 'y' = yz only;
-%   the order is the order of the letters), maxRounds 4, doneSym 0.95,
+%   the order is the order of the letters), maxRounds 4, steerBy 'lean'
+%   ('sym' = the old way), doneLean 0.03, leanPast 0.05, leanGrow 0.1, doneSym 0.95,
 %   edgeDrop 0.1, dimFrac 0.3, step 20, minStep 5, maxStep 80, maxTravel
 %   600 (steps each way from the axis' start), maxScansPass 40, tolLean
 %   0.03, tolSym 0.03, maxGuide 8, maxJump 1.0 um (the bead between two
@@ -135,6 +147,8 @@ movedSince = 0;         % mirror steps since the last scan (the jump guard)
 lastShift = 0;          % how far the last scan moved the centre (um)
 rec = emptyRec();
 lastSym = [NaN NaN];    % per axis (xz, yz): the symmetry last measured
+lastLean = [NaN NaN];   % per axis: the lean last measured
+byLean = strcmp(o.steerBy, 'lean');   % steer and finish by the lean (default), not the symmetry
 movedAfter = [inf inf]; % per axis: mirror steps since that measurement
 axesRes = struct('round', {}, 'axis', {}, 'mirror', {}, 'mirrorAxis', {}, 'cntStart', {}, 'cntEnd', {}, ...
     'symStart', {}, 'leanStart', {}, 'skipped', {}, 'edge1', {}, 'why1', {}, 'edge2', {}, 'why2', {}, ...
@@ -143,10 +157,10 @@ V = [];                 % the window
 answer = '';            % a button's answer
 if o.live, V = makeView(); end
 
-settingsLine = sprintf(['mirror %s only (xz: its %s, yz: its %s); axes %s; aligned when both >= %.2f symmetry; ' ...
-    'edge = %.2f below the best; at most %d rounds, %d steps each way; steps %d (%d..%d); %d points on every ' ...
+settingsLine = sprintf(['mirror %s only (xz: its %s, yz: its %s); axes %s; aligned when both %s; steered by the %s; ' ...
+    'edge = %s; at most %d rounds, %d steps each way; steps %d (%d..%d); %d points on every ' ...
     'axis (x, y, z); xy %.1f x %.1f um, xz/yz %.1f x %.1f um; %g ms per point, %s scans'], o.mirror, ...
-    axLetter(o.mirrorAxes(1)), axLetter(o.mirrorAxes(2)), strjoin(axisList, ' then '), o.doneSym, o.edgeDrop, ...
+    axLetter(o.mirrorAxes(1)), axLetter(o.mirrorAxes(2)), strjoin(axisList, ' then '), doneWords(), o.steerBy, edgeWords(), ...
     o.maxRounds, o.maxTravel, o.step, o.minStep, o.maxStep, o.points, o.xyWindow, o.xyWindow, o.tiltWindow(1), ...
     o.tiltWindow(2), 1000 * o.pixelTime, ifelse(o.fastScan, 'fast', 'slow'));
 fprintf(['\nalignStedTilt: the bead at x %.3f, y %.3f, z %.3f um.\n%s\n' ...
@@ -169,10 +183,10 @@ if strcmp(userKind, 'now')
 elseif strcmp(userKind, 'abort')
     stopReason = abortWhy;
 elseif alignedNow()
-    stopReason = sprintf('aligned: %s measured one after the other with no mirror move in between, all >= %.2f', ...
-        symWords(), o.doneSym);
+    stopReason = sprintf('aligned: %s measured one after the other with no mirror move in between, all %s', ...
+        symWords(), doneWords());
 else
-    stopReason = sprintf('maxRounds = %d done, not yet aligned (%s; aligned = all >= %.2f)', o.maxRounds, symWords(), o.doneSym);
+    stopReason = sprintf('maxRounds = %d done, not yet aligned (%s; aligned = all %s)', o.maxRounds, symWords(), doneWords());
 end
 endPos = m.getPosition();
 
@@ -185,6 +199,7 @@ res.counterStart = startPos;
 res.counterEnd = endPos;
 res.centre = c;
 res.lastSym = lastSym;
+res.lastLean = lastLean;
 res.scanLog = scanLog;
 res.runDir = runDir;
 res.options = o;
@@ -234,20 +249,29 @@ end
             finish(abortWhy); return
         end
         peak0 = q.peak; P.symStart = q.sym; P.leanStart = q.lean;
-        if q.sym >= o.doneSym
+        if byLean && abs(q.lean) <= o.doneLean
+            P.skipped = true;
+            fprintf('   %s lean %+.3f (|lean| <= %.2f): nothing to do on this axis this round.\n', kn, q.lean, o.doneLean);
+            finish(sprintf('already straight (lean %+.3f, |lean| <= %.2f): no move', q.lean, o.doneLean)); return
+        elseif ~byLean && q.sym >= o.doneSym
             P.skipped = true;
             fprintf('   %s symmetry %.3f >= %.2f: nothing to do on this axis this round.\n', kn, q.sym, o.doneSym);
             finish(sprintf('already symmetric (%.3f >= %.2f): no move', q.sym, o.doneSym)); return
         end
 
         % ---- pass 1: + to the edge ----
+        if byLean
+            edgeTxt = sprintf('until the lean is %.2f past 0 (the edge), or %.2f worse than its best', o.leanPast, o.leanGrow);
+        else
+            edgeTxt = sprintf('until the symmetry is %.2f below its best (the edge)', o.edgeDrop);
+        end
         status(sprintf('ROUND %d, %s - PASS 1: %s %s + steps', iRound, upper(kn), o.mirror, axLetter(mAx)), ...
-            sprintf('one %s scan per step, until the symmetry is %.2f below its best (the edge)', kn, o.edgeDrop));
+            sprintf('one %s scan per step, %s', kn, edgeTxt));
         [P.edge1, P.why1] = sweep(+1, 1);
         if ~isempty(userKind), finish(P.why1); return; end
         % ---- pass 2: - across to the other edge ----
         status(sprintf('ROUND %d, %s - PASS 2: %s %s - steps', iRound, upper(kn), o.mirror, axLetter(mAx)), ...
-            sprintf('back across the start to the edge on the other side (%.2f below the best)', o.edgeDrop));
+            sprintf('back across the start to the edge on the other side, %s', edgeTxt));
         [P.edge2, P.why2] = sweep(-1, 2);
         if ~isempty(userKind), finish(P.why2); return; end
 
@@ -273,7 +297,7 @@ end
             case 'go'
                 status(sprintf('ROUND %d, %s: to the best point, steered by %s scans', iRound, upper(kn), kn), ...
                     sprintf('target lean %+.3f (symmetry %.3f there)', B.lean, B.sym));
-                P.reached = steer(B.lean, B.sym, B.cnt, B.slope, 3);
+                P.reached = steer(B.lean, ifelse(byLean, NaN, B.sym), B.cnt, B.slope, 3);
             case 'back'
                 status(sprintf('ROUND %d, %s: back to the start, steered by %s scans', iRound, upper(kn), kn), ...
                     sprintf('target lean %+.3f (the start)', P.leanStart));
@@ -289,7 +313,7 @@ end
             g = find(isfinite(rec.sym), 1, 'last');
             if ~isempty(g) && rec.cnt(g) == P.cntEnd
                 P.symEnd = rec.sym(g); P.leanEnd = rec.lean(g);
-                lastSym(ax) = P.symEnd; movedAfter(ax) = 0;
+                lastSym(ax) = P.symEnd; lastLean(ax) = P.leanEnd; movedAfter(ax) = 0;
             end
             P.resultLine = sprintf(['round %d, %s (%s %s): symmetry %.3f -> %.3f, lean %+.3f -> %+.3f; edges %s ' ...
                 '(%s | %s); best %s; counter %d -> %d; %d scans; %s'], iRound, kn, o.mirror, axLetter(mAx), P.symStart, ...
@@ -307,6 +331,7 @@ end
         % steps in one direction, one scan per step, until the edge
         edgeCnt = NaN; why = '';
         S = o.step;
+        if byLean, [edgeCnt, why] = sweepLean(dirn, passNo); return; end
         g = find(isfinite(rec.sym), 1, 'last');
         if passNo == 1, best = rec.sym(g); else, best = -inf; end
         prev = rec.sym(g);
@@ -337,9 +362,54 @@ end
         why = sprintf('%d scans (maxScansPass): no edge', o.maxScansPass); edgeCnt = counter();
     end
 
+    function [edgeCnt, why] = sweepLean(dirn, passNo)
+        % steerBy 'lean': steps in one direction, one scan per step, until
+        % the lean has crossed 0 by leanPast (the edge: the straight point
+        % is behind), or |lean| is leanGrow worse than the best |lean| seen
+        % in this pass (going the wrong way)
+        edgeCnt = NaN; why = '';
+        S = o.step;
+        g = find(isfinite(rec.lean), 1, 'last');
+        L0 = rec.lean(g); best = abs(L0); prev = L0;
+        if passNo == 2, sgn0 = NaN; else, sgn0 = sign(L0); end
+        for kS = 1:o.maxScansPass
+            left = o.maxTravel - dirn * (counter() - cnt0);
+            if left <= 0
+                why = sprintf('%d steps from the start (maxTravel): no edge', o.maxTravel); edgeCnt = counter(); return
+            end
+            moveMirror(dirn * min(S, left));
+            q = tiltScan(passNo);
+            if halted(), why = 'stopped'; return; end
+            if q.lost, why = 'the bead was lost'; edgeCnt = counter(); return; end
+            if q.peak < o.dimFrac * peak0
+                why = sprintf('too dim (%.0f%% of the start)', 100 * q.peak / peak0); edgeCnt = counter(); return
+            end
+            if ~isfinite(q.lean), continue; end
+            if isnan(sgn0) && abs(q.lean) > o.leanPast, sgn0 = sign(q.lean); end   % pass 2: the side it starts on
+            if isfinite(sgn0) && sgn0 ~= 0 && sign(q.lean) == -sgn0 && abs(q.lean) >= o.leanPast
+                why = sprintf('the edge: lean %+.3f, past 0 by %.2f or more', q.lean, o.leanPast);
+                edgeCnt = counter(); return
+            end
+            best = min(best, abs(q.lean));
+            if abs(q.lean) >= best + o.leanGrow
+                why = sprintf('the edge: lean %+.3f, %.3f worse than the best %.3f (the wrong way)', q.lean, ...
+                    abs(q.lean) - best, best);
+                edgeCnt = counter(); return
+            end
+            if abs(q.lean) <= 2 * o.leanPast
+                S = max(o.minStep, round(S / 2));           % near 0: small steps
+            elseif abs(q.lean - prev) < 0.02
+                S = min(o.maxStep, 2 * S);                  % hardly changes: bigger steps
+            end
+            prev = q.lean;
+        end
+        why = sprintf('%d scans (maxScansPass): no edge', o.maxScansPass); edgeCnt = counter();
+    end
+
     function B = bestPoint()
         % the best point from pass 2's scans
         B = struct('cnt', NaN, 'sym', NaN, 'lean', NaN, 'slope', NaN, 'cA', NaN, 'cB', NaN, 'why', '');
+        if byLean, B = bestLean(B); return; end
         k = find(rec.pass == 2 & isfinite(rec.sym) & isfinite(rec.lean));
         if numel(k) < 3, B.why = sprintf('only %d usable scans in pass 2', numel(k)); return; end
         cc = rec.cnt(k); s = rec.sym(k); L = rec.lean(k);
@@ -373,6 +443,34 @@ end
         if nnz(near) < 3, near = true(size(cc)); end
         pf = polyfit(cc(near), L(near), 1);
         B.slope = pf(1);
+    end
+
+    function B = bestLean(B)
+        % steerBy 'lean': where a straight line through pass 2's leans
+        % (against the counter) crosses 0
+        k = find(rec.pass == 2 & isfinite(rec.lean));
+        if numel(k) < 3, B.why = sprintf('only %d usable scans in pass 2', numel(k)); return; end
+        cc = rec.cnt(k); L = rec.lean(k); s = rec.sym(k);
+        near = abs(L) <= 0.3;
+        if nnz(near) < 3, [~, ord] = sort(abs(L)); near = false(size(L)); near(ord(1:3)) = true; end
+        pf = polyfit(cc(near), L(near), 1);
+        B.slope = pf(1);
+        if ~(abs(pf(1)) > 0) || ~isfinite(pf(1)) || range2(L) < 2 * o.tolLean
+            [~, iM] = min(abs(L)); B.cnt = cc(iM); B.lean = L(iM); B.sym = s(iM);
+            B.why = sprintf('the straightest scan (lean %+.3f): the lean hardly changes with the mirror', L(iM));
+            return
+        end
+        c0z = -pf(2) / pf(1);
+        if c0z < min(cc) || c0z > max(cc)
+            [~, iM] = min(abs(L)); B.cnt = cc(iM); B.lean = L(iM);
+            B.why = sprintf('the straightest scan (lean %+.3f): lean 0 is outside the scanned range', L(iM));
+        else
+            B.cnt = round(c0z); B.lean = 0;
+            B.why = sprintf('lean 0 on a straight line through %d scans (%.4f lean per step)', nnz(near), pf(1));
+        end
+        [cu, iu] = unique(cc);
+        B.sym = NaN;
+        if numel(cu) >= 2, B.sym = interp1(cu, s(iu), B.cnt, 'linear', NaN); end
     end
 
     function ok = steer(tL, tS, tC, slope, passNo)
@@ -686,14 +784,30 @@ end
 
     function tf = alignedNow()
         ax = cellfun(@axIndex, axisList);
-        tf = all(isfinite(lastSym(ax))) && all(lastSym(ax) >= o.doneSym) && all(movedAfter(ax) == 0);
+        if byLean
+            tf = all(isfinite(lastLean(ax))) && all(abs(lastLean(ax)) <= o.doneLean) && all(movedAfter(ax) == 0);
+        else
+            tf = all(isfinite(lastSym(ax))) && all(lastSym(ax) >= o.doneSym) && all(movedAfter(ax) == 0);
+        end
+    end
+
+    function s = doneWords()
+        if byLean, s = sprintf('|lean| <= %.2f', o.doneLean); else, s = sprintf('>= %.2f symmetry', o.doneSym); end
+    end
+
+    function s = edgeWords()
+        if byLean
+            s = sprintf('the lean %.2f past 0, or %.2f worse than its best', o.leanPast, o.leanGrow);
+        else
+            s = sprintf('%.2f below the best symmetry', o.edgeDrop);
+        end
     end
 
     function s = symWords()
         parts = {};
         for kk = 1:numel(axisList)
             ii = axIndex(axisList{kk});
-            parts{end + 1} = sprintf('%s %.3f', axisList{kk}, lastSym(ii)); %#ok<AGROW>
+            parts{end + 1} = sprintf('%s lean %+.3f symmetry %.3f', axisList{kk}, lastLean(ii), lastSym(ii)); %#ok<AGROW>
         end
         s = strjoin(parts, ', ');
     end
@@ -790,12 +904,13 @@ end
                         'DisplayName', passName(pn)); end
             end
             if kp == 1
-                yline(ax, o.doneSym, 'g--', sprintf('aligned %.2f', o.doneSym), 'HandleVisibility', 'off');
+                if ~byLean, yline(ax, o.doneSym, 'g--', sprintf('aligned %.2f', o.doneSym), 'HandleVisibility', 'off'); end
                 ylabel(ax, 'symmetry (1 = straight)');
                 title(ax, sprintf('round %d, %s: symmetry against %s %s steps (from the axis'' start)', iRound, ...
                     kindNow, o.mirror, axLetter(mAx)));
             else
                 yline(ax, 0, 'k:', 'HandleVisibility', 'off');
+                if byLean, yline(ax, [-1 1] * o.doneLean, 'g--', 'HandleVisibility', 'off'); end
                 ylabel(ax, 'lean [\mum per \mum z]'); xlabel(ax, sprintf('%s %s steps from the axis'' start', o.mirror, axLetter(mAx)));
             end
             if ~isempty(B) && isfinite(B.cnt)
@@ -905,6 +1020,7 @@ end
 
 function o = defaults(opts)
 o = struct('centre', [], 'z', [], 'mirror', 'sted1', 'mirrorAxes', [1 2], 'axes', 'yx', 'maxRounds', 4, ...
+    'steerBy', 'lean', 'doneLean', 0.03, 'leanPast', 0.05, 'leanGrow', 0.1, ...
     'doneSym', 0.95, 'edgeDrop', 0.1, 'dimFrac', 0.3, 'step', 20, 'minStep', 5, 'maxStep', 80, 'maxTravel', 600, ...
     'maxScansPass', 40, 'tolLean', 0.03, 'tolSym', 0.03, 'maxGuide', 8, 'maxJump', 1.0, 'xyWindow', 4.4, ...
     'points', 25, 'tiltWindow', [3 4.5], 'pixelTime', 0.005, 'fastScan', false, ...
@@ -925,6 +1041,10 @@ if ~any(strcmp(o.mirror, {'sted1', 'sted2'}))
 end
 if numel(o.mirrorAxes) ~= 2 || ~all(ismember(o.mirrorAxes, [1 2]))
     error('alignStedTilt:opts', 'mirrorAxes = [axis for xz, axis for yz], each 1 (x) or 2 (y).');
+end
+o.steerBy = lower(char(o.steerBy));
+if ~any(strcmp(o.steerBy, {'lean', 'sym'}))
+    error('alignStedTilt:opts', 'steerBy: ''lean'' (default: aim for lean 0) or ''sym'' (aim for the best symmetry).');
 end
 if ~isnumeric(o.zeroWait_s) || ~isscalar(o.zeroWait_s) || ~(o.zeroWait_s >= 0)
     error('alignStedTilt:opts', 'zeroWait_s: seconds (0 or more) to wait before a scan with zeros is taken again.');

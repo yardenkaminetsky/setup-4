@@ -56,7 +56,8 @@ function res = alignStedTilt(opts)
 %   moves for xz and for yz), axes 'yx' ('xy' = xz first, 'x' = xz only, 'y' = yz only;
 %   the order is the order of the letters), maxRounds 4, steerBy 'lean'
 %   ('sym' = the old way), doneLean 0.03, leanPast 0.05, leanGrow 0.1, doneSym 0.95,
-%   edgeDrop 0.1, dimFrac 0.3, step 50, minStep 5, maxStep 80, maxTravel
+%   edgeDrop 0.1, dimFrac 0.3, step 50, minStep 5 (steering), passMinStep 20
+%   (the smallest step in a pass), maxStep 80, maxTravel
 %   600 (steps each way from the axis' start), maxScansPass 40, tolLean
 %   0.03, tolSym 0.03, maxGuide 8, maxJump 1.0 um (the bead between two
 %   scans, + 1 nm per mirror step moved), points 25 (the same number of
@@ -415,10 +416,10 @@ end
                     abs(q.lean) - best, best);
                 edgeCnt = counter(); return
             end
-            if abs(q.lean) <= 2 * o.leanPast
-                S = max(o.minStep, round(S / 2));           % near 0: small steps
-            elseif abs(q.lean - prev) < 0.02
-                S = min(o.maxStep, 2 * S);                  % hardly changes: bigger steps
+            if abs(q.lean - prev) < 0.02
+                S = min(o.maxStep, 2 * S);                  % the lean hardly changes: bigger steps
+            elseif abs(q.lean) < abs(prev) && abs(q.lean) <= 2 * o.leanPast
+                S = max(o.passMinStep, round(S / 2));       % really getting closer to 0: smaller steps
             end
             prev = q.lean;
         end
@@ -1090,7 +1091,7 @@ end
 function o = defaults(opts)
 o = struct('centre', [], 'z', [], 'mirror', 'sted1', 'mirrorAxes', [1 2], 'axes', 'yx', 'maxRounds', 4, ...
     'steerBy', 'lean', 'doneLean', 0.03, 'leanPast', 0.05, 'leanGrow', 0.1, ...
-    'doneSym', 0.95, 'edgeDrop', 0.1, 'dimFrac', 0.3, 'step', 50, 'minStep', 5, 'maxStep', 80, 'maxTravel', 600, ...
+    'doneSym', 0.95, 'edgeDrop', 0.1, 'dimFrac', 0.3, 'step', 50, 'minStep', 5, 'passMinStep', 20, 'maxStep', 80, 'maxTravel', 600, ...
     'maxScansPass', 40, 'tolLean', 0.03, 'tolSym', 0.03, 'maxGuide', 8, 'maxJump', 1.0, 'xyWindow', 4.4, ...
     'points', 25, 'tiltWindow', [3 4.5], 'pixelTime', 0.005, 'fastScan', false, ...
     'autoSave', [], 'scanRetries', 2, 'zeroWait_s', 30, 'jumpCheck', true, 'settle_s', 0.2, 'ask', true, 'answerFcn', [], 'live', true, ...

@@ -27,7 +27,6 @@ classdef ClassMCS2 < ClassStage
         MAX_SCAN_SIZE = 9999;
         MINIMUM_PIXEL_TIME = 0.001;                 % in s
         SCAN_START_SETTLE_TIME = 2;                 % in s, wait at the scan start corner before line 1
-        LINE_APPROACH_DISTANCE = 3;                 % in um, line 1 is approached from this far back (0 = off)
 
         WARNING_PREVIOUS_SCAN_CANCELLED = '2D Scan is in progress! Previous scan was cancelled';
     end
@@ -61,17 +60,7 @@ classdef ClassMCS2 < ClassStage
         tiltThetaXZ = 0
         tiltThetaYZ = 0
     end
-
-    properties (Access = public)
-        % Slow scans: true (as before) = the scan axis has "forced slip"
-        % disabled during the scan; false = the controller's default, the
-        % axis may slip before a target so its piezo stops mid-range.
-        % Test of 17 Dec 2026: is the axis' own slip the 0.1-0.2 um sideways
-        % jump seen once per scan? Fast scans always keep it disabled.
-        % Back to true at every start (main).
-        scanForcedSlipOff = true
-    end
-
+    
     methods (Static)
         function obj = create(stageStruct)
     
@@ -1244,23 +1233,6 @@ classdef ClassMCS2 < ClassStage
             % settling for ~0.5 s, which its sensors don't show, and the
             % start of line 1 came out dark (15 Dec 2026). Go to line 1
             % now and wait, so line 1 starts on a settled stage.
-            %
-            % Line 1 is reached moving the same way as the lines will go
-            % (from LINE_APPROACH_DISTANCE back). The line axis used to come
-            % down to line 1 from the middle of the scan. Then, partway up
-            % the scan, the picture shifted sideways by 0.1-0.25 um from
-            % one line on (16-17 Dec 2026: in about half of the yz scans
-            % and some xz and xy scans; +x in xz, -y in yz; its place
-            % drifted from scan to scan, not with the bead). Probably the
-            % line axis' first stick-slip step in the new direction (not
-            % proven).
-            if obj.LINE_APPROACH_DISTANCE > 0 && numel(normalScanAxisVector) > 1
-                lineDir = sign(normalScanAxisVector(end) - normalScanAxisVector(1));
-                [negLim, posLim] = ReturnLimits(obj, normalScanAxis);
-                approachFrom = normalScanAxisVector(1) - lineDir * obj.LINE_APPROACH_DISTANCE;
-                approachFrom = min(max(approachFrom, negLim), posLim);
-                MovePrivate(obj, normalScanAxis, approachFrom);
-            end
             MovePrivate(obj, normalScanAxis, normalScanAxisVector(1));
             pause(obj.SCAN_START_SETTLE_TIME);
         end
@@ -1380,12 +1352,7 @@ classdef ClassMCS2 < ClassStage
             SA_CTL_PKEY_POSITIONER_CONTROL_OPTIONS = 50462813; % 0x0302005D
             SA_CTL_POS_CTRL_OPT_BIT_CLEAR = 0; % clear control options  
             SA_CTL_POS_CTRL_OPT_BIT_FORCED_SLIP_DIS = 8; % Disables forced slip. When reaching a target position the channel will try to stop at approx. 50% of its step size.
-            if enable && ~obj.fastScan && ~obj.scanForcedSlipOff
-                % test (scanForcedSlipOff = false): the controller's default
-                fprintf('MCS2 scan: forced slip ON for the scan axis (scanForcedSlipOff = false)\n');
-                obj.SendCommand('SA_CTL_SetProperty_i32', obj.id, realScanAxis, ...
-                    SA_CTL_PKEY_POSITIONER_CONTROL_OPTIONS, SA_CTL_POS_CTRL_OPT_BIT_CLEAR);
-            elseif enable
+            if enable
                 obj.SendCommand('SA_CTL_SetProperty_i32', obj.id, realScanAxis, ...
                     SA_CTL_PKEY_POSITIONER_CONTROL_OPTIONS, SA_CTL_POS_CTRL_OPT_BIT_FORCED_SLIP_DIS);
             else

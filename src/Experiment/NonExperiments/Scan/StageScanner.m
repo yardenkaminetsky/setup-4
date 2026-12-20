@@ -8,16 +8,6 @@ classdef StageScanner < EventSender & EventListener & Savable
         mStageName
         mStageScanParams
         mCurrentlyScanning = false
-
-        % Sideways jump (Setup 4, Dec 2026): the picture can shift 0.1-0.25
-        % um along the lines from one line on, to the end of the scan; each
-        % new scan starts without it. When true, a 2D scan with such a jump
-        % (rowJump) makes a fresh start at the first shifted line, the way a
-        % new scan starts, and scans that line and the ones after it again;
-        % kept only if that removes the jump. Both pictures and what
-        % happened: mScanExtraInfo.redoJump.
-        % Off unless set: getObjByName(StageScanner.NAME).redoJumpLines = true
-        redoJumpLines = false
     end
     
     properties (Constant)
@@ -659,127 +649,8 @@ classdef StageScanner < EventSender & EventListener & Savable
                     obj.mCurrentlyScanning = false;     % will abort the scan
                 end
             end % lineIndex = 1 : length(axisBLinesPerScan)
-            if obj.redoJumpLines && obj.mCurrentlyScanning && ~isMWContrastScan
-                [kcpsMatrix, extraInfo] = obj.redoLinesAfterJump(kcpsMatrix, extraInfo, spcm, stage, ...
-                    axisAPixelsPerLine, axisBLinesPerScan, isFlipped, bHasLiftime, ...
-                    matrixIndexLineStart, matrixIndexPixelInLineStart, matrixIndexPixelInLineEnd);
-            end
             stage.AbortScan();
             spcm.clearScanRead();
-        end
-
-        function [kcpsMatrix, extraInfo] = redoLinesAfterJump(obj, kcpsMatrix, extraInfo, spcm, stage, ...
-                axisA, axisB, isFlipped, bHasLiftime, lineStart, pixStart, pixEnd)
-            % Sideways jump (redoJumpLines): if the picture shifts sideways
-            % from line k on (rowJump), the stage makes a fresh start, the
-            % way a new scan starts (which starts without the jumps of the
-            % scan before), at line k, and lines k to the end are scanned
-            % again, each in its first direction. Kept only if the jump is
-            % gone (or at most half as big); otherwise the first picture
-            % stays. extraInfo.redoJump: the jump, the lines redone, the jump
-            % left, kept or not, and both pictures (lines x pixels).
-            if ~ismethod(stage, 'PrepareFreshRescanFromLine') || exist('rowJump', 'file') ~= 2
-                return
-            end
-            nLines = numel(axisB);
-            lines = lineStart + (0 : nLines - 1);
-            pix = pixStart : pixEnd;
-            a = axisA(:)'; b = axisB(:)';
-            img0 = StageScanner.chunkImage(kcpsMatrix, isFlipped, lines, pix);
-            J = rowJump(StageScanner.fillZeros(img0), a, b);
-            if ~J.found; return; end
-            k = J.row + 1;      % the first shifted line
-            nRedo = nLines - k + 1;
-            fprintf(['\n*** Sideways jump: the picture moved %+.2f um along the lines from line %d of %d on ' ...
-                '- fresh start at line %d, scanning lines %d to %d again ***\n'], J.shift, k, nLines, k, k, nLines);
-            original = kcpsMatrix;
-            originalExtra = extraInfo;
-            
-            nDone = 0;
-            ok = false;
-            for trial = 1 : StageScanner.TRIALS_AMOUNT_ON_ERROR
-                try
-                    stage.PrepareFreshRescanFromLine(k);
-                    ok = true;
-                    break;
-                catch err
-                    warning(err.message);
-                    if ~obj.mCurrentlyScanning; break; end
-                end
-            end
-            if ok
-                spcm.startScanCount();
-                for r = k : nLines
-                    if ~obj.mCurrentlyScanning; break; end
-                    lineIndex = lineStart + r - 1;
-                    ok = false;
-                    for trial = 1 : StageScanner.TRIALS_AMOUNT_ON_ERROR
-                        try
-                            wasScannedForward = stage.ScanNextLine();
-                            kcpsVector = spcm.readFromScan();
-                            kcpsVector = BooleanHelper.ifTrueElse(wasScannedForward, kcpsVector, fliplr(kcpsVector));
-                            if isFlipped
-                                kcpsMatrix(pix, lineIndex, 1) = kcpsVector;
-                            else
-                                kcpsMatrix(lineIndex, pix, 1) = kcpsVector;
-                            end
-                            if bHasLiftime && isfield(extraInfo, 'hist')
-                                hist = spcm.lastScanHist;
-                                hist = BooleanHelper.ifTrueElse(wasScannedForward, hist, fliplr(hist));
-                                if isFlipped
-                                    extraInfo.hist(pix, lineIndex, :) = hist;
-                                else
-                                    extraInfo.hist(lineIndex, pix, :) = hist;
-                                end
-                            end
-                            ok = true;
-                            break;
-                        catch err
-                            warning(err.message);
-                            if ~obj.mCurrentlyScanning; break; end
-                            fprintf('Redo of line %d failed at trial %d, attempting to rescan line.\n', r, trial);
-                            try
-                                % a fresh start at exactly this line: right
-                                % whether the failure came before or after
-                                % the stage counted the line
-                                stage.PrepareFreshRescanFromLine(r);
-                                spcm.startScanCount();
-                            catch
-                                break;
-                            end
-                        end
-                    end
-                    if ~ok; break; end
-                    nDone = nDone + 1;
-                    obj.sendEventScanUpdated(kcpsMatrix, extraInfo);
-                end
-            end
-            
-            img1 = StageScanner.chunkImage(kcpsMatrix, isFlipped, lines, pix);
-            J1 = rowJump(StageScanner.fillZeros(img1), a, b);
-            allDone = nDone == nRedo;
-            keep = allDone && (~J1.found || abs(J1.shift) <= 0.5 * abs(J.shift));
-            if keep && ~J1.found
-                fprintf('*** Redo done: lines %d to %d scanned again, no jump left - the picture is in one piece ***\n\n', k, nLines);
-            elseif keep
-                fprintf(['*** Redo done: lines %d to %d scanned again; a smaller jump is left (%+.2f um from line %d on) ' ...
-                    '- the redone picture is kept ***\n\n'], k, nLines, J1.shift, J1.row + 1);
-            elseif ~allDone
-                fprintf('*** Redo stopped after %d of %d lines - the picture as first scanned is kept ***\n\n', nDone, nRedo);
-            else
-                fprintf(['*** Redo did not remove the jump (%+.2f um from line %d on) - the picture as first scanned ' ...
-                    'is kept ***\n\n'], J1.shift, J1.row + 1);
-            end
-            if ~keep
-                kcpsMatrix = original;
-                extraInfo = originalExtra;
-                obj.sendEventScanUpdated(kcpsMatrix, extraInfo);
-            end
-            jumpLeft = 0; jumpLeftLine = NaN;
-            if J1.found; jumpLeft = J1.shift; jumpLeftLine = J1.row + 1; end
-            extraInfo.redoJump = struct('mode', 'fresh start, lines after the jump', 'jumpLine', k, 'shift_um', J.shift, ...
-                'linesRedone', nDone, 'jumpLeft_um', jumpLeft, 'jumpLeftLine', jumpLeftLine, 'kept', keep, ...
-                'original', img0, 'redone', img1);
         end
         
         function [x,y,z] = getXYZfor2dScanChunk(obj, axisAPointsPerLine, axisBLinesPerScan, axisADirectionIndex, axisBDirectionIndex, axisCPoint0) %#ok<INUSD,STOUT,INUSL>
@@ -923,23 +794,6 @@ classdef StageScanner < EventSender & EventListener & Savable
     end
     
     methods (Static)
-        function img = chunkImage(kcpsMatrix, isFlipped, lines, pix)
-            % the scanned chunk as lines x pixels (redoLinesAfterJump)
-            if isFlipped
-                img = double(kcpsMatrix(pix, lines, 1))';
-            else
-                img = double(kcpsMatrix(lines, pix, 1));
-            end
-        end
-
-        function img = fillZeros(img)
-            % zero / empty points (lost counts) set to the median, for rowJump
-            bad = ~(img > 0);
-            if any(bad(:)) && any(~bad(:))
-                img(bad) = median(img(~bad));
-            end
-        end
-
         function obj = init
             obj = getObjByName(StageScanner.NAME);
             if isempty(obj)

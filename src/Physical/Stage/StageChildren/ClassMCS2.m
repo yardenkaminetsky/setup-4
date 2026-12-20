@@ -1326,46 +1326,6 @@ classdef ClassMCS2 < ClassStage
             end
         end
         
-        function PrepareFreshRescanFromLine(obj, lineIndex)
-            % Prepares line lineIndex (1 = the first line of this scan) to
-            % be scanned again by "ScanNextLine" (and the lines after it),
-            % from a fresh start, the way a new scan starts: the scan axis
-            % with the controller's default settings (as between scans) goes
-            % to the middle of the line and to the start of line lineIndex,
-            % the line axis to the middle of the scan and then to line
-            % lineIndex from LINE_APPROACH_DISTANCE back, then the wait.
-            % Each new scan starts without the 0.1-0.25 um sideways jumps of
-            % the scan before (Dec 2026); StageScanner.redoJumpLines uses
-            % this to scan the lines after a jump again.
-            if ~obj.scanRunning
-                obj.sendError('No scan detected. Function can only be called after ''PrepareScanXX''');
-            end
-            nLines = numel(obj.macroNormalScanVector);
-            if lineIndex < 1 || lineIndex > nLines || lineIndex ~= round(lineIndex)
-                obj.sendError(sprintf('There is no line %g in this scan', lineIndex));
-            end
-            lineVector = obj.macroNormalScanVector;
-            SetScanParameters(obj, 0);              % as between scans
-            MovePrivate(obj, obj.macroScanAxis, mean(obj.macroScanStartEndVector));
-            MovePrivate(obj, obj.macroNormalScanAxis, mean(lineVector([1 end])));
-            obj.macroIndex = lineIndex;
-            if mod(obj.macroIndex, 2) % Odd scans, start from 1 and go to 2
-                MovePrivate(obj, obj.macroScanAxis, obj.macroScanStartEndVector(1));
-            else % Even scans, start from 2 and go to 1
-                MovePrivate(obj, obj.macroScanAxis, obj.macroScanStartEndVector(2));
-            end
-            SetScanParameters(obj, 1);
-            if obj.LINE_APPROACH_DISTANCE > 0 && nLines > 1
-                lineDir = sign(lineVector(end) - lineVector(1));
-                [negLim, posLim] = ReturnLimits(obj, obj.macroNormalScanAxis);
-                approachFrom = lineVector(lineIndex) - lineDir * obj.LINE_APPROACH_DISTANCE;
-                approachFrom = min(max(approachFrom, negLim), posLim);
-                MovePrivate(obj, obj.macroNormalScanAxis, approachFrom);
-            end
-            MovePrivate(obj, obj.macroNormalScanAxis, lineVector(lineIndex));
-            pause(obj.SCAN_START_SETTLE_TIME);
-        end
-        
         function AbortScan(obj)
             % Aborts the 2D scan defined by 'PrepareScanXX';
             if obj.scanRunning

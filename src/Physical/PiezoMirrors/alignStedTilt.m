@@ -72,7 +72,7 @@ function res = alignStedTilt(opts)
 %   (a scan with zeros is taken again, up to 2 more times), zeroWait_s 0
 %   (it waits this many seconds first; STOP works while it waits),
 %   settle_s 0.2, ask true, answerFcn [] (tests: answerFcn(P) returns 'go',
-%   'goall', 'back' or 'stay'), live true, outDir
+%   'goall', 'back', 'stay' or 'more' = continue the search), live true, outDir
 %   'C:\lab\piezoMirrorCalibration', json, stageName '', scanFcn [] (tests:
 %   S = scanFcn(kind, c, oo) with kind 'xy' | 'xz' | 'yz', c = [x y z] the
 %   scan's centre, oo.window [a b], oo.points [na nb]; S.img (rows = b),
@@ -171,6 +171,9 @@ abortWhy = '';
 autoGo = false;         % "Go, and don't ask again"
 stayAligned = false;    % this axis: you chose to stay at an aligned point found during a pass
 askedAligned = false;   % this axis: already asked (asked once per axis and round)
+travelLim = 0;          % this axis: steps allowed from its start (maxTravel, + maxTravel per 'Continue the search')
+extending = false;      % a 'Continue the search' sweep: no 'worse than its best' edge
+bestFrom = 1;           % this axis: the best point uses scans from this index on (the last search)
 nScans = 0; scanLog = {};
 iRound = 0; kindNow = 'xz'; mAx = o.mirrorAxes(1); hIdx = 1; cnt0 = 0; peak0 = NaN;
 movedSince = 0;         % mirror steps since the last scan (the jump guard)
@@ -265,6 +268,7 @@ end
             'edge2', NaN, 'why2', '', 'best', [], 'choice', '', 'reached', false, 'symEnd', NaN, 'leanEnd', NaN, ...
             'nScans', 0, 'why', '', 'resultLine', '');
         rec = emptyRec(); stayAligned = false; askedAligned = false;
+        travelLim = o.maxTravel; extending = false; bestFrom = 1;
         cnt0 = counter(); P.cntStart = cnt0; n0 = nScans;
         fprintf('\n======== round %d: %s | %s %s ========\n', iRound, upper(kn), o.mirror, axLetter(mAx));
         status(sprintf('ROUND %d, %s: xy scan to find the bead''s middle', iRound, upper(kn)), ...
@@ -312,7 +316,9 @@ end
         if stayAligned, P.choice = 'stay'; P.reached = true; finish(P.why2); return; end
         if ~isempty(userKind), finish(P.why2); return; end
 
-        % ---- the best point ----
+        % ---- the best point (again after each 'Continue the search') ----
+        nMore = 0;
+        while true
         B = bestPoint();
         P.best = B;
         fprintf('   best point: %s at %+d steps from this axis'' start: symmetry %.3f, lean %+.3f (%s)\n', ...
@@ -330,6 +336,35 @@ end
         end
         P.choice = askUser(P, B);
         if ~isempty(userKind), finish('stopped at the question'); return; end
+        if ~strcmp(P.choice, 'more'), break; end
+        % ---- Continue the search: the best was a local minimum. Search
+        % maxTravel further out, past the edge on the more promising side
+        % (its outermost scan nearer lean 0 / more symmetric; a tie: the
+        % mirror's side), with no 'worse than its best' edge; then ask again.
+        nMore = nMore + 1;
+        dX = moreSide();
+        travelLim = travelLim + o.maxTravel;
+        far = cnt0 + dX * max([0; dX * (rec.cnt(:) - cnt0)]);    % the outermost scanned point on that side
+        if dX * (far - counter()) > 0
+            fprintf('   to the %s side''s outermost scanned point (%+d steps, by the counter, no scans on the way)\n', ...
+                sgnTxt(dX), round(far - cnt0));
+            while dX * (far - counter()) > 0, moveMirror(dX * min(o.maxTravel, dX * (far - counter()))); end
+        end
+        status(sprintf('ROUND %d, %s - CONTINUE THE SEARCH (%d): %s %s %s steps', iRound, upper(kn), nMore, o.mirror, ...
+            axLetter(mAx), sgnTxt(dX)), sprintf(['past the edge, up to %d steps from the start; the best point is ' ...
+            'then found from these scans'], travelLim));
+        fprintf('   CONTINUE THE SEARCH (%d): %s steps from %+d, up to %d from the start\n', nMore, sgnTxt(dX), ...
+            round(counter() - cnt0), travelLim);
+        bestFrom = numel(rec.cnt) + 1;
+        q0 = tiltScan(2);                        % where this search starts
+        if halted() || q0.lost, finish('stopped at the start of the search'); return; end
+        extending = true;
+        [~, eW] = sweep(dX, 2);
+        extending = false;
+        P.why2 = sprintf('%s | search %d: %s', P.why2, nMore, eW);
+        if stayAligned, P.choice = 'stay'; P.reached = true; finish(eW); return; end
+        if ~isempty(userKind), finish(eW); return; end
+        end
         switch P.choice
             case 'go'
                 status(sprintf('ROUND %d, %s: to the best point, steered by %s scans', iRound, upper(kn), kn), ...
@@ -373,9 +408,9 @@ end
         if passNo == 1, best = rec.sym(g); else, best = -inf; end
         prev = rec.sym(g);
         for kS = 1:o.maxScansPass
-            left = o.maxTravel - dirn * (counter() - cnt0);
+            left = travelLim - dirn * (counter() - cnt0);
             if left <= 0
-                why = sprintf('%d steps from the start (maxTravel): no edge', o.maxTravel); edgeCnt = counter(); return
+                why = sprintf('%d steps from the start (maxTravel): no edge', travelLim); edgeCnt = counter(); return
             end
             moveMirror(dirn * min(S, left));
             q = tiltScan(passNo);
@@ -386,7 +421,7 @@ end
             end
             if alignedHere(q), why = sprintf('aligned point (symmetry %.3f): you chose to stay here', q.sym); edgeCnt = counter(); return; end
             best = max(best, q.sym);
-            if q.sym <= best - o.edgeDrop
+            if ~extending && q.sym <= best - o.edgeDrop
                 why = sprintf('the edge: symmetry %.3f, %.3f below the best %.3f', q.sym, best - q.sym, best);
                 edgeCnt = counter(); return
             end
@@ -413,9 +448,9 @@ end
         L0 = rec.lean(g); best = abs(L0); prev = L0;
         if passNo == 2, sgn0 = NaN; else, sgn0 = sign(L0); end
         for kS = 1:o.maxScansPass
-            left = o.maxTravel - dirn * (counter() - cnt0);
+            left = travelLim - dirn * (counter() - cnt0);
             if left <= 0
-                why = sprintf('%d steps from the start (maxTravel): no edge', o.maxTravel); edgeCnt = counter(); return
+                why = sprintf('%d steps from the start (maxTravel): no edge', travelLim); edgeCnt = counter(); return
             end
             moveMirror(dirn * min(S, left));
             q = tiltScan(passNo);
@@ -432,7 +467,7 @@ end
                 edgeCnt = counter(); return
             end
             best = min(best, abs(q.lean));
-            if abs(q.lean) >= best + o.leanGrow
+            if ~extending && abs(q.lean) >= best + o.leanGrow
                 why = sprintf('the edge: lean %+.3f, %.3f worse than the best %.3f (the wrong way)', q.lean, ...
                     abs(q.lean) - best, best);
                 edgeCnt = counter(); return
@@ -454,6 +489,8 @@ end
         B = struct('cnt', NaN, 'sym', NaN, 'lean', NaN, 'slope', NaN, 'cA', NaN, 'cB', NaN, 'why', '');
         if byLean, B = bestLean(B); return; end
         k = find(rec.pass == 2 & isfinite(rec.sym) & isfinite(rec.lean));
+        kM = k(k >= bestFrom);
+        if bestFrom > 1 && numel(kM) >= 3, k = kM; end
         if numel(k) < 3, B.why = sprintf('only %d usable scans in pass 2', numel(k)); return; end
         cc = rec.cnt(k); s = rec.sym(k); L = rec.lean(k);
         [sMax, iM] = max(s);
@@ -492,6 +529,8 @@ end
         % steerBy 'lean': where a straight line through pass 2's leans
         % (against the counter) crosses 0
         k = find(rec.pass == 2 & isfinite(rec.lean));
+        kM = k(k >= bestFrom);                   % after 'Continue the search': that search's scans
+        if bestFrom > 1 && numel(kM) >= 3, k = kM; end
         if numel(k) < 3      % few pass-2 scans (big steps): use pass 1's and the start too
             k = find(ismember(rec.pass, [0 1 2]) & isfinite(rec.lean));
         end
@@ -541,7 +580,7 @@ end
                 n = round(tC - counter());
             end
             n = max(-4 * o.maxStep, min(4 * o.maxStep, n));
-            room = o.maxTravel - sign(n) * (counter() - cnt0);      % never beyond maxTravel from the start
+            room = travelLim - sign(n) * (counter() - cnt0);      % never beyond maxTravel from the start
             n = sign(n) * min(abs(n), max(room, 0));
             if n == 0
                 if useLean && room > 0, n = -sign(err / slope) * o.minStep; else, return; end
@@ -787,7 +826,8 @@ end
         q = sprintf(['Move %s %s to the best point? It is at about %+d steps from this axis'' start (symmetry %.3f, ' ...
             'lean %+.3f there); the mirror is now at %+d (symmetry %.3f). It is steered there by %s scans.'], ...
             o.mirror, axLetter(mAx), round(B.cnt - cnt0), B.sym, B.lean, counter() - cnt0, lastOf(rec.sym), kindNow);
-        fprintf('   QUESTION: %s\n   Go to the best  /  Go, and don''t ask again  /  Back to the start  /  Stay here\n', q);
+        fprintf(['   QUESTION: %s\n   Go to the best  /  Go, and don''t ask again  /  Back to the start  /  Stay here' ...
+            '  /  Continue the search (a local minimum)\n'], q);
         if ~o.ask || autoGo
             choice = 'go';
         elseif ~isempty(o.answerFcn)
@@ -796,17 +836,33 @@ end
             status(sprintf('WHAT TO DO: answer the question - move %s %s to the best point?', o.mirror, axLetter(mAx)), q);
             choice = waitAnswer();
         else
-            r = input('   [g]o / go [a]nd don''t ask again / [b]ack / [s]tay: ', 's');
+            r = input('   [g]o / go [a]nd don''t ask again / [b]ack / [s]tay / [c]ontinue the search: ', 's');
             switch lower(strtrim(r))
                 case {'a', 'goall'}, choice = 'goall';
                 case {'b', 'back'}, choice = 'back';
                 case {'s', 'stay'}, choice = 'stay';
+                case {'c', 'more'}, choice = 'more';
                 otherwise, choice = 'go';
             end
         end
         if strcmp(choice, 'goall'), autoGo = true; choice = 'go'; end
-        if ~any(strcmp(choice, {'go', 'back', 'stay'})), choice = 'stay'; end
+        if ~any(strcmp(choice, {'go', 'back', 'stay', 'more'})), choice = 'stay'; end
         fprintf('   your answer: %s\n', choice);
+    end
+
+    function d = moreSide()
+        % the side to search further: the outermost scan nearer lean 0
+        % (steerBy 'sym': more symmetric); a tie: the side the mirror is on
+        k_ = find(isfinite(rec.lean) & isfinite(rec.sym));
+        x_ = rec.cnt(k_) - cnt0;
+        [~, iL] = min(x_); [~, iR] = max(x_);
+        if byLean, vL = abs(rec.lean(k_(iL))); vR = abs(rec.lean(k_(iR)));
+        else, vL = -rec.sym(k_(iL)); vR = -rec.sym(k_(iR)); end
+        if isempty(k_) || vL == vR
+            d = sign(counter() - cnt0); if d == 0, d = 1; end
+        else
+            d = ifelse(vL < vR, -1, 1);
+        end
     end
 
     function tf = alignedHere(q)
@@ -922,11 +978,12 @@ end
         W.axImg = axes(W.fig, 'Position', [0.05 0.12 0.4 0.7]);
         W.axSym = axes(W.fig, 'Position', [0.53 0.5 0.44 0.32]);
         W.axLean = axes(W.fig, 'Position', [0.53 0.12 0.44 0.3]);
-        labels = {'STOP', 'Go to the best', 'Go, and don''t ask again', 'Back to the start', 'Stay here'};
-        keys = {'stop', 'go', 'goall', 'back', 'stay'};
-        for kb = 1:5
+        labels = {'STOP', 'Go to the best', 'Go, and don''t ask again', 'Back to the start', 'Stay here', ...
+            'Continue the search (local minimum)'};
+        keys = {'stop', 'go', 'goall', 'back', 'stay', 'more'};
+        for kb = 1:6
             W.btn(kb) = uicontrol(W.fig, 'Style', 'pushbutton', 'Units', 'normalized', ...
-                'Position', [0.01 + (kb - 1) * 0.196, 0.01, 0.19, 0.05], 'String', labels{kb}, 'FontSize', 11, ...
+                'Position', [0.01 + (kb - 1) * 0.1635, 0.01, 0.158, 0.05], 'String', labels{kb}, 'FontSize', 10, ...
                 'Callback', @(~, ~) onButton(keys{kb}), 'Enable', ifelse(kb == 1, 'on', 'off'));
         end
         set(W.btn(1), 'BackgroundColor', [1 0.75 0.75], 'FontWeight', 'bold');
@@ -946,11 +1003,11 @@ end
 
     function choice = waitAnswer()
         answer = '';
-        set(V.btn(2:5), 'Enable', 'on');
+        set(V.btn(2:6), 'Enable', 'on');
         while isempty(answer) && isvalid(V.fig)
             drawnow; pause(0.1);
         end
-        if isvalid(V.fig), set(V.btn(2:5), 'Enable', 'off'); end
+        if isvalid(V.fig), set(V.btn(2:6), 'Enable', 'off'); end
         if strcmp(answer, 'stop') || isempty(answer)
             userKind = 'now'; choice = 'stay';
         else

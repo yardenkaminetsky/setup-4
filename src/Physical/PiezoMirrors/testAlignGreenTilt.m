@@ -183,6 +183,18 @@ l13 = truth();
 check(strcmp(res13.axes(1).choice, 'stay') && contains(res13.axes(1).why, 'aligned point') && abs(l13(1)) <= 0.06, ...
     sprintf('aligned point in pass: stayed there (%s), true xz lean %+.3f, %d scans', res13.axes(1).why, l13(1), nScan));
 
+% ---------------- 14. a local minimum: 'Continue the search' goes past maxTravel and finds lean 0 ----------------
+gL0 = M.gL; M.gL(1) = 0.5e-3;          % lean 0 at about -1050 counter steps: beyond maxTravel 600
+resetBead([0.40 -0.25]); nScan = 0; nMore14 = 0;
+o14 = common; o14.axes = 'x'; o14.maxRounds = 1; o14.answerFcn = @(P) answer14(P);
+c14 = ctrl.getPosition(1:4);
+res14 = alignGreenTilt(o14);
+l14 = truth(); c14b = ctrl.getPosition(1:4);
+M.gL = gL0;
+check(nMore14 == 1 && contains(res14.axes(1).why2, 'search 1') && c14b(modelCh(1)) - c14(modelCh(1)) < -600 && abs(l14(1)) <= 0.03, ...
+    sprintf('continue the search: past maxTravel to %+d steps, true xz lean %+.3f (%s)', c14b(modelCh(1)) - c14(modelCh(1)), ...
+    l14(1), res14.axes(1).why2));
+
 fprintf('\n%d passed, %d failed\n', nPass, nFail);
 ok = nFail == 0;
 if ok, fprintf('ALL CHECKS PASSED\n'); end
@@ -235,6 +247,12 @@ if ok, fprintf('ALL CHECKS PASSED\n'); end
 
     function resetBead(L0)
         M.L0 = L0; th = [0 0]; last = ctrl.getPosition(1:4);
+    end
+
+    function a = answer14(P)
+        % test 14: 'more' at the first best-point question, then go; continue at aligned points
+        if isfield(P, 'question') && strcmp(P.question, 'aligned'), a = 'continue'; return; end
+        if nMore14 == 0, nMore14 = 1; a = 'more'; else, a = 'go'; end
     end
 
     function check(cond, msg)

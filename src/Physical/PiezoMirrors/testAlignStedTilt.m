@@ -75,7 +75,8 @@ fprintf('%s\n', strjoin(arrayfun(@(P) P.resultLine, A1, 'UniformOutput', false),
 % ---------------- 2. already straight: nothing moves ----------------
 resetBead([0.01 -0.01]);
 c0 = ctrl.getPosition(1:4); nScan = 0;
-res2 = alignStedTilt(common);
+o2 = common; o2.skipStraight = true; o2.doneLean = 0.03;   % (default: walk anyway in round 1)
+res2 = alignStedTilt(o2);
 check(res2.ok && isequal(ctrl.getPosition(1:4), c0) && nScan <= 6, sprintf('already straight: %s; %d scans, nothing moved', ...
     res2.stopReason, nScan));
 
@@ -176,7 +177,7 @@ check(~isempty(st12) && contains(string(T12.note(st12)), 'IMAGE FIXED') && abs(l
 
 % ---------------- 13. an aligned point during a pass: "stay here" ends the axis there ----------------
 resetBead([0.30 -0.25]); nScan = 0;
-o13 = common; o13.axes = 'x'; o13.maxRounds = 1; o13.answerFcn = @(P) answer13(P); o13.step = 20; o13.passAdapt = true;   % small steps, so a pass scan lands on lean ~0
+o13 = common; o13.axes = 'x'; o13.maxRounds = 1; o13.answerFcn = @(P) answer13(P); o13.step = 20; o13.passAdapt = true; o13.doneLean = 0.03;   % small steps, so a pass scan lands on lean ~0
 res13 = alignStedTilt(o13);
 l13 = truth();
 check(strcmp(res13.axes(1).choice, 'stay') && contains(res13.axes(1).why, 'aligned point') && abs(l13(1)) <= 0.06, ...

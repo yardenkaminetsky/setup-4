@@ -21,7 +21,9 @@ function res = alignStedTilt(opts)
 %      from one line on (the stage, not the bead: rowJump) is fixed at once
 %      (lines after the jump moved back; IMAGE FIXED is printed) and measured.
 %   STEERED BY THE LEAN (steerBy 'lean', the default since 20 Dec 2026):
-%   3. |lean| already <= doneLean: nothing to do on this axis this round.
+%   3. round 1: every axis is walked, even when its first scan reads straight;
+%      later rounds: an axis already straight (|lean| <= doneLean) is not walked
+%      (skipStraight true: no walk when |lean| <= doneLean).
 %   4. pass 1: the mirror steps (step 200 each; xz +, yz -: firstDir), one
 %      scan per step, until the lean has
 %      crossed 0 by leanPast, or |lean| is leanGrow worse than its best
@@ -56,13 +58,13 @@ function res = alignStedTilt(opts)
 %   position), mirror 'sted1', mirrorAxes [1 2] (the mirror's axis that
 %   moves for xz and for yz), axes 'yx' ('xy' = xz first, 'x' = xz only, 'y' = yz only;
 %   the order is the order of the letters), maxRounds 4, steerBy 'lean'
-%   ('sym' = the old way), doneLean 0.03, leanPast 0.05, leanGrow 0.1, doneSym 0.95,
+%   ('sym' = the old way), doneLean 0.005, leanPast 0.05, leanGrow 0.1, doneSym 0.95,
 %   edgeDrop 0.1, dimFrac 0.3, step 200 (every step of a pass; passAdapt true =
 %   grow and shrink it as before), minStep 5 (steering), passMinStep 20
 %   (the smallest step in a pass), firstDir [1 -1] (pass 1's direction for
 %   [xz yz]: xz starts +, yz starts -), maxStep 80, maxTravel
 %   600 (steps each way from the axis' start), maxScansPass 40, tolLean
-%   0.03, tolSym 0.03, maxGuide 8, maxJump 1.0 um (the bead between two
+%   0.005, tolSym 0.03, maxGuide 8, maxJump 1.0 um (the bead between two
 %   scans, + 1 nm per mirror step moved), points 25 (the same number of
 %   points on x, y and z, in every scan: xy 25 x 25, xz and yz 25 x 25),
 %   xyWindow 4.4 um, tiltWindow [3 4.5] um (sideways, z), pixelTime
@@ -268,11 +270,11 @@ end
             finish(abortWhy); return
         end
         peak0 = q.peak; P.symStart = q.sym; P.leanStart = q.lean;
-        if byLean && abs(q.lean) <= o.doneLean
+        if (o.skipStraight || iRound > 1) && byLean && abs(q.lean) <= o.doneLean
             P.skipped = true;
-            fprintf('   %s lean %+.3f (|lean| <= %.2f): nothing to do on this axis this round.\n', kn, q.lean, o.doneLean);
-            finish(sprintf('already straight (lean %+.3f, |lean| <= %.2f): no move', q.lean, o.doneLean)); return
-        elseif ~byLean && q.sym >= o.doneSym
+            fprintf('   %s lean %+.3f (|lean| <= %.3f): nothing to do on this axis this round.\n', kn, q.lean, o.doneLean);
+            finish(sprintf('already straight (lean %+.3f, |lean| <= %.3f): no move', q.lean, o.doneLean)); return
+        elseif (o.skipStraight || iRound > 1) && ~byLean && q.sym >= o.doneSym
             P.skipped = true;
             fprintf('   %s symmetry %.3f >= %.2f: nothing to do on this axis this round.\n', kn, q.sym, o.doneSym);
             finish(sprintf('already symmetric (%.3f >= %.2f): no move', q.sym, o.doneSym)); return
@@ -515,6 +517,7 @@ end
         qL = rec.lean(g); qS = rec.sym(g);
         % the lean must change clearly along the pass, else steer by counter
         k2 = rec.pass == 2 & isfinite(rec.lean);
+        if nnz(k2) < 3, k2 = ismember(rec.pass, [0 1 2]) & isfinite(rec.lean); end   % few pass-2 scans (big steps)
         useLean = isfinite(slope) && slope ~= 0 && nnz(k2) >= 3 && range2(rec.lean(k2)) >= 2 * o.tolLean;
         for gg = 1:o.maxGuide
             err = qL - tL;
@@ -873,7 +876,7 @@ end
     end
 
     function s = doneWords()
-        if byLean, s = sprintf('|lean| <= %.2f', o.doneLean); else, s = sprintf('>= %.2f symmetry', o.doneSym); end
+        if byLean, s = sprintf('|lean| <= %.3f', o.doneLean); else, s = sprintf('>= %.2f symmetry', o.doneSym); end
     end
 
     function s = edgeWords()
@@ -1101,9 +1104,9 @@ end
 
 function o = defaults(opts)
 o = struct('centre', [], 'z', [], 'mirror', 'sted1', 'mirrorAxes', [1 2], 'axes', 'yx', 'maxRounds', 4, ...
-    'steerBy', 'lean', 'doneLean', 0.03, 'leanPast', 0.05, 'leanGrow', 0.1, ...
-    'doneSym', 0.95, 'edgeDrop', 0.1, 'dimFrac', 0.3, 'step', 200, 'passAdapt', false, 'firstDir', [1 -1], 'minStep', 5, 'passMinStep', 20, 'maxStep', 80, 'maxTravel', 600, ...
-    'maxScansPass', 40, 'tolLean', 0.03, 'tolSym', 0.03, 'maxGuide', 8, 'maxJump', 1.0, 'xyWindow', 4.4, ...
+    'steerBy', 'lean', 'doneLean', 0.005, 'leanPast', 0.05, 'leanGrow', 0.1, ...
+    'doneSym', 0.95, 'edgeDrop', 0.1, 'dimFrac', 0.3, 'step', 200, 'passAdapt', false, 'firstDir', [1 -1], 'skipStraight', false, 'minStep', 5, 'passMinStep', 20, 'maxStep', 80, 'maxTravel', 600, ...
+    'maxScansPass', 40, 'tolLean', 0.005, 'tolSym', 0.03, 'maxGuide', 8, 'maxJump', 1.0, 'xyWindow', 4.4, ...
     'points', 25, 'tiltWindow', [3 4.5], 'pixelTime', 0.005, 'fastScan', false, ...
     'autoSave', [], 'scanRetries', 2, 'zeroWait_s', 0, 'jumpCheck', true, 'settle_s', 0.2, 'ask', true, 'answerFcn', [], 'live', true, ...
     'outDir', 'C:\lab\piezoMirrorCalibration', 'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);

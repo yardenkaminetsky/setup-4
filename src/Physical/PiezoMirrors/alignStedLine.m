@@ -388,7 +388,7 @@ if ~isempty(runDir), fprintf('Saved to %s\n', runDir); end
                 if q.lost
                     why = sprintf('%s side: the %s was lost on the line.', sideName, bw()); break
                 end
-                if q.depth < o.dimFrac * depth0
+                if dirn * (axisCounter() - cnt0) > 0 && q.depth < o.dimFrac * depth0   % (only on this pass's own side: pass 2 starts on the other, dim edge)
                     why = sprintf('%s side: too dim (the %s %.0f%% as %s as at the start).', sideName, bw(), ...
                         100 * q.depth / depth0, ifelse(strcmp(beadKind, 'bright'), 'bright', 'deep')); break
                 end

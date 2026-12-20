@@ -300,6 +300,15 @@ catch e20
     check(contains(e20.message, 'one STED mirror per plane'), ['one plane with two mirrors is refused: ' e20.message]);
 end
 
+% ---------------- 21. pass 1 ends too dim: pass 2 still crosses back past the start (20 Dec 2026) ----------------
+resetOptics([0.1 0.2], [0.1 0.2]);
+o21 = common; o21.zPlanes = M.z0 - M.d; o21.dimFrac = 0.9;     % pass 1 ends dim after a step or two
+res21 = alignStedLine(o21);
+lg21 = res21.scanLog(contains(res21.scanLog, 'pass-'));
+neg21 = ~isempty(regexp(strjoin(lg21, ' '), 'pass-.*?\(-\d+\)', 'once'));
+check(~isempty(res21.planes) && neg21 && numel(lg21) >= 3, ...
+    sprintf('pass 1 too dim, pass 2 still went to the - side (%d pass- lines): %s', numel(lg21), res21.planes(1).why));
+
 fprintf('\n%d passed, %d failed\n', nPass, nFail);
 ok = nFail == 0;
 if ok, fprintf('ALL CHECKS PASSED\n'); end

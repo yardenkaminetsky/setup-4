@@ -424,7 +424,7 @@ end
             if halted(), why = 'stopped'; return; end
             if wrongWay(q), why = sprintf('you said: the wrong way (turned at %+d steps)', round(counter() - cnt0)); edgeCnt = counter(); return; end
             if q.lost, why = 'the bead was lost'; edgeCnt = counter(); return; end
-            if q.peak < o.dimFrac * peak0
+            if dirn * (counter() - cnt0) > 0 && q.peak < o.dimFrac * peak0   % (only on this pass's own side: pass 2 starts on the other, dim edge)
                 why = sprintf('too dim (%.0f%% of the start)', 100 * q.peak / peak0); edgeCnt = counter(); return
             end
             if alignedHere(q), why = sprintf('aligned point (symmetry %.3f): you chose to stay here', q.sym); edgeCnt = counter(); return; end
@@ -465,7 +465,7 @@ end
             if halted(), why = 'stopped'; return; end
             if wrongWay(q), why = sprintf('you said: the wrong way (turned at %+d steps)', round(counter() - cnt0)); edgeCnt = counter(); return; end
             if q.lost, why = 'the bead was lost'; edgeCnt = counter(); return; end
-            if q.peak < o.dimFrac * peak0
+            if dirn * (counter() - cnt0) > 0 && q.peak < o.dimFrac * peak0   % (only on this pass's own side: pass 2 starts on the other, dim edge)
                 why = sprintf('too dim (%.0f%% of the start)', 100 * q.peak / peak0); edgeCnt = counter(); return
             end
             if ~isfinite(q.lean), continue; end

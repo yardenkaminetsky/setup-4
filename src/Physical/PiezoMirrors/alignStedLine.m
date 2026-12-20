@@ -4,6 +4,14 @@ function res = alignStedLine(opts)
 %
 %   res = alignStedLine(struct('zPlanes', [4958.83 4959.58], 'centre', [-1.21 12.47]));
 %   res = alignStedLine(struct('zPlanes', [4958.83 4959.58], 'axes', 'y'));   % y only
+%   res = alignStedLine(struct('zPlanes', 4915.21, 'centre', [3323.33 733.07]));   % ONE plane (z0), sted2
+%   res = alignStedLine();      % one plane at z0 = where alignStedTilt last left the bead, sted2
+%
+% ONE z point (20 Dec 2026, the user: "1 z point (z0) and the mirror I don't
+% use in tilt alignment"): zPlanes = z0 alone. Then only plane A, with
+% planeMirrors{1} = sted2 by default (alignStedTilt walks sted1), cycles of
+% that one plane until it starts within doneFrac. zPlanes [] = z0 and the
+% centre from outDir\stedTilt_last.mat (where the last tilt run left the bead).
 %
 % Put the stage on the bead first (its xy position is the first xy scan's
 % centre; or give centre), the red laser on, lifetime off.
@@ -100,7 +108,8 @@ else
         error('alignStedLine:mirrors', 'Mirror(s) %s not in the open PiezoMirrors connection.', strjoin(missing, ', '));
     end
 end
-mir = {PiezoMirrors.get(o.planeMirrors{1}), PiezoMirrors.get(o.planeMirrors{2})};
+mir = cellfun(@(nm) PiezoMirrors.get(nm), o.planeMirrors, 'UniformOutput', false);
+nPl = numel(o.zPlanes);             % 1 (z0 only) or 2 planes
 start = struct('sted1', PiezoMirrors.get('sted1').getPosition(), 'sted2', PiezoMirrors.get('sted2').getPosition());
 
 % ---------------- scanner ----------------
@@ -153,10 +162,10 @@ settingsLine = sprintf(['axes %s in turn (cycles of A, B until both within %.0f%
     o.axes, 100 * o.doneFrac, o.maxCycles, o.maxPasses, o.xyWindow, o.xyWindow, o.xyPoints, o.xyPoints, o.lineStep, ...
     1000 * o.pixelTime, ifelse(o.fastScan, 'fast', 'slow'), ifelse(o.autoSave, 'on', 'off'), o.step, o.minStep, ...
     o.maxStep, o.maxTravel, o.edge);
-fprintf(['\nalignStedLine: plane A z = %.3f um with %s, plane B z = %.3f um with %s.\n%s\n' ...
+fprintf(['\nalignStedLine: %s.\n%s\n' ...
     'First xy scan centred at x %.3f, y %.3f um.\n' ...
     'Start counters: sted1 %s, sted2 %s (to go back: PiezoMirrors.get(''sted1'').moveTo(%s) etc. - open loop)\n'], ...
-    o.zPlanes(1), o.planeMirrors{1}, o.zPlanes(2), o.planeMirrors{2}, settingsLine, ...
+    planesWords(o), settingsLine, ...
     centre(1), centre(2), mat2str(start.sted1), mat2str(start.sted2), mat2str(start.sted1));
 if ~isempty(runDir)
     fprintf('Saving to %s (every scan: scans.csv)\n', runDir);
@@ -187,8 +196,8 @@ for iPass = 1:o.maxPasses
         setAxis(o.axes(ia));
         settledAxis = false;
         for cyc = 1:o.maxCycles
-            stl = false(1, 2);
-            for plane = 1:2
+            stl = false(1, nPl);
+            for plane = 1:nPl
                 if ~isempty(userKind), break; end
                 kPlane = kPlane + 1;
                 z = o.zPlanes(plane);
@@ -893,11 +902,9 @@ if ~isempty(runDir), fprintf('Saved to %s\n', runDir); end
     function txt = summaryText()
         lines = arrayfun(@(PP) ['  ' PP.resultLine], planes, 'UniformOutput', false);
         axl = cellfun(@(s) ['  ' s], axisLog, 'UniformOutput', false);
-        txt = sprintf(['\n==== STED alignment on a bead, line scans  %s ====\nplane A z = %.3f um (%s), ' ...
-            'plane B z = %.3f um (%s)\n%s\nfirst xy scan centred at x %.3f, y %.3f um\n%s\n%s\n' ...
+        txt = sprintf(['\n==== STED alignment on a bead, line scans  %s ====\n%s\n%s\nfirst xy scan centred at x %.3f, y %.3f um\n%s\n%s\n' ...
             '%d scans (every scan: scans.csv)\ncounters: sted1 %s -> %s, sted2 %s -> %s\nstopped: %s\n'], ...
-            datestr(now, 'yyyy-mm-dd HH:MM:SS'), o.zPlanes(1), o.planeMirrors{1}, o.zPlanes(2), ...
-            o.planeMirrors{2}, settingsLine, snapC(double(o.centre(1))), snapC(double(o.centre(2))), ...
+            datestr(now, 'yyyy-mm-dd HH:MM:SS'), planesWords(o), settingsLine, snapC(double(o.centre(1))), snapC(double(o.centre(2))), ...
             strjoin(lines, newline), strjoin(axl, newline), nScansAll, mat2str(start.sted1), ...
             mat2str(PiezoMirrors.get('sted1').getPosition()), mat2str(start.sted2), ...
             mat2str(PiezoMirrors.get('sted2').getPosition()), stopReasonNow());
@@ -1077,16 +1084,41 @@ for k = 1:numel(fn)
     if ~isfield(o, fn{k}), error('alignStedLine:opts', 'Unknown option "%s".', fn{k}); end
     o.(fn{k}) = opts.(fn{k});
 end
-if numel(o.zPlanes) ~= 2, error('alignStedLine:opts', 'zPlanes = [zA zB] (um, the two z planes).'); end
+if isempty(o.zPlanes)
+    % z0: where the last alignStedTilt run left the bead (and its centre)
+    f = fullfile(o.outDir, 'stedTilt_last.mat');
+    if isempty(o.outDir) || ~isfile(f)
+        error('alignStedLine:opts', 'zPlanes = z0 (one plane) or [zA zB] (um); no %s to take z0 from.', f);
+    end
+    s = load(f);
+    o.zPlanes = s.lastC(3);
+    if isempty(o.centre), o.centre = s.lastC(1:2); end
+    fprintf('z0 %.3f um and centre (%.3f, %.3f): where alignStedTilt last left the bead (%s)\n', s.lastC, s.lastTime);
+end
+if ~any(numel(o.zPlanes) == [1 2]), error('alignStedLine:opts', 'zPlanes = z0 (one plane) or [zA zB] (um).'); end
+if numel(o.zPlanes) == 1 && ~isfield(opts, 'planeMirrors')
+    o.planeMirrors = {'sted2'};          % one plane: the mirror alignStedTilt does not walk
+end
 if ~isempty(o.axis), o.axes = o.axis; end                % (the old option: one axis)
 o.axes = lower(char(o.axes));
 if isempty(o.axes) || ~all(ismember(o.axes, 'xy')) || numel(unique(o.axes)) ~= numel(o.axes)
     error('alignStedLine:opts', 'axes: ''yx'' (default), ''xy'', ''y'' or ''x''.');
 end
-if ~iscell(o.planeMirrors) || numel(o.planeMirrors) ~= 2
-    error('alignStedLine:opts', 'planeMirrors = {mirror for plane A, mirror for plane B}.');
+if ischar(o.planeMirrors), o.planeMirrors = {o.planeMirrors}; end
+if ~iscell(o.planeMirrors) || numel(o.planeMirrors) ~= numel(o.zPlanes) || ...
+        ~all(ismember(lower(o.planeMirrors), {'sted1', 'sted2'}))
+    error('alignStedLine:opts', 'planeMirrors = one STED mirror per plane (e.g. {''sted2''} for one plane).');
 end
 if ~any(strcmpi(o.beadKind, {'auto', 'shadow', 'bright'}))
     error('alignStedLine:opts', 'beadKind: ''auto'' (default), ''shadow'' or ''bright''.');
+end
+end
+
+function s = planesWords(o)
+if numel(o.zPlanes) == 1
+    s = sprintf('ONE plane: z0 = %.3f um with %s', o.zPlanes(1), o.planeMirrors{1});
+else
+    s = sprintf('plane A z = %.3f um with %s, plane B z = %.3f um with %s', o.zPlanes(1), o.planeMirrors{1}, ...
+        o.zPlanes(2), o.planeMirrors{2});
 end
 end

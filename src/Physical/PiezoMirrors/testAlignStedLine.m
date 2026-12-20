@@ -282,6 +282,24 @@ brightBead = false;
 check(contains(res16.stopReason, 'no bead shadow') && isequal(ctrl.getPosition(1:4), c0), ...
     sprintf('bright bead with beadKind ''shadow'': "%s", counters unchanged', res16.stopReason));
 
+% ---------------- 20. ONE plane (z0) with sted2 only ----------------
+resetOptics([0.1 0.2], [0.1 0.2]);
+c20 = ctrl.getPosition(1:4);
+o20 = common; o20.zPlanes = M.z0 + M.d; o20.maxCycles = 2;
+res20 = alignStedLine(o20);
+c20b = ctrl.getPosition(1:4);
+check(~isempty(res20.planes) && all([res20.planes.plane] == 1) && all(strcmp({res20.planes.mirror}, 'sted2')) ...
+    && isequal(c20b(1:3), c20(1:3)) && sum([res20.planes.nLines]) >= 6, ...
+    sprintf('one plane: %d plane run(s), all with sted2 y (%d lines); sted1 and sted2 x untouched (%s -> %s); %s', ...
+    numel(res20.planes), sum([res20.planes.nLines]), ...
+    mat2str(c20), mat2str(c20b), res20.stopReason));
+try
+    alignStedLine(struct('zPlanes', 1, 'planeMirrors', {{'sted2', 'sted1'}}, 'scanFcn', @fakeScan, 'live', false, 'outDir', ''));
+    check(false, 'one plane with two mirrors is refused');
+catch e20
+    check(contains(e20.message, 'one STED mirror per plane'), ['one plane with two mirrors is refused: ' e20.message]);
+end
+
 fprintf('\n%d passed, %d failed\n', nPass, nFail);
 ok = nFail == 0;
 if ok, fprintf('ALL CHECKS PASSED\n'); end

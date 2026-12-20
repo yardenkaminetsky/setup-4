@@ -195,6 +195,14 @@ check(nMore14 == 1 && contains(res14.axes(1).why2, 'search 1') && c14b(modelCh(1
     sprintf('continue the search: past maxTravel to %+d steps, true xz lean %+.3f (%s)', c14b(modelCh(1)) - c14(modelCh(1)), ...
     l14(1), res14.axes(1).why2));
 
+% ---------------- 15. 'Wrong way - turn around' in pass 1: the pass ends, pass 2 goes the other way ----------------
+resetBead([0.30 -0.25]); nScan = 0; nTurn15 = 0;
+o15 = common; o15.axes = 'x'; o15.maxRounds = 1; o15.turnFcn = @(q) turn15(q);
+res15 = alignStedTilt(o15);
+P15 = res15.axes(1);
+check(nTurn15 > 1 && contains(P15.why1, 'you said: the wrong way') && ~contains(P15.why2, 'you said'), ...
+    sprintf('wrong way in pass 1: pass 1 "%s", pass 2 "%s"', P15.why1, P15.why2));
+
 fprintf('\n%d passed, %d failed\n', nPass, nFail);
 ok = nFail == 0;
 if ok, fprintf('ALL CHECKS PASSED\n'); end
@@ -253,6 +261,11 @@ if ok, fprintf('ALL CHECKS PASSED\n'); end
         % test 14: 'more' at the first best-point question, then go; continue at aligned points
         if isfield(P, 'question') && strcmp(P.question, 'aligned'), a = 'continue'; return; end
         if nMore14 == 0, nMore14 = 1; a = 'more'; else, a = 'go'; end
+    end
+
+    function tf = turn15(~)
+        % test 15: 'wrong way' at the first pass scan only
+        nTurn15 = nTurn15 + 1; tf = nTurn15 == 1;
     end
 
     function check(cond, msg)

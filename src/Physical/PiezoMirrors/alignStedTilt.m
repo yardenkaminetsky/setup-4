@@ -76,7 +76,12 @@ function res = alignStedTilt(opts)
 %   'C:\lab\piezoMirrorCalibration', json, stageName '', scanFcn [] (tests:
 %   S = scanFcn(kind, c, oo) with kind 'xy' | 'xz' | 'yz', c = [x y z] the
 %   scan's centre, oo.window [a b], oo.points [na nb]; S.img (rows = b),
-%   S.a, S.b the two axes).
+%   S.a, S.b the two axes), turnFcn [] (tests: tf = turnFcn(q) after each
+%   pass scan, true = as the 'Wrong way - turn around' button).
+% 'Wrong way - turn around' (the button above the row, any time in a pass):
+% the pass ends after the scan that is running, as if it reached its edge.
+% In pass 1 the mirror then goes the other way (pass 2); in pass 2 or a
+% 'Continue the search' the best point is found and you are asked.
 % Saved in outDir\stedTilt_<time>: scans.csv (every scan), round<r>_<xz|yz>.png
 % (the window at the end of each axis), summary.txt, result.mat.
 % See also tiltSymmetry, alignStedLine.
@@ -173,6 +178,7 @@ stayAligned = false;    % this axis: you chose to stay at an aligned point found
 askedAligned = false;   % this axis: already asked (asked once per axis and round)
 travelLim = 0;          % this axis: steps allowed from its start (maxTravel, + maxTravel per 'Continue the search')
 extending = false;      % a 'Continue the search' sweep: no 'worse than its best' edge
+turnReq = false;        % you pressed 'Wrong way - turn around' during a pass
 bestFrom = 1;           % this axis: the best point uses scans from this index on (the last search)
 nScans = 0; scanLog = {};
 iRound = 0; kindNow = 'xz'; mAx = o.mirrorAxes(1); hIdx = 1; cnt0 = 0; peak0 = NaN;
@@ -402,6 +408,7 @@ end
     function [edgeCnt, why] = sweep(dirn, passNo)
         % steps in one direction, one scan per step, until the edge
         edgeCnt = NaN; why = '';
+        turnReq = false;                      % a press before this pass does not count
         S = o.step;
         if byLean, [edgeCnt, why] = sweepLean(dirn, passNo); return; end
         g = find(isfinite(rec.sym), 1, 'last');
@@ -415,6 +422,7 @@ end
             moveMirror(dirn * min(S, left));
             q = tiltScan(passNo);
             if halted(), why = 'stopped'; return; end
+            if wrongWay(q), why = sprintf('you said: the wrong way (turned at %+d steps)', round(counter() - cnt0)); edgeCnt = counter(); return; end
             if q.lost, why = 'the bead was lost'; edgeCnt = counter(); return; end
             if q.peak < o.dimFrac * peak0
                 why = sprintf('too dim (%.0f%% of the start)', 100 * q.peak / peak0); edgeCnt = counter(); return
@@ -455,6 +463,7 @@ end
             moveMirror(dirn * min(S, left));
             q = tiltScan(passNo);
             if halted(), why = 'stopped'; return; end
+            if wrongWay(q), why = sprintf('you said: the wrong way (turned at %+d steps)', round(counter() - cnt0)); edgeCnt = counter(); return; end
             if q.lost, why = 'the bead was lost'; edgeCnt = counter(); return; end
             if q.peak < o.dimFrac * peak0
                 why = sprintf('too dim (%.0f%% of the start)', 100 * q.peak / peak0); edgeCnt = counter(); return
@@ -987,6 +996,10 @@ end
                 'Callback', @(~, ~) onButton(keys{kb}), 'Enable', ifelse(kb == 1, 'on', 'off'));
         end
         set(W.btn(1), 'BackgroundColor', [1 0.75 0.75], 'FontWeight', 'bold');
+        % during a pass: you see it is going the wrong way - end the pass, turn around
+        W.turn = uicontrol(W.fig, 'Style', 'pushbutton', 'Units', 'normalized', 'Position', [0.79 0.065 0.2 0.045], ...
+            'String', 'Wrong way - turn around', 'FontSize', 10, 'FontWeight', 'bold', ...
+            'BackgroundColor', [1 0.9 0.6], 'Callback', @(~, ~) onTurn());
         drawnow;
     end
 
@@ -994,6 +1007,24 @@ end
         if ~isempty(V), V.stop = true; end
         answer = 'stop';
         delete(src);
+    end
+
+    function tf = wrongWay(q)
+        % 'Wrong way - turn around' pressed (or, in tests, turnFcn(q) true):
+        % this pass ends here as its edge - after pass 1 the next pass goes
+        % the other way; after pass 2 (or a search) the best point is asked
+        if ~isempty(o.turnFcn) && o.turnFcn(q), turnReq = true; end
+        tf = turnReq;
+        if tf
+            turnReq = false;
+            fprintf('   <strong>YOU SAID: THE WRONG WAY - this pass ends at %+d steps</strong>\n', round(counter() - cnt0));
+        end
+    end
+
+    function onTurn()
+        turnReq = true;
+        status('Wrong way: the pass ends after this scan and turns around', ...
+            'After pass 1 the next pass goes the other way; after pass 2 the best point is found and asked.');
     end
 
     function onButton(key)
@@ -1180,7 +1211,7 @@ o = struct('centre', [], 'z', [], 'mirror', 'sted1', 'mirrorAxes', [1 2], 'axes'
     'maxScansPass', 40, 'tolLean', 0.005, 'tolSym', 0.03, 'maxGuide', 8, 'maxJump', 1.0, 'xyWindow', 2.5, ...
     'points', 25, 'tiltWindow', [3 4.5], 'pixelTime', 0.005, 'fastScan', false, ...
     'autoSave', [], 'scanRetries', 2, 'zeroWait_s', 0, 'jumpCheck', true, 'settle_s', 0.2, 'ask', true, 'answerFcn', [], 'live', true, ...
-    'outDir', 'C:\lab\piezoMirrorCalibration', 'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
+    'outDir', 'C:\lab\piezoMirrorCalibration', 'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', [], 'turnFcn', []);
 fn = fieldnames(opts);
 for k = 1:numel(fn)
     if ~isfield(o, fn{k}), error('alignStedTilt:opts', 'Unknown option "%s".', fn{k}); end

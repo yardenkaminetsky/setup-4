@@ -52,6 +52,7 @@ if isempty(o.lightFcn) && ~isempty(cam)
     if isempty(o.exposure_ms), cam.autoExpose(o.exposurePeak); else, cam.setExposure(o.exposure_ms); end
 end
 start0 = mW.getPosition();
+P = [];                                    % the axis being plotted
 % the direction that improved last time, per axis ([x y], +1 / -1 / 0 = unknown),
 % kept between rounds and between runs (memFile, per walked mirror)
 lastDir = [0 0];
@@ -96,6 +97,7 @@ say(['FAST done: ' res.why]);
         nm = 'xy';
         c0 = cnt(ax);
         path = [c0 b0];
+        plotStart(sprintf('FAST %s %s (step %d)', walkName, nm(ax), s), ax, c0, b0);
         R = struct('axis', nm(ax), 'step', s, 'path', [], 'jump', NaN);
         % which way? first the way that helped last time on this axis
         f = lastDir(ax); if f == 0, f = +1; end
@@ -155,6 +157,7 @@ say(['FAST done: ' res.why]);
         end
         top = round(min(max(top, min(x)), max(x)));
         if ~isfinite(top), top = fallback; end
+        plotFit(x, p, top);
         bTop = moveAndRead(ax, top - cnt(ax));
         % the jump was worse than the best point read: go to that point instead
         [bMax, i] = max(path(:, 2));
@@ -171,6 +174,32 @@ say(['FAST done: ' res.why]);
             recentre();
         end
         bb = light();
+        plotPoint(ax, bb, d);
+    end
+
+    % ---- the graphs of the live window (as the edge method: brightness vs steps) ----
+    function plotStart(name, ax, c0, b0)
+        P = struct('ax', ax, 'c0', c0, 'b0', b0, 's', [], 'b', [], 'plus', []);
+        if isempty(o.live), return; end
+        try
+            o.live.sweepStart(name, NaN);
+            o.live.sweepStartPoint(100, NaN);
+        catch
+        end
+    end
+
+    function plotPoint(ax, bb, d)
+        if isempty(P) || P.ax ~= ax, return; end
+        P.s(end + 1) = cnt(ax) - P.c0; P.b(end + 1) = 100 * bb / P.b0; P.plus(end + 1) = d >= 0;
+        if isempty(o.live), return; end
+        try, o.live.sweepPoints(P.s, P.b, NaN(size(P.s)), P.plus); catch, end
+    end
+
+    function plotFit(x, p, top)
+        if isempty(P) || isempty(o.live), return; end
+        xs = linspace(min(x), max(x), 40);
+        curve = [xs' - P.c0, 100 * polyval(p, xs' - x(2)) / P.b0];
+        try, o.live.sweepFit(curve, [], top - P.c0, [min(x) max(x)] - P.c0); catch, end
     end
 
     function saveDirs()

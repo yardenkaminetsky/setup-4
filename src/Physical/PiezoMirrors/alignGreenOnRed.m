@@ -21,7 +21,7 @@ function res = alignGreenOnRed(opts)
 %
 % Options: mirror 'green2' (re-centres), walkMirror 'green1' (walked),
 %   sweepOpts struct() (any sweepAxis / alignStedBeam option, e.g. maxRounds,
-%   edgeDrop, doneFrac), tol_px 1 (already on red = nothing to do), nAvg 3,
+%   edgeDrop, doneFrac), tol_px 1 (only reported: the walk always runs), nAvg 3,
 %   exposurePeak 0.5, maxExposure_ms 200, (greenMinRatio, redMaxRatio: accepted, no longer used), settle_s 0.5, camera [],
 %   json, outDir 'C:\lab\piezoMirrorCalibration', lookFcn / steerFcn (tests).
 % res: ok, why, red, green, steer (sweepAxis's result), redAfter, greenAfter,
@@ -103,8 +103,7 @@ if ~isempty(live), live.setTarget(R.spot); end
 fprintf('   red at (%.1f, %.1f) px, green at (%.1f, %.1f) px: green is %.1f px off (x %+.1f, y %+.1f)\n', ...
     R.spot, G.spot, norm(d0), d0);
 if norm(d0) <= o.tol_px
-    res.dist_px = norm(d0); res.dxy_px = d0; res.counterEnd = m.getPosition();
-    res = done(res, sprintf('already on red: %.1f px (tol_px %.1f), nothing moved', norm(d0), o.tol_px), true); return
+    fprintf('   green is already on red (%.1f px); the walk with %s still runs, as in the red alignment\n', norm(d0), o.walkMirror);
 end
 
 % ---- 3. green on, STED off; 4. the red alignment, with the green mirrors ----

@@ -30,7 +30,7 @@ check(r1.ok && r1.dist_px <= 1 && isequal([s1.getPosition() s2.getPosition()], s
 % 2. already on red: nothing moves
 c2 = g2.getPosition();
 r2 = alignGreenOnRed(common);
-check(r2.ok && contains(r2.why, 'already on red') && isequal(g2.getPosition(), c2), ['already on: ' r2.why]);
+check(~isempty(r2.steer) && strcmp(r2.steer.sw.sweepMirror, 'green1'), ['already on red: the green1 walk still runs (' r2.why ')']);
 
 green0 = green0 + [20 0]; c3 = g2.getPosition();
 % 3. the red alignment's settings, with green1 walked and green2 re-centring onto red

@@ -223,20 +223,6 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   exposurePeak 0.5, nAvg 3, settle_s 0.5 (after switching the lasers)
 %   outDir 'C:\lab\piezoMirrorCalibration'
 
-%% alignGreenOnRed 'fast' / climbBrightness - FAST, less accurate (no edges)
-% green1 steps the way the spot gets brighter (first the way that helped
-% last time - remembered between rounds and runs), keeps going while it gets
-% brighter, and when it gets dimmer jumps straight to the top of a parabola
-% through the last three points. x, then y; rounds with half the step until a
-% round gains < 1%. green2 keeps the spot on red after every move.
-%   res = alignGreenOnRed(struct('method', 'fast'));
-%   res = alignGreenOnRed(struct('method', 'fast', 'fastOpts', struct('step', 600)));
-% fastOpts: step 400 (first round, then halves), minStep 50, maxRounds 4,
-%   minGain 0.01 (1% brighter = better), roundGain 0.01, maxStepsAxis 12,
-%   maxTravel 6000, centreTol_px 0.5, memFile (where the directions are kept:
-%   C:\lab\piezoMirrorCalibration\climbBrightness_dirs.mat; '' = this run only).
-% To forget the remembered directions: delete that file.
-
 %% ======================= TYPICAL ORDER =======================
 % 1. alignStedBeam             - beam through the iris (camera)
 % 2. alignStedTilt or alignStedTail  - bead straight in xz / yz (scans)

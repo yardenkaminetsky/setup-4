@@ -9,20 +9,11 @@ function res = alignGreenOnRed(opts)
 %   green2 (near) brings the spot back after every move (as sted1),
 % and the spot is brought back onto the RED spot's centre, not the camera's.
 % The edges: where the green spot is 15% dimmer than its best (edgeDrop 0.15,
-% the user 21 Dec; the red alignment uses 0.3 = 30% dimmer).
+% the user 21 Dec; the red alignment, alignStedBeam, uses the same 0.15).
 % The STED mirrors never move.
 %
 %   res = alignGreenOnRed();
 %   res = alignGreenOnRed(struct('sweepOpts', struct('maxRounds', 8)));
-%   res = alignGreenOnRed(struct('method', 'fast'));   % FAST, less accurate: climbBrightness
-%
-% method 'edges' (default): the red alignment below (both edges each round).
-% method 'fast': no edges - green1 steps the way the spot gets brighter, and
-%   when it gets dimmer jumps straight to the top of a parabola through the
-%   last three points; x, then y, rounds with half the step, until a round
-%   gains < 1%. green2 keeps the spot on red after every move. Options for
-%   it in fastOpts (help climbBrightness): step 400, minStep 50, maxRounds 4,
-%   minGain 0.01, roundGain 0.01, maxStepsAxis 12, maxTravel 6000.
 %
 % 1. RED: green off, STED AOM on -> the red spot's centre = the target.
 % 2. GREEN: STED AOM off, green on -> the green spot (colours are not checked).
@@ -44,8 +35,7 @@ if nargin < 1, opts = struct(); end
 o = struct('mirror', 'green2', 'axes', 'xy', 'tol_px', 1, 'maxNetSteps', 4000, 'maxStep', 500, 'startStep', 100, ...
     'nAvg', 3, 'exposurePeak', 0.5, 'greenMinRatio', 2, 'redMaxRatio', 1, 'settle_s', 0.5, 'ask', true, ...
     'camera', [], 'json', PiezoMirrorGui.DEFAULT_JSON, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
-    'maxExposure_ms', 200, 'lookFcn', [], 'steerFcn', [], 'answerFcn', [], 'walkMirror', 'green1', 'sweepOpts', struct(), ...
-    'method', 'edges', 'fastOpts', struct(), 'fastLightFcn', []);
+    'maxExposure_ms', 200, 'lookFcn', [], 'steerFcn', [], 'answerFcn', [], 'walkMirror', 'green1', 'sweepOpts', struct());
 fn = fieldnames(opts);
 for k = 1:numel(fn)
     if ~isfield(o, fn{k}), error('alignGreenOnRed:opts', 'Unknown option "%s".', fn{k}); end
@@ -130,19 +120,7 @@ f2 = fieldnames(o.sweepOpts);
 for k = 1:numel(f2), sw.(f2{k}) = o.sweepOpts.(f2{k}); end
 fprintf('   now the red alignment on green: %s walks, %s brings the green spot back onto red (%.1f, %.1f) px\n', ...
     o.walkMirror, o.mirror, R.spot);
-if strcmp(o.method, 'fast')
-    % the FAST way: no edges - go where it gets brighter, jump to the top
-    fo = o.fastOpts; fo.live = live;
-    if isempty(o.steerFcn)
-        L.set('sted', false); L.set('green', true); pause(o.settle_s);
-        fo.camera = cam;
-    else
-        fo.lightFcn = o.fastLightFcn; fo.centreFcn = @() o.steerFcn(o.mirror, R.spot, sw); fo.settle_s = 0;
-    end
-    fprintf('   FAST: %s climbs the brightness, %s keeps the green spot on red\n', o.walkMirror, o.mirror);
-    res.steer = climbBrightness(o.walkMirror, o.mirror, R.spot, fo);
-    res.steer.stopReason = res.steer.why; res.steer.sw = sw;
-elseif isempty(o.steerFcn)
+if isempty(o.steerFcn)
     L.set('sted', false); L.set('green', true); pause(o.settle_s);
     sw.camera = cam;
     res.steer = sweepAxis('xy', sw);

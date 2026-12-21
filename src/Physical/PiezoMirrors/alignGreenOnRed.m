@@ -63,7 +63,7 @@ m = PiezoMirrors.get(o.mirror);
 res.counterStart = m.getPosition();
 
 % ---- camera and lasers (only for the real run) ----
-cam = []; L = [];
+cam = []; L = []; live = []; liveNow([]);
 if isempty(o.lookFcn)
     if exist('ThorlabsCamera', 'class') ~= 8          % the camera code (src\Physical\Camera) on the path
         addpath(fullfile(fileparts(mfilename('fullpath')), '..', 'Camera'));
@@ -74,6 +74,14 @@ if isempty(o.lookFcn)
         cam = ThorlabsCamera(o.camera);
         camCleanup = onCleanup(@() delete(cam)); %#ok<NASGU>
     end
+    % the live window from the start (the same one the red alignment uses);
+    % sweepAxis then keeps using it
+    live = SpotLiveView('Green on red', true, struct('sweep', true));
+    oldHook = cam.onSpot;
+    cam.onSpot = @(img, cc, qq) live.update(img, cc, qq);
+    hookCleanup = onCleanup(@() restoreHook(cam, oldHook)); %#ok<NASGU>
+    live.section('green on red');
+    liveNow(live);
     L = stedLasers();
     was = struct('green', L.isOn('green'), 'sted', L.isOn('sted'));
     laserCleanup = onCleanup(@() putBack(L, was)); %#ok<NASGU>
@@ -91,6 +99,7 @@ G = look('green');
 res.green = G;
 if ~G.ok, res = done(res, ['green: ' G.msg]); return; end
 d0 = G.spot - R.spot;
+if ~isempty(live), live.setTarget(R.spot); end
 fprintf('   red at (%.1f, %.1f) px, green at (%.1f, %.1f) px: green is %.1f px off (x %+.1f, y %+.1f)\n', ...
     R.spot, G.spot, norm(d0), d0);
 if norm(d0) <= o.tol_px
@@ -105,7 +114,7 @@ end
 sw = struct('ask', false, 'useFit', 'A', 'withB', false, 'scanFrac', 0, 'maxRounds', 20, ...
     'minGain', 0.01, 'doneFrac', 0.05, 'plot', false, 'greenFirst', false, 'greenAfter', false, ...
     'sweepMirror', o.walkMirror, 'centreMirror', o.mirror, 'target', R.spot, 'live', true, ...
-    'outDir', o.outDir, 'json', o.json);
+    'outDir', o.outDir, 'json', o.json, 'liveView', live);
 f2 = fieldnames(o.sweepOpts);
 for k = 1:numel(f2), sw.(f2{k}) = o.sweepOpts.(f2{k}); end
 fprintf('   now the red alignment on green: %s walks, %s brings the green spot back onto red (%.1f, %.1f) px\n', ...
@@ -166,6 +175,7 @@ res = done(res, sprintf(['green is %.1f px from red (x %+.1f, y %+.1f) - was %.1
         % one laser on, the other off: the spot and its colour
         if ~isempty(o.lookFcn), S = o.lookFcn(which); return; end
         S = struct('ok', false, 'spot', [NaN NaN], 'msg', '', 'colour', []);
+        if ~isempty(live), live.explain({sprintf('%s: switching the lasers, then looking for the %s spot', which, which)}); end
         fprintf('   %s: switching the lasers (green %s, STED AOM %s) ...\n', which, ...
             ifelse(strcmp(which, 'green'), 'on', 'off'), ifelse(strcmp(which, 'red'), 'on', 'off'));
         try
@@ -207,7 +217,20 @@ end
 function r = done(r, why, ok)
 if nargin < 3, ok = false; end
 r.ok = ok; r.why = why;
+lv = liveNow();
+if ~isempty(lv) && lv.isOpen(), try, lv.explain({why}); lv.done(why); catch, end, end
 fprintf('\n<strong>alignGreenOnRed: %s</strong>\n', why);
+end
+
+function lv = liveNow(lv)
+% the open live window, for done()
+persistent keep
+if nargin, keep = lv; end
+lv = keep;
+end
+
+function restoreHook(cam, old)
+try, cam.onSpot = old; catch, end
 end
 
 function putBack(L, was)

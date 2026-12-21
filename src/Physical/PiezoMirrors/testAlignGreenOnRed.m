@@ -35,8 +35,8 @@ check(~isempty(r2.steer) && strcmp(r2.steer.sw.sweepMirror, 'green1'), ['already
 green0 = green0 + [20 0]; c3 = g2.getPosition();
 % 3. the red alignment's settings, with green1 walked and green2 re-centring onto red
 check(strcmp(r1.steer.sw.sweepMirror, 'green1') && strcmp(r1.steer.sw.centreMirror, 'green2') && ...
-    isequal(r1.steer.sw.target, red) && r1.steer.sw.live && r1.steer.sw.maxRounds == 20 && r1.steer.sw.doneFrac == 0.05 && r1.steer.sw.edgeDrop == 0.1, ...
-    'sweepAxis xy: walk green1, centre green2 onto red, live window, alignStedBeam settings, edges at 90%');
+    isequal(r1.steer.sw.target, red) && r1.steer.sw.live && r1.steer.sw.maxRounds == 20 && r1.steer.sw.doneFrac == 0.05 && r1.steer.sw.edgeDrop == 0.15, ...
+    'sweepAxis xy: walk green1, centre green2 onto red, live window, alignStedBeam settings, edges at 85%');
 
 % 4. the "green" spot is not green: stop before any move
 greenIsGreen = false;

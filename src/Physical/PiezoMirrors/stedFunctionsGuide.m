@@ -1,4 +1,4 @@
-%% stedFunctionsGuide - all the STED (red) alignment functions: what each does,
+%% stedFunctionsGuide - all the STED (red) alignment functions, the green camera ones and the calibrations: what each does,
 %% how to run it, and the options you can change.  (21 Dec 2026)
 %
 % This file only EXPLAINS. Every command is commented out, so running it does
@@ -28,7 +28,7 @@
 % One sted2 axis at a time: find where the spot gets 30% dimmer on each side,
 % go to the middle; after each, sted1 puts the spot back in the camera middle.
 % First checks that the green spot is at the camera centre.
-%   res = alignStedBeam();
+res = alignStedBeam();
 %   res = alignStedBeam(struct('maxRounds', 8));
 % Options (it passes them to sweepAxis):
 %   maxRounds 5      rounds of x, y, x, y ...
@@ -45,7 +45,7 @@
 
 %% checkStedAlignment - is the STED beam still aligned through the iris?
 % Scans each sted2 axis once (like alignStedBeam) but does not change the alignment.
-%   checkStedAlignment();
+checkStedAlignment();
 % Options: doneFrac 0.05, checkCentre_px 2, + any sweepAxis option.
 
 %% sweepAxis - the engine of the two above, one axis or both
@@ -56,21 +56,7 @@
 %   target [] (camera centre), edgeBy 'brightness' ('both' = also ring symmetry),
 %   firstDir +1, useFit 'B', withB true, greenAfter false.
 
-%% alignLaser - older automatic version (edges or climb)
-%   res = alignLaser();
-%   res = alignLaser(struct('target', [700 560], 'method', 'edges'));
-% Options: centreMirror 'sted1', walkMirror 'sted2', target [], method 'edges'|'climb',
-%   edgeStep 200, edgeRounds 2, edgeDrop 0.05, edgeMaxSteps 6000, startStep 3000,
-%   minStep 10, rounds 6, minGain 0.01, score 'both'|'shape'|'brightness',
-%   shapeWeight 2, findSpot true, centreTol_px 0.5, maxTravel 40000, maxEvals 200,
-%   exposure_ms 5.04, settle_s 0.3, nAvg 3.
 
-%% steerMirrorToSpot / centreSpotOnCamera / findSpot - small helpers
-%   steerMirrorToSpot('sted1', [712 539], struct('axes', 'xy'));   % spot to a pixel
-%   centreSpotOnCamera('sted1', cam);                               % spot to the middle
-%   findSpot('sted2', 'x', struct('step', 300, 'range', 12000));    % lost spot: search
-% steerMirrorToSpot options: axes 'x'|'y'|'xy', tol_px 0.3, startStep 200,
-%   maxStep 1000, maxMoves 150, maxNetSteps 10000.
 
 %% ======================= B. SCANS ON A GOLD BEAD (through the objective) ==============
 % Bright gold bead in the scan. They use the main GUI's stage and Time Tagger.
@@ -89,7 +75,7 @@
 % xy scan -> yz and xz scans; the bead's "lean" (how much it tilts) is measured;
 % the mirror walks one way, then the other, finds where the lean is 0 and asks.
 % Buttons: Go / Go all / Back / Stay / Continue the search / Wrong way - turn around.
-%   res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
+res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5, 'axes', 'y'));  % yz only
 % Options:
 %   mirror 'sted1'       which mirror moves
@@ -175,6 +161,57 @@
 % Options: mode 'A' (two planes z0 +- dz) | 'B' (a stack), dz 1 um,
 %   zRange [-2 2], zStep 0.5 (mode B), pixel 0.2 um, maxPoints 61,
 %   focusWindow 2.5, focusPoints 25, na 1.4, nImm 1.518, label.
+
+%% ======================= D. CALIBRATION (tilt per mirror step, on the camera) ==========
+% Camera in the focal plane of the f = 200 mm lens; close ThorCam and Kinesis,
+% open the iris. Measures px/step and urad/step for + and - moves of every axis,
+% then steers the spot back to where it started. The setup json is NOT changed:
+% copy the printed "uradPerStep" line into that mirror's json entry yourself.
+% Saved in outDir\<time>\ (calibration.mat, summary.txt, png).
+
+%% calibratePiezoMirrors - the RED (STED) calibration
+% Lasers are not switched: have the STED beam on the camera yourself.
+%   cal = calibratePiezoMirrors();                                         % sted1 and sted2
+%   cal = calibratePiezoMirrors(struct('mirrors', {{'sted2'}}, 'steps', 300));
+% Options:
+%   mirrors {'sted1','sted2'}   centreWith 'sted1' (centres the spot first; '' = no)
+%   steps 500         steps per move (~30 px on the camera)
+%   cycles 5          +/- pairs per axis
+%   settle_s 0.3, nAvg 3, exposure_ms [] (automatic)
+%   focal_mm 200, pixel_um [] (from the camera), telescopeMag 1
+%   returnToStart true, returnTol_px 0.5
+%   centreTarget [] (camera centre), centreTol_px 0.5
+%   live true, plot true, outDir 'C:\lab\piezoMirrorCalibration'
+
+%% calibrateGreenMirrors - the same calibration for the GREEN mirrors
+% Switches the lasers itself (STED AOM off, green on) and puts them back at the end.
+%   cal = calibrateGreenMirrors();                                         % green1 and green2
+%   cal = calibrateGreenMirrors(struct('mirrors', {{'green1'}}, 'steps', 300));
+% Options: every calibratePiezoMirrors option above, with
+%   mirrors {'green1','green2'}, centreWith 'green2', plus
+%   lasers true (false = leave the lasers as they are), settle_s_laser 1.
+% Green mirrors only (a STED mirror gives an error).
+
+%% ======================= E. GREEN ON RED (camera) =======================
+
+%% alignGreenOnRed - the green spot onto the red one, the red camera alignment on green
+% Red on -> the red spot = the target; green on -> alignStedBeam's procedure
+% (sweepAxis 'xy', same settings, same live window) with green1 walked to its
+% 30%-dimmer edges and green2 bringing the spot back onto RED (not the camera
+% centre); then red and green measured again -> the final distance.
+% Switches the lasers itself and puts them back. No colour checks.
+%   res = alignGreenOnRed();
+%   res = alignGreenOnRed(struct('sweepOpts', struct('maxRounds', 8)));
+%   res = alignGreenOnRed(struct('mirror', 'green1', 'walkMirror', 'green2'));  % roles swapped
+% Options:
+%   mirror 'green2'       the mirror that re-centres onto red
+%   walkMirror 'green1'   the mirror walked to its edges
+%   sweepOpts struct()    any alignStedBeam / sweepAxis option (maxRounds 20,
+%                         edgeDrop 0.3, doneFrac 0.05, edgeStep 100, ...)
+%   tol_px 1              already this close = nothing to do
+%   maxExposure_ms 200    exposure limit while looking for a spot
+%   exposurePeak 0.5, nAvg 3, settle_s 0.5 (after switching the lasers)
+%   outDir 'C:\lab\piezoMirrorCalibration'
 
 %% ======================= TYPICAL ORDER =======================
 % 1. alignStedBeam             - beam through the iris (camera)

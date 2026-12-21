@@ -3,32 +3,29 @@ function res = alignGreenOnRed(opts)
 % (21 Dec 2026, the user: "camera align of green on red"). Camera behind the
 % f = 200 mm lens (as alignLaser / alignStedBeam): the spot's place there is
 % the beam's ANGLE, so this makes green go the same way as red.
-% Only a GREEN mirror moves (green2 by default, the near one that centres;
-% 'mirror', 'green1' for the far one). The STED mirrors never move.
+% It works EXACTLY like the red camera alignment (alignStedBeam: sweepAxis
+% 'xy', the same settings and the same live window) with the GREEN mirrors:
+%   green1 (far)  is walked to its edges, one axis at a time (as sted2),
+%   green2 (near) brings the spot back after every move (as sted1),
+% and the spot is brought back onto the RED spot's centre, not the camera's.
+% The STED mirrors never move.
 %
 %   res = alignGreenOnRed();
-%   res = alignGreenOnRed(struct('mirror', 'green1', 'tol_px', 0.5));
+%   res = alignGreenOnRed(struct('sweepOpts', struct('maxRounds', 8)));
 %
-% 1. RED: green off, STED AOM on -> the red spot's centre (its colour must
-%    not be green) = the target.
+% 1. RED: green off, STED AOM on -> the red spot's centre = the target.
 % 2. GREEN: STED AOM off, green on -> the green spot (its colour must be green).
-% 3. It ASKS (dialog; 'ask', false = no question): move <mirror> to put green on
-%    red? (the distance in px and x / y)
-% 4. steerMirrorToSpot moves the mirror, both axes, closed loop on the
-%    camera (the counters are not trusted), until green is within tol_px of
-%    the red centre.
-% 5. RED once more (did it drift?) and GREEN once more: the final distance.
-% At the end the lasers are as they were at the start.
-% Close ThorCam first.
+% 3. The red alignment with green1 / green2 (live window, STOP button).
+% 4. RED once more (did it drift?) and GREEN once more: the final distance.
+% At the end the lasers are as they were at the start. Close ThorCam first.
 %
-% Options: mirror 'green2', axes 'xy', tol_px 1, maxNetSteps 4000 (per axis,
-%   from the start), maxStep 500, startStep 100, nAvg 3, exposurePeak 0.5,
-%   greenMinRatio 2 (green's colour pixels at least 2x red/blue), redMaxRatio
-%   1 (the red spot's green pixels below 1x red), settle_s 0.5, ask true,
-%   camera [] (a ThorlabsCamera or its config), json, outDir
-%   'C:\lab\piezoMirrorCalibration', lookFcn / steerFcn / answerFcn (tests).
-% res: ok, why, red, green (start), steer (steerMirrorToSpot's result),
-%   redAfter, greenAfter, dist_px (final), dxy_px, counterStart, counterEnd.
+% Options: mirror 'green2' (re-centres), walkMirror 'green1' (walked),
+%   sweepOpts struct() (any sweepAxis / alignStedBeam option, e.g. maxRounds,
+%   edgeDrop, doneFrac), tol_px 1 (already on red = nothing to do), nAvg 3,
+%   exposurePeak 0.5, greenMinRatio 2, redMaxRatio 1, settle_s 0.5, camera [],
+%   json, outDir 'C:\lab\piezoMirrorCalibration', lookFcn / steerFcn (tests).
+% res: ok, why, red, green, steer (sweepAxis's result), redAfter, greenAfter,
+%   dist_px (final), dxy_px, counterStart, counterEnd (of the re-centring mirror).
 %
 % See also alignStedBeam, steerMirrorToSpot, stedLasers, ThorlabsCamera.spotColour.
 
@@ -36,13 +33,13 @@ if nargin < 1, opts = struct(); end
 o = struct('mirror', 'green2', 'axes', 'xy', 'tol_px', 1, 'maxNetSteps', 4000, 'maxStep', 500, 'startStep', 100, ...
     'nAvg', 3, 'exposurePeak', 0.5, 'greenMinRatio', 2, 'redMaxRatio', 1, 'settle_s', 0.5, 'ask', true, ...
     'camera', [], 'json', PiezoMirrorGui.DEFAULT_JSON, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
-    'lookFcn', [], 'steerFcn', [], 'answerFcn', []);
+    'lookFcn', [], 'steerFcn', [], 'answerFcn', [], 'walkMirror', 'green1', 'sweepOpts', struct());
 fn = fieldnames(opts);
 for k = 1:numel(fn)
     if ~isfield(o, fn{k}), error('alignGreenOnRed:opts', 'Unknown option "%s".', fn{k}); end
     o.(fn{k}) = opts.(fn{k});
 end
-if ~any(strcmp(o.mirror, {'green1', 'green2'}))
+if ~any(strcmp(o.mirror, {'green1', 'green2'})) || ~any(strcmp(o.walkMirror, {'green1', 'green2'})) || strcmp(o.mirror, o.walkMirror)
     error('alignGreenOnRed:opts', 'mirror: ''green2'' (default, the near one) or ''green1'' - green mirrors only.');
 end
 res = struct('ok', false, 'why', '', 'red', [], 'green', [], 'steer', [], 'redAfter', [], 'greenAfter', [], ...
@@ -54,10 +51,10 @@ if isempty(inst)
     PiezoMirrors.init(o.json, {'green1', 'green2'});
 else
     have = cellfun(@(mm) mm.name, inst.mirrors, 'UniformOutput', false);
-    if ~any(strcmpi(have, o.mirror))
+    if ~all(ismember({'green1', 'green2'}, lower(have)))
         want = unique([have(:)', {'green1', 'green2'}], 'stable');
-        fprintf('The open mirror connection has %s, not %s: reconnecting with %s (nothing moves)\n', ...
-            strjoin(have, ', '), o.mirror, strjoin(want, ', '));
+        fprintf('The open mirror connection has %s, not both green mirrors: reconnecting with %s (nothing moves)\n', ...
+            strjoin(have, ', '), strjoin(want, ', '));
         PiezoMirrors.close();
         PiezoMirrors.init(o.json, want);
     end
@@ -100,28 +97,28 @@ if norm(d0) <= o.tol_px
     res = done(res, sprintf('already on red: %.1f px (tol_px %.1f), nothing moved', norm(d0), o.tol_px), true); return
 end
 
-% ---- 3. ask ----
-q = sprintf(['Move %s to put the green spot on the red one? Green is %.1f px off (x %+.1f, y %+.1f px). ' ...
-    'Closed loop on the camera, at most %d steps per axis.'], o.mirror, norm(d0), d0, o.maxNetSteps);
-if o.ask
-    if ~isempty(o.answerFcn)
-        a = o.answerFcn(q);
-    else
-        a = questdlg(q, 'Green on red', 'Move', 'Cancel', 'Move');
-    end
-    if ~strcmpi(a, 'Move'), res.counterEnd = m.getPosition(); res = done(res, 'cancelled: nothing moved'); return; end
-end
-
-% ---- 4. steer (green is on) ----
-st = struct('axes', o.axes, 'tol_px', o.tol_px, 'maxNetSteps', o.maxNetSteps, 'maxStep', o.maxStep, ...
-    'startStep', o.startStep, 'nAvg', o.nAvg, 'outDir', o.outDir, 'json', o.json);
+% ---- 3. green on, STED off; 4. the red alignment, with the green mirrors ----
+% exactly alignStedBeam (sweepAxis 'xy', same settings, live window), but:
+% the walked mirror = green1, the re-centring mirror = green2, and the target
+% = the red spot instead of the camera centre.
+sw = struct('ask', false, 'useFit', 'A', 'withB', false, 'scanFrac', 0, 'maxRounds', 20, ...
+    'minGain', 0.01, 'doneFrac', 0.05, 'plot', false, 'greenFirst', false, 'greenAfter', false, ...
+    'sweepMirror', o.walkMirror, 'centreMirror', o.mirror, 'target', R.spot, 'live', true, ...
+    'outDir', o.outDir, 'json', o.json);
+f2 = fieldnames(o.sweepOpts);
+for k = 1:numel(f2), sw.(f2{k}) = o.sweepOpts.(f2{k}); end
+fprintf('   now the red alignment on green: %s walks, %s brings the green spot back onto red (%.1f, %.1f) px\n', ...
+    o.walkMirror, o.mirror, R.spot);
 if isempty(o.steerFcn)
-    st.camera = cam;
-    res.steer = steerMirrorToSpot(o.mirror, R.spot, st);
+    L.set('sted', false); L.set('green', true); pause(o.settle_s);
+    sw.camera = cam;
+    res.steer = sweepAxis('xy', sw);
 else
-    res.steer = o.steerFcn(o.mirror, R.spot, st);
+    res.steer = o.steerFcn(o.mirror, R.spot, sw);
 end
-fprintf('   steering: %s\n', res.steer.reason);
+if isfield(res.steer, 'stopReason'), why0 = res.steer.stopReason; else, why0 = res.steer.reason; end
+fprintf('   alignment: %s\n', why0);
+res.steer.reason = why0;
 
 % ---- 5. red again (drift), green again ----
 R2 = look('red'); res.redAfter = R2;

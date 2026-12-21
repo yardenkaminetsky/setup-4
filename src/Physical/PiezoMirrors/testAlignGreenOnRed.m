@@ -32,11 +32,11 @@ c2 = g2.getPosition();
 r2 = alignGreenOnRed(common);
 check(r2.ok && contains(r2.why, 'already on red') && isequal(g2.getPosition(), c2), ['already on: ' r2.why]);
 
-% 3. cancel: nothing moves
 green0 = green0 + [20 0]; c3 = g2.getPosition();
-o3 = common; o3.answerFcn = @(q) 'Cancel';
-r3 = alignGreenOnRed(o3);
-check(~r3.ok && contains(r3.why, 'cancelled') && isequal(g2.getPosition(), c3), ['cancel: ' r3.why]);
+% 3. the red alignment's settings, with green1 walked and green2 re-centring onto red
+check(strcmp(r1.steer.sw.sweepMirror, 'green1') && strcmp(r1.steer.sw.centreMirror, 'green2') && ...
+    isequal(r1.steer.sw.target, red) && r1.steer.sw.live && r1.steer.sw.maxRounds == 20 && r1.steer.sw.doneFrac == 0.05, ...
+    'sweepAxis xy: walk green1, centre green2 onto red, live window, alignStedBeam settings');
 
 % 4. the "green" spot is not green: stop before any move
 greenIsGreen = false;
@@ -66,14 +66,14 @@ if ok, fprintf('ALL CHECKS PASSED\n'); end
         end
     end
 
-    function r = steer(name, tgt, ~)
+    function r = steer(name, tgt, oo)
         % closed loop in two moves, as steerMirrorToSpot would
         mm = PiezoMirrors.get(name);
         for it = 1:3
             g = green0 + (J * (mm.getPosition() - c0)')';
             mm.moveBy(round((J \ (tgt - g)')'));
         end
-        r = struct('ok', true, 'reason', 'within tol_px');
+        r = struct('ok', true, 'stopReason', 'aligned', 'sw', oo);
     end
 
     function check(cond, msg)

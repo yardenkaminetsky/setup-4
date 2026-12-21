@@ -79,8 +79,9 @@ if isempty(o.lookFcn)
     laserCleanup = onCleanup(@() putBack(L, was)); %#ok<NASGU>
 end
 
-fprintf('\nalignGreenOnRed: the green spot onto the red one on the camera, moving %s only (counter %s).\n', ...
-    o.mirror, mat2str(res.counterStart));
+fprintf(['\nalignGreenOnRed: the green spot onto the red one on the camera - the red alignment with %s walked ' ...
+    'and %s re-centring (counters %s %s, %s %s).\n'], o.walkMirror, o.mirror, o.walkMirror, ...
+    mat2str(PiezoMirrors.get(o.walkMirror).getPosition()), o.mirror, mat2str(res.counterStart));
 
 % ---- 1. red, 2. green ----
 R = look('red');

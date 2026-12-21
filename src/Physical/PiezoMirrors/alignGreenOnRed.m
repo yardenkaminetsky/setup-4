@@ -22,7 +22,7 @@ function res = alignGreenOnRed(opts)
 % Options: mirror 'green2' (re-centres), walkMirror 'green1' (walked),
 %   sweepOpts struct() (any sweepAxis / alignStedBeam option, e.g. maxRounds,
 %   edgeDrop, doneFrac), tol_px 1 (already on red = nothing to do), nAvg 3,
-%   exposurePeak 0.5, greenMinRatio 2, redMaxRatio 1, settle_s 0.5, camera [],
+%   exposurePeak 0.5, maxExposure_ms 200, greenMinRatio 2, redMaxRatio 1, settle_s 0.5, camera [],
 %   json, outDir 'C:\lab\piezoMirrorCalibration', lookFcn / steerFcn (tests).
 % res: ok, why, red, green, steer (sweepAxis's result), redAfter, greenAfter,
 %   dist_px (final), dxy_px, counterStart, counterEnd (of the re-centring mirror).
@@ -33,7 +33,7 @@ if nargin < 1, opts = struct(); end
 o = struct('mirror', 'green2', 'axes', 'xy', 'tol_px', 1, 'maxNetSteps', 4000, 'maxStep', 500, 'startStep', 100, ...
     'nAvg', 3, 'exposurePeak', 0.5, 'greenMinRatio', 2, 'redMaxRatio', 1, 'settle_s', 0.5, 'ask', true, ...
     'camera', [], 'json', PiezoMirrorGui.DEFAULT_JSON, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
-    'lookFcn', [], 'steerFcn', [], 'answerFcn', [], 'walkMirror', 'green1', 'sweepOpts', struct());
+    'maxExposure_ms', 200, 'lookFcn', [], 'steerFcn', [], 'answerFcn', [], 'walkMirror', 'green1', 'sweepOpts', struct());
 fn = fieldnames(opts);
 for k = 1:numel(fn)
     if ~isfield(o, fn{k}), error('alignGreenOnRed:opts', 'Unknown option "%s".', fn{k}); end
@@ -138,10 +138,36 @@ res = done(res, sprintf(['green is %.1f px from red (x %+.1f, y %+.1f) - was %.1
     mat2str(res.counterEnd), drift), ok);
 
     % ------------------------------------------------------------
+    function ok = exposeCapped()
+        % as cam.autoExpose, but never above maxExposure_ms (a dark camera
+        % would otherwise push the exposure to seconds per frame and hang)
+        full = 2^cam.bitDepth - 1; ok = false;
+        for it = 1:8
+            [~, ~, im] = cam.spot(1);
+            v = sort(double(im(:)), 'descend');
+            pk = (v(5) - median(double(im(:)))) / full;
+            if v(5) >= 0.98 * full
+                want = cam.exposure_ms / 4;
+            elseif abs(pk - o.exposurePeak) < 0.15 * o.exposurePeak
+                ok = true; return
+            else
+                want = cam.exposure_ms * o.exposurePeak / max(pk, 0.005);
+            end
+            want = min(want, o.maxExposure_ms);
+            if want == cam.exposure_ms
+                ok = pk > 0.05; return                 % at the cap: enough light?
+            end
+            cam.setExposure(want);
+        end
+        ok = true;
+    end
+
     function S = look(which)
         % one laser on, the other off: the spot and its colour
         if ~isempty(o.lookFcn), S = o.lookFcn(which); return; end
         S = struct('ok', false, 'spot', [NaN NaN], 'msg', '', 'colour', []);
+        fprintf('   %s: switching the lasers (green %s, STED AOM %s) ...\n', which, ...
+            ifelse(strcmp(which, 'green'), 'on', 'off'), ifelse(strcmp(which, 'red'), 'on', 'off'));
         try
             L.set('green', strcmp(which, 'green'));
             L.set('sted', strcmp(which, 'red'));
@@ -149,7 +175,13 @@ res = done(res, sprintf(['green is %.1f px from red (x %+.1f, y %+.1f) - was %.1
             S.msg = ['the lasers could not be switched: ' e.message]; return
         end
         pause(o.settle_s);
-        cam.autoExpose(o.exposurePeak);
+        fprintf('   %s: setting the camera exposure ...\n', which);
+        if ~exposeCapped()
+            S.msg = sprintf(['no %s light on the camera even at %.0f ms exposure (maxExposure_ms): is the %s ' ...
+                'laser on and its beam on the camera?'], which, o.maxExposure_ms, which);
+            return
+        end
+        fprintf('   %s: exposure %.2f ms, looking for the spot ...\n', which, cam.exposure_ms);
         [c, qq, img] = cam.spot(o.nAvg);
         if ~((qq.ok || startsWith(qq.msg, 'saturated')) && all(isfinite(c)))
             S.msg = sprintf('no %s spot on the camera (%s)', which, qq.msg); return

@@ -169,8 +169,22 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 % copy the printed "uradPerStep" line into that mirror's json entry yourself.
 % Saved in outDir\<time>\ (calibration.mat, summary.txt, png).
 
-%% calibratePiezoMirrors - the RED (STED) calibration
-% Lasers are not switched: have the STED beam on the camera yourself.
+%% calibrateLaserMirrors - the GENERAL calibration: one laser, its two mirrors
+% Switches to that laser (red: STED AOM on, green off; green: green on, STED
+% AOM off), calibrates its mirrors with calibratePiezoMirrors, then puts the
+% lasers back. calibrateRedMirrors and calibrateGreenMirrors are this.
+%   cal = calibrateLaserMirrors('red');      % sted1, sted2, centred first with sted1
+%   cal = calibrateLaserMirrors('green');    % green1, green2, centred first with green2
+% Options: every calibratePiezoMirrors option below, plus lasers true
+%   (false = leave the lasers as they are), settle_s_laser 1.
+%   Only that laser's mirrors may be given.
+
+%% calibrateRedMirrors - the RED one: calibrateLaserMirrors('red', opts)
+%   cal = calibrateRedMirrors();
+%   cal = calibrateRedMirrors(struct('mirrors', {{'sted2'}}, 'steps', 300));
+
+%% calibratePiezoMirrors - the calibration engine (the old red command)
+% Lasers are not switched: have the beam on the camera yourself.
 %   cal = calibratePiezoMirrors();                                         % sted1 and sted2
 %   cal = calibratePiezoMirrors(struct('mirrors', {{'sted2'}}, 'steps', 300));
 % Options:
@@ -183,14 +197,9 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   centreTarget [] (camera centre), centreTol_px 0.5
 %   live true, plot true, outDir 'C:\lab\piezoMirrorCalibration'
 
-%% calibrateGreenMirrors - the same calibration for the GREEN mirrors
-% Switches the lasers itself (STED AOM off, green on) and puts them back at the end.
+%% calibrateGreenMirrors - the GREEN one: calibrateLaserMirrors('green', opts)
 %   cal = calibrateGreenMirrors();                                         % green1 and green2
 %   cal = calibrateGreenMirrors(struct('mirrors', {{'green1'}}, 'steps', 300));
-% Options: every calibratePiezoMirrors option above, with
-%   mirrors {'green1','green2'}, centreWith 'green2', plus
-%   lasers true (false = leave the lasers as they are), settle_s_laser 1.
-% Green mirrors only (a STED mirror gives an error).
 
 %% ======================= E. GREEN ON RED (camera) =======================
 

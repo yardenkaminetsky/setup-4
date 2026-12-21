@@ -32,7 +32,7 @@ res = alignStedBeam();
 %   res = alignStedBeam(struct('maxRounds', 8));
 % Options (it passes them to sweepAxis):
 %   maxRounds 5      rounds of x, y, x, y ...
-%   edgeDrop 0.3     an edge = this much dimmer than the best (0.3 = 30%)
+%   edgeDrop 0.15    an edge = this much dimmer than the best (0.15 = 85% of the light left)
 %   edgeStep 100     step while walking to an edge; edgeMinStep 20
 %   maxSteps 6000    furthest walk from the start
 %   doneFrac 0.1     aligned when the middle moves less than this

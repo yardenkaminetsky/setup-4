@@ -1,7 +1,7 @@
 function res = alignStedBeam(opts)
 % alignStedBeam - align the STED beam through the iris automatically, the
-% way it is done by hand: one axis at a time, find where the spot is 30%
-% dimmer on each side and go to the middle. Rounds of sted2 x and sted2 y
+% way it is done by hand: one axis at a time, find where the spot is 15%
+% dimmer on each side (edgeDrop 0.15: 85% of the light left) and go to the middle. Rounds of sted2 x and sted2 y
 % in turn (x, y, x, y, ...); after each, sted1 puts the spot back in the
 % middle of the camera. No questions: it goes to analysis A's middle.
 %
@@ -56,7 +56,7 @@ function res = alignStedBeam(opts)
 
 if nargin < 1 || isempty(opts), opts = struct(); end
 o = struct('ask', false, 'useFit', 'A', 'withB', false, 'scanFrac', 0, 'maxRounds', 20, ...
-    'minGain', 0.01, 'doneFrac', 0.05, 'plot', false, 'greenFirst', true, 'greenTol_px', 2, 'greenAfter', true);
+    'minGain', 0.01, 'doneFrac', 0.05, 'edgeDrop', 0.15, 'plot', false, 'greenFirst', true, 'greenTol_px', 2, 'greenAfter', true);
 fn = fieldnames(opts);
 for k = 1:numel(fn), o.(fn{k}) = opts.(fn{k}); end
 res = sweepAxis('xy', o);

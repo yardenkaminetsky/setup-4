@@ -14,7 +14,7 @@ function res = alignGreenOnRed(opts)
 %   res = alignGreenOnRed(struct('sweepOpts', struct('maxRounds', 8)));
 %
 % 1. RED: green off, STED AOM on -> the red spot's centre = the target.
-% 2. GREEN: STED AOM off, green on -> the green spot (its colour must be green).
+% 2. GREEN: STED AOM off, green on -> the green spot (colours are not checked).
 % 3. The red alignment with green1 / green2 (live window, STOP button).
 % 4. RED once more (did it drift?) and GREEN once more: the final distance.
 % At the end the lasers are as they were at the start. Close ThorCam first.
@@ -22,7 +22,7 @@ function res = alignGreenOnRed(opts)
 % Options: mirror 'green2' (re-centres), walkMirror 'green1' (walked),
 %   sweepOpts struct() (any sweepAxis / alignStedBeam option, e.g. maxRounds,
 %   edgeDrop, doneFrac), tol_px 1 (already on red = nothing to do), nAvg 3,
-%   exposurePeak 0.5, maxExposure_ms 200, greenMinRatio 2, redMaxRatio 1, settle_s 0.5, camera [],
+%   exposurePeak 0.5, maxExposure_ms 200, (greenMinRatio, redMaxRatio: accepted, no longer used), settle_s 0.5, camera [],
 %   json, outDir 'C:\lab\piezoMirrorCalibration', lookFcn / steerFcn (tests).
 % res: ok, why, red, green, steer (sweepAxis's result), redAfter, greenAfter,
 %   dist_px (final), dxy_px, counterStart, counterEnd (of the re-centring mirror).
@@ -197,18 +197,7 @@ res = done(res, sprintf(['green is %.1f px from red (x %+.1f, y %+.1f) - was %.1
             S.msg = sprintf('no %s spot on the camera (%s)', which, qq.msg); return
         end
         S.spot = c;
-        if numel(cam.bayer) == 4
-            col = ThorlabsCamera.spotColour(img, cam.bayer, c, max(8, 2.5 * qq.radius));
-            S.colour = col;
-            if strcmp(which, 'green') && col.greenRatio < o.greenMinRatio
-                S.msg = sprintf('the spot is not green (green %.1fx red/blue): is the green laser on and the STED AOM off?', ...
-                    col.greenRatio); return
-            end
-            if strcmp(which, 'red') && col.greenRatio >= o.redMaxRatio
-                S.msg = sprintf('the spot looks green (green %.1fx red/blue): is the STED AOM on and the green off?', ...
-                    col.greenRatio); return
-            end
-        end
+        % no colour check (the user, 21 Dec): the right laser is switched on, that is enough
         S.ok = true;
         fprintf('   %s spot at (%.1f, %.1f) px (exposure %.2f ms)\n', which, c, cam.exposure_ms);
     end

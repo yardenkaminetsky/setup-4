@@ -206,8 +206,8 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %% alignGreenOnRed - the green spot onto the red one, the red camera alignment on green
 % Red on -> the red spot = the target; green on -> alignStedBeam's procedure
 % (sweepAxis 'xy', same settings, same live window) with green1 walked to its
-% 30%-dimmer edges and green2 bringing the spot back onto RED (not the camera
-% centre); then red and green measured again -> the final distance.
+% 10%-dimmer edges (edgeDrop 0.1; red: 0.3) and green2 bringing the spot back
+% onto RED (not the camera centre); then red and green measured again -> the final distance.
 % Switches the lasers itself and puts them back. No colour checks.
 %   res = alignGreenOnRed();
 %   res = alignGreenOnRed(struct('sweepOpts', struct('maxRounds', 8)));
@@ -216,7 +216,8 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   mirror 'green2'       the mirror that re-centres onto red
 %   walkMirror 'green1'   the mirror walked to its edges
 %   sweepOpts struct()    any alignStedBeam / sweepAxis option (maxRounds 20,
-%                         edgeDrop 0.3, doneFrac 0.05, edgeStep 100, ...)
+%                         edgeDrop 0.1 (edges at 90% of the best), doneFrac
+%                         0.05, edgeStep 100, ...)
 %   tol_px 1              already this close = nothing to do
 %   maxExposure_ms 200    exposure limit while looking for a spot
 %   exposurePeak 0.5, nAvg 3, settle_s 0.5 (after switching the lasers)

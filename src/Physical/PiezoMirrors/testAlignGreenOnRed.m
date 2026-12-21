@@ -35,14 +35,16 @@ check(~isempty(r2.steer) && strcmp(r2.steer.sw.sweepMirror, 'green1'), ['already
 green0 = green0 + [20 0]; c3 = g2.getPosition();
 % 3. the red alignment's settings, with green1 walked and green2 re-centring onto red
 check(strcmp(r1.steer.sw.sweepMirror, 'green1') && strcmp(r1.steer.sw.centreMirror, 'green2') && ...
-    isequal(r1.steer.sw.target, red) && r1.steer.sw.live && r1.steer.sw.maxRounds == 20 && r1.steer.sw.doneFrac == 0.05, ...
-    'sweepAxis xy: walk green1, centre green2 onto red, live window, alignStedBeam settings');
+    isequal(r1.steer.sw.target, red) && r1.steer.sw.live && r1.steer.sw.maxRounds == 20 && r1.steer.sw.doneFrac == 0.05 && r1.steer.sw.edgeDrop == 0.1, ...
+    'sweepAxis xy: walk green1, centre green2 onto red, live window, alignStedBeam settings, edges at 90%');
 
 % 4. the "green" spot is not green: stop before any move
 greenIsGreen = false;
 r4 = alignGreenOnRed(common);
 check(~r4.ok && contains(r4.why, 'not green') && isequal(g2.getPosition(), c3), ['not green: ' r4.why]);
 greenIsGreen = true;
+r3 = alignGreenOnRed(setfield(common, 'sweepOpts', struct('edgeDrop', 0.3))); %#ok<SFLD>
+check(r3.steer.sw.edgeDrop == 0.3, 'edgeDrop can still be set (sweepOpts edgeDrop 0.3)');
 
 % 5. a STED mirror is refused
 try

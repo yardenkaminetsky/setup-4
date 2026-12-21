@@ -8,6 +8,8 @@ function res = alignGreenOnRed(opts)
 %   green1 (far)  is walked to its edges, one axis at a time (as sted2),
 %   green2 (near) brings the spot back after every move (as sted1),
 % and the spot is brought back onto the RED spot's centre, not the camera's.
+% The edges: where the green spot is 10% dimmer than its best (edgeDrop 0.1,
+% the user 21 Dec; the red alignment uses 0.3 = 30% dimmer).
 % The STED mirrors never move.
 %
 %   res = alignGreenOnRed();
@@ -21,7 +23,7 @@ function res = alignGreenOnRed(opts)
 %
 % Options: mirror 'green2' (re-centres), walkMirror 'green1' (walked),
 %   sweepOpts struct() (any sweepAxis / alignStedBeam option, e.g. maxRounds,
-%   edgeDrop, doneFrac), tol_px 1 (only reported: the walk always runs), nAvg 3,
+%   edgeDrop (here 0.1: edges at 90% of the best), doneFrac), tol_px 1 (only reported: the walk always runs), nAvg 3,
 %   exposurePeak 0.5, maxExposure_ms 200, (greenMinRatio, redMaxRatio: accepted, no longer used), settle_s 0.5, camera [],
 %   json, outDir 'C:\lab\piezoMirrorCalibration', lookFcn / steerFcn (tests).
 % res: ok, why, red, green, steer (sweepAxis's result), redAfter, greenAfter,
@@ -111,7 +113,7 @@ end
 % the walked mirror = green1, the re-centring mirror = green2, and the target
 % = the red spot instead of the camera centre.
 sw = struct('ask', false, 'useFit', 'A', 'withB', false, 'scanFrac', 0, 'maxRounds', 20, ...
-    'minGain', 0.01, 'doneFrac', 0.05, 'plot', false, 'greenFirst', false, 'greenAfter', false, ...
+    'minGain', 0.01, 'doneFrac', 0.05, 'edgeDrop', 0.1, 'plot', false, 'greenFirst', false, 'greenAfter', false, ...
     'sweepMirror', o.walkMirror, 'centreMirror', o.mirror, 'target', R.spot, 'live', true, ...
     'outDir', o.outDir, 'json', o.json, 'liveView', live);
 f2 = fieldnames(o.sweepOpts);

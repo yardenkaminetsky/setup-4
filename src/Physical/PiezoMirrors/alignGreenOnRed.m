@@ -68,6 +68,9 @@ res.counterStart = m.getPosition();
 % ---- camera and lasers (only for the real run) ----
 cam = []; L = [];
 if isempty(o.lookFcn)
+    if exist('ThorlabsCamera', 'class') ~= 8          % the camera code (src\Physical\Camera) on the path
+        addpath(fullfile(fileparts(mfilename('fullpath')), '..', 'Camera'));
+    end
     if isobject(o.camera)
         cam = o.camera;
     else

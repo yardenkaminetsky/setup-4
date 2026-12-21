@@ -52,7 +52,7 @@ if isempty(o.lightFcn) && ~isempty(cam)
     if isempty(o.exposure_ms), cam.autoExpose(o.exposurePeak); else, cam.setExposure(o.exposure_ms); end
 end
 start0 = mW.getPosition();
-P = [];                                    % the axis being plotted
+P = []; plotWarned = false;               % the axis being plotted
 % the direction that improved last time, per axis ([x y], +1 / -1 / 0 = unknown),
 % kept between rounds and between runs (memFile, per walked mirror)
 lastDir = [0 0];
@@ -67,6 +67,7 @@ if any(lastDir), fprintf('   remembered directions for %s: x %s, y %s\n', walkNa
 recentre();
 b = light();
 res.startLight = b;
+if isempty(o.live) && isempty(o.lightFcn), fprintf('   (no live window given: no graphs)\n'); end
 say(sprintf('FAST: start brightness %.4g; %s walks, %s keeps the spot on (%.1f, %.1f) px', b, walkName, centreName, target));
 step = o.step;
 rounds = struct('axis', {}, 'step', {}, 'path', {}, 'jump', {});
@@ -184,7 +185,8 @@ say(['FAST done: ' res.why]);
         try
             o.live.sweepStart(name, NaN);
             o.live.sweepStartPoint(100, NaN);
-        catch
+        catch e
+            plotErr(e);
         end
     end
 
@@ -192,14 +194,19 @@ say(['FAST done: ' res.why]);
         if isempty(P) || P.ax ~= ax, return; end
         P.s(end + 1) = cnt(ax) - P.c0; P.b(end + 1) = 100 * bb / P.b0; P.plus(end + 1) = d >= 0;
         if isempty(o.live), return; end
-        try, o.live.sweepPoints(P.s, P.b, NaN(size(P.s)), P.plus); catch, end
+        try, o.live.sweepPoints(P.s, P.b, NaN(size(P.s)), P.plus); catch e, plotErr(e); end
+    end
+
+    function plotErr(e)
+        % say once why the graphs are not drawn (instead of hiding it)
+        if ~plotWarned, fprintf(2, '   (graphs not drawn: %s)\n', e.message); plotWarned = true; end
     end
 
     function plotFit(x, p, top)
         if isempty(P) || isempty(o.live), return; end
         xs = linspace(min(x), max(x), 40);
         curve = [xs' - P.c0, 100 * polyval(p, xs' - x(2)) / P.b0];
-        try, o.live.sweepFit(curve, [], top - P.c0, [min(x) max(x)] - P.c0); catch, end
+        try, o.live.sweepFit(curve, [], top - P.c0, [min(x) max(x)] - P.c0); catch e, plotErr(e); end
     end
 
     function saveDirs()

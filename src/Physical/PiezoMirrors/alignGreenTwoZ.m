@@ -66,7 +66,8 @@ function res = alignGreenTwoZ(opts)
 %   steps: OK moves them, or type your own signed number, 0 = done with this
 %   part, Cancel = STOP; and before each part: Go / Skip / Stop), askFcn [] (tests),
 %   mode 'sweep' (default; see sweep() for the EDGES): sweepStep 50, sweepMax 2000,
-%   sweepFine 10 (the step when |value| <= fineZone (3) x tol), sweepWorse 10, edgeMargin 0.5 um, bestRetries 8 (not within tol at the best
+%   sweepFine 10 (the step when |value| <= fineZone (3) x tol; also the steps CLOSER
+%   after the move to the best point: at most fineMax 30, the other way after fineWorse 4 worse), sweepWorse 10, edgeMargin 0.5 um, bestRetries 8 (not within tol at the best
 %   point: to the start and to it again, up to 8 times); mode 'estimate' = test steps + estimate (steer()),
 %   dimKcps 100 (stop a part when the bead peak, above background, is below
 %   100 kcps), dimFrac 0 (> 0: also stop below that fraction of the start), aimFrac 0.5, settle_s 0.2, live true, outDir
@@ -83,7 +84,7 @@ o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.01, 'matc
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'focusFirst', false, 'xzHalf', 3.0, 'xzPoints', 25, 'zHalf', 3.0, 'maxShift', 1.5, 'lineHalf', 3.0, ...
     'linePoints', 121, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symProbeSteps', 10, 'symStay', false, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
-    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepFine', 10, 'fineZone', 3, 'sweepMax', 2000, 'sweepWorse', 10, 'bestRetries', 8, 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
+    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepFine', 10, 'fineZone', 3, 'fineMax', 30, 'fineWorse', 4, 'sweepMax', 2000, 'sweepWorse', 10, 'bestRetries', 8, 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
 fn = fieldnames(opts);
 for k = 1:numel(fn)
@@ -328,6 +329,7 @@ end
             end
         end
         [v, okv, msg] = valueFcn(); record(which, ax, [label ' best'], v, msg);
+        fineWalk();
         % not within tol at the best point: back to the start and to it again
         % (the mirror does not land on the same spot every time), up to bestRetries
         nTry = 0;
@@ -339,12 +341,44 @@ end
             if off ~= 0 && move(which, mAx, -off), r.moves = r.moves + 1; r.moved = r.moved + abs(off); off = 0; end
             if bOff ~= off && move(which, mAx, bOff - off), r.moves = r.moves + 1; r.moved = r.moved + abs(bOff - off); off = bOff; end
             [v, okv, msg] = valueFcn(); record(which, ax, [label ' best again'], v, msg);
+            fineWalk();
         end
         r.v1 = v;
         r.reached = okv && abs(v) <= tol;
         r.why = sprintf('sweep: best at %+d (%+.3f), now %+.3f%s; edges + %s / - %s', bOff, bV, v, ...
             ifelse(nTry > 0, sprintf(' after %d more tries', nTry), ''), edges{1}, edges{2});
         fin();
+
+        function fineWalk()
+            % at the best point but not within tol: CLOSER in steps of sweepFine
+            % (10), the way the sweep's slope there says (|value| down); worse
+            % fineWorse (4) times in a row: the other way once; at most fineMax (30)
+            if ~strcmp(a, 'Go to best') || stopped || ~okv || abs(v) <= tol, return; end
+            G2 = P([P.good] & abs([P.off] - bOff) <= 3 * o.sweepStep);
+            sl = 0;
+            if numel(G2) >= 2, pf = polyfit([G2.off], [G2.v], 1); sl = pf(1); end
+            d = -sign(v) * sign(sl); if d == 0, d = 1; end
+            bestA = abs(v); nW = 0; flipped = false; v0w = v; kW = 0;
+            for kW = 1:o.fineMax
+                if stopped, break; end
+                n = d * o.sweepFine;
+                banner(sprintf('round %d, %s %s: closer - %s %+d (value %+.3f, aim 0 +- %.3f)', iRound, ax, label, mName, n, v, tol));
+                if ~move(which, mAx, n), break; end
+                r.moves = r.moves + 1; r.moved = r.moved + abs(n); off = off + n;
+                [v, okv, msg] = valueFcn(); record(which, ax, [label ' closer'], v, msg);
+                if ~okv || abs(v) <= tol, break; end
+                if abs(v) < bestA, bestA = abs(v); nW = 0;
+                else
+                    nW = nW + 1;
+                    if nW >= o.fineWorse
+                        if flipped, break; end
+                        d = -d; flipped = true; nW = 0;
+                    end
+                end
+            end
+            fprintf('  %s %s (%s): closer in steps of %d: %+.3f -> %+.3f (%d moves)%s\n', ax, label, mName, o.sweepFine, ...
+                v0w, v, kW, ifelse(okv && abs(v) <= tol, ' - within tol', ''));
+        end
 
         function fin()
             r.v1 = v;

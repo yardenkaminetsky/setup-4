@@ -47,7 +47,7 @@ check(isfield(res, 'bead') && norm(res.bead - bead(1:2)) <= 0.05, sprintf('xy sc
     mat2str(res.bead, 6), mat2str(bead(1:2), 6)));
 
 % 1i. the xz scan: z0 0.8 um off -> the brightest z is the bead's focus
-o13 = common; o13.z0 = bead(3) + 0.8; o13.axes = 'x'; o13.maxRounds = 1; o13.axisPasses = 1;
+o13 = common; o13.focusFirst = true; o13.z0 = bead(3) + 0.8; o13.axes = 'x'; o13.maxRounds = 1; o13.axisPasses = 1;
 res13 = alignGreenTwoZ(o13);
 check(~isempty(res13.xz) && abs(res13.z(1) - bead(3)) <= 0.1 && abs(diff(res13.z) - 1.5) < 1e-9, ...
     sprintf('xz scan: brightest z %.3f (true %.3f, started at %.3f); lines at %s', ifelse(isempty(res13.xz), NaN, res13.xz.zBest), ...

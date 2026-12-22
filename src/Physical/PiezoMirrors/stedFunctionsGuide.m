@@ -258,7 +258,7 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %     (sweepWorse), bead peak below dimKcps 100, no peak twice, peak within 0.5 um
 %     of a line end (edgeMargin), 2000 steps from the start (sweepMax). Boxes: before
 %     each part, at the + edge (go - side / skip / stop), at the best (go / stay / stop).
-%     Not within tol at the best point: to the start and to it again (bestRetries 3).
+%     Not within tol at the best point: to the start and to it again (bestRetries 8).
 %   mode 'estimate': the older one - test steps, then the estimate to reach 0:
 %   symStep 200 (green2 steps), symProbeSteps 10 (green2 test steps), symStay false (true = once symmetric, green2 not checked again on that axis)
 %   askMoves true: before EVERY move a box with the suggested steps - OK, or type

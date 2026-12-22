@@ -121,7 +121,7 @@ check(isempty(err10) && res10.stopped && any(strcmp({res10.steps.why}, 'you: don
 % 1h. SWEEP mode: small steps to each side until an edge, then the best point
 resetMirrors();
 c0 = ctrl.getPosition(1:4);
-o11 = common; o11.mode = 'sweep'; o11.axes = 'x'; o11.sweepStep = 4; o11.sweepMax = 160; o11.maxRounds = 4;
+o11 = common; o11.mode = 'sweep'; o11.axes = 'x'; o11.sweepStep = 4; o11.sweepFine = 1; o11.sweepMax = 160; o11.maxRounds = 4;
 res11 = alignGreenTwoZ(o11);
 [L, S] = truth();
 sw = res11.steps(startsWith({res11.steps.why}, 'sweep:'));
@@ -133,8 +133,8 @@ eg = '-'; if ~isempty(sw), eg = sw(1).why; end
 check(~res11.stopped && ~isempty(sw) && stay > 0 && abs(1.5 * L(1)) <= 0.1 && abs(S(1)) <= 0.1 && all(contains({swB.why}, 'edges + ')), ...
     sprintf('sweep: %s; %d sweeps (%d stayed at a point within tol), true peak difference %+.3f, skew %+.3f; e.g. %s', ...
     res11.stopReason, numel(sw), stay, 1.5 * L(1), S(1), eg));
-check(~isempty(dc) && mean(abs(dc) == 4) >= 0.6, ...
-    sprintf('sweep steps of 4: %d of %d (the others: back to the start between the sides) %s', sum(abs(dc) == 4), numel(dc), mat2str(unique(dc))));
+check(~isempty(dc) && mean(abs(dc) == 4 | abs(dc) == 1) >= 0.6 && any(abs(dc) == 1), ...
+    sprintf('sweep steps of 4 (1 near tol): %d of %d (the others: back to the start between the sides) %s', sum(abs(dc) == 4 | abs(dc) == 1), numel(dc), mat2str(unique(dc))));
 % you: skip the - side, stay where it is
 resetMirrors();
 o12 = o11; o12.tol = 1e-4; o12.symTol = 1e-4; o12.askMoves = true; o12.askFcn = @sweepAnswers; o12.maxRounds = 1; o12.axisPasses = 1; nAsk = 0; asked = {};

@@ -63,6 +63,8 @@ function res = alignGreenTwoZ(opts)
 %   askMoves true (before EVERY mirror move a box shows the suggested
 %   steps: OK moves them, or type your own signed number, 0 = done with this
 %   part, Cancel = STOP; and before each part: Go / Skip / Stop), askFcn [] (tests),
+%   mode 'sweep' (default; see sweep() for the EDGES): sweepStep 50, sweepMax 2000,
+%   sweepWorse 10, edgeMargin 0.5 um; mode 'estimate' = test steps + estimate (steer()),
 %   dimKcps 100 (stop a part when the bead peak, above background, is below
 %   100 kcps), dimFrac 0 (> 0: also stop below that fraction of the start), aimFrac 0.5, settle_s 0.2, live true, outDir
 %   'C:\lab\piezoMirrorCalibration', json, stageName '', scanFcn [] (tests:
@@ -78,7 +80,7 @@ o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matc
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'maxShift', 1.5, 'lineHalf', 3.0, ...
     'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symProbeSteps', 10, 'symStay', false, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
-    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
+    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepMax', 2000, 'sweepWorse', 10, 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
 fn = fieldnames(opts);
 for k = 1:numel(fn)
@@ -146,6 +148,7 @@ amp0 = containers.Map();       % the bead's height at the start, per line kind
 hist = struct('n', {}, 'round', {}, 'axis', {}, 'step', {}, 'mirror', {}, 'counter', {}, 'value', {}, 'note', {});
 steps = struct('round', {}, 'pass', {}, 'axis', {}, 'step', {}, 'mirror', {}, 'v0', {}, 'v1', {}, 'moves', {}, 'moved', {}, ...
     'reached', {}, 'why', {});
+inSweep = false;
 nScans = 0; last = struct('x', [], 'y', []); beadXY = [NaN NaN];
 V = makeWindow();
 banner(sprintf('Start: bead (%.3f, %.3f), z0 %.3f, dz %.2f um; %s %s, %s %s', c, o.z0, o.dz, ...
@@ -173,14 +176,14 @@ while iRound < o.maxRounds && ~stopped
             if stopped, break; end
             movedPass = 0;
             if ~symDone && askNext(ax, 'symmetry', mir.sym.name)
-                r = steer('sym', ax, @() symValue(ax), o.symTol, 'symmetry');    % 1. green2: +dz symmetric
+                r = part('sym', ax, @() symValue(ax), o.symTol, 'symmetry');     % 1. green2: +dz symmetric
                 movedPass = movedPass + r.moved;
                 symDone = o.symStay && r.reached;
                 if symDone, fprintf('  %s symmetric: green2 stays here (symStay)\n', ax); end
             end
             if stopped, break; end
             if askNext(ax, 'match', mir.match.name)
-                r = steer('match', ax, @() matchValue(ax), o.tol, 'match');       % 2. green1: peaks
+                r = part('match', ax, @() matchValue(ax), o.tol, 'match');        % 2. green1: peaks
                 movedPass = movedPass + r.moved;
             end
             movedRound = movedRound + movedPass;
@@ -220,6 +223,126 @@ if ~isempty(o.outDir)
 end
 
 % ====================================================================
+    function r = part(which, ax, valueFcn, tol, label)
+        if strcmpi(o.mode, 'sweep'), r = sweep(which, ax, valueFcn, tol, label);
+        else, r = steer(which, ax, valueFcn, tol, label); end
+    end
+
+    function r = sweep(which, ax, valueFcn, tol, label)
+        % SWEEP (the user, 22 Dec): steps of sweepStep (50) to the + side, a scan
+        % after each, until an EDGE; back to the start; the same to the - side;
+        % then to the scanned point with the smallest |value|.
+        % EDGES: past the best (|value| worse than that side's best sweepWorse (10)
+        % points in a row), too dim (peak below dimKcps), bead lost (no peak
+        % twice), peak within edgeMargin (0.5 um) of a line end, sweepMax (2000)
+        % steps from the start (or maxTravel from the run's start).
+        mAx = o.mirrorAxes(1 + (ax == 'y'));
+        mName = mir.(which).name;
+        r = struct('round', iRound, 'pass', iPass, 'axis', ax, 'step', label, 'mirror', mName, 'v0', NaN, 'v1', NaN, ...
+            'moves', 0, 'moved', 0, 'reached', false, 'why', '');
+        [v, okv, msg] = valueFcn();
+        record(which, ax, label, v, msg);
+        r.v0 = v; r.v1 = v;
+        if ~okv, r.why = ['no good fit: ' msg]; fin(); return; end
+        if abs(v) <= tol, r.reached = true; r.why = 'within tol, nothing moved'; fin(); return; end
+        inSweep = true;
+        off = 0;                                  % steps from the start
+        P = struct('off', 0, 'v', v, 'good', ~isDim());
+        edges = {'', ''}; sides = [1 -1]; sideNames = {'+', '-'};
+        for kS = 1:2
+            sd = sides(kS);
+            if stopped, break; end
+            if off ~= 0                           % back to the start
+                if ~move(which, mAx, -off), edges{kS} = 'travel limit going back'; break; end
+                r.moves = r.moves + 1; r.moved = r.moved + abs(off); off = 0;
+            end
+            best = abs(P(1).v); nW = 0;
+            while ~stopped
+                n = sd * o.sweepStep;
+                if abs(off + n) > o.sweepMax, edges{kS} = sprintf('%d steps from the start (sweepMax)', o.sweepMax); break; end
+                banner(sprintf('round %d, %s %s sweep, %s side: %s %+d (at %+d from the start)', iRound, ax, label, sideNames{kS}, mName, n, off));
+                if ~move(which, mAx, n), edges{kS} = sprintf('maxTravel (%d from the run''s start)', o.maxTravel); break; end
+                r.moves = r.moves + 1; r.moved = r.moved + abs(n); off = off + n;
+                [v, okv, msg] = valueFcn(); record(which, ax, [label ' sweep'], v, msg);
+                dimNow = okv && isDim();
+                P(end + 1) = struct('off', off, 'v', v, 'good', okv && ~dimNow && isfinite(v)); %#ok<AGROW>
+                if stopped, break; end
+                if ~okv, edges{kS} = ['bead lost: no peak twice (' strtrim(msg) ')']; break; end
+                if dimNow, edges{kS} = sprintf('too dim: bead peak below %g kcps', o.dimKcps); break; end
+                if peakNearEnd(ax), edges{kS} = sprintf('peak within %.1f um of a line end', o.edgeMargin); break; end
+                if abs(v) < best, best = abs(v); nW = 0;
+                else
+                    nW = nW + 1;
+                    if nW >= o.sweepWorse, edges{kS} = sprintf('past the best: %d points in a row worse', o.sweepWorse); break; end
+                end
+            end
+            if stopped, break; end
+            fprintf('  %s %s sweep (%s), %s side: EDGE at %+d: %s\n', ax, label, mName, sideNames{kS}, off, edges{kS});
+            if kS == 1
+                a = askChoice(sprintf('%s %s sweep (%s): the + side ended at %+d steps.\nEDGE: %s\n\nNow the - side?', ...
+                    ax, label, mName, off, edges{kS}), {'Go - side', 'Skip - side', 'Stop'}, 'edge');
+                if strcmp(a, 'Stop'), stopped = true; break; end
+                if strcmp(a, 'Skip - side'), edges{2} = 'skipped (you)'; break; end
+            end
+        end
+        inSweep = false;
+        if stopped
+            r.why = 'STOP'; r.v1 = v; fin(); return;
+        end
+        G = P([P.good]);
+        if isempty(G), r.why = sprintf('no good point (edges: + %s, - %s)', edges{1}, edges{2}); fin(); return; end
+        [~, ib] = min(abs([G.v]));
+        bOff = G(ib).off; bV = G(ib).v;
+        a = askChoice(sprintf(['%s %s sweep (%s):\nedges: + side: %s\n- side: %s\n\nBEST point: %+d steps from the start, ' ...
+            'value %+.3f (aim 0 +- %.3f).\nNow at %+d. Go there (back to the start, then to the best)?'], ...
+            ax, label, mName, edges{1}, edges{2}, bOff, bV, tol, off), {'Go to best', 'Stay here', 'Stop'}, 'best');
+        if strcmp(a, 'Stop'), stopped = true; r.why = 'STOP'; fin(); return; end
+        if strcmp(a, 'Go to best')
+            % always back to the start first, then to the best (the same way the sweep went there)
+            if off ~= 0 && move(which, mAx, -off), r.moves = r.moves + 1; r.moved = r.moved + abs(off); off = 0; end
+            if bOff ~= off
+                if move(which, mAx, bOff - off), r.moves = r.moves + 1; r.moved = r.moved + abs(bOff - off); off = bOff; end
+            end
+        end
+        [v, okv, msg] = valueFcn(); record(which, ax, [label ' best'], v, msg);
+        r.v1 = v;
+        r.reached = okv && abs(v) <= tol;
+        r.why = sprintf('sweep: best at %+d (%+.3f), now %+.3f; edges + %s / - %s', bOff, bV, v, edges{1}, edges{2});
+        fin();
+
+        function fin()
+            r.v1 = v;
+            steps(end + 1) = r;
+            fprintf('  round %d pass %d %s %s (%s): %+.3f -> %+.3f, %d moves, %d steps: %s\n', iRound, iPass, ax, label, ...
+                mName, r.v0, r.v1, r.moves, r.moved, r.why);
+        end
+    end
+
+    function tf = peakNearEnd(ax)
+        tf = false;
+        F = last.(ax);
+        for i = 1:numel(F)
+            if F(i).ok && ~isempty(F(i).pos)
+                tf = tf || F(i).mu - F(i).pos(1) < o.edgeMargin || F(i).pos(end) - F(i).mu < o.edgeMargin;
+            end
+        end
+    end
+
+    function a = askChoice(q, choices, what)
+        % a box with up to 3 buttons; askMoves false: the first. Tests: o.askFcn.
+        a = choices{1};
+        if ~o.askMoves || stopped, return; end
+        if ~isempty(o.askFcn)
+            b = o.askFcn(struct('axis', '', 'step', '', 'mirror', '', 'what', what, 'n', NaN, 'value', NaN, 'tol', NaN, 'q', q));
+            if ischar(b), a = b; end
+            return;
+        end
+        if ~(o.live && isgraphics(V.fig)), return; end
+        banner(['waiting for you: ' strrep(q, newline, ' ')]);
+        b = questdlg(q, 'alignGreenTwoZ', choices{:}, choices{1});
+        if isempty(b), a = 'Stop'; else, a = b; end
+    end
+
     function r = steer(which, ax, valueFcn, tol, label)
         % closed loop: move mirror `which` on the axis for lines along `ax`
         % until |value| <= tol
@@ -364,7 +487,9 @@ end
                 fprintf('  %s line at z %.3f: no fit (%s) - scanning it again\n', ax, zs(i), F(i).msg);
                 S = scanLine(ax, cc, zs(i));
                 F(i) = asymGauss(S.pos, S.p);
-                if ~F(i).ok
+                if ~F(i).ok && inSweep
+                    % sweeping: no click - an edge
+                elseif ~F(i).ok
                     % still no fit: YOU click the peak (or stop)
                     why = F(i).msg;
                     pk = pickPeak('line', struct('ax', ax, 'z', zs(i), 'pos', S.pos, 'p', S.p, 'why', why));

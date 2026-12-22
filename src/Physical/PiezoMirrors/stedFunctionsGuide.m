@@ -250,6 +250,13 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   xyFirst true, xyHalf 1.5, xyPoints 31, maxShift 1.5 (um from centre)
 %   maxRounds 4, axisPasses 8, lineHalf 3.0 um, linePoints 61, pixelTime 0.015, fastScan false
 %   probeStep 500, probeSteps 3 (test steps; only worse = back), minStep 5, maxStep 500, gain 0.8, maxMoves 15
+%   mode 'sweep' (default): each part steps sweepStep 50 to the + side, a scan after
+%     each, until an EDGE; back to the start; the same to the - side; then to the
+%     best point (smallest |value|). EDGES: 10 points in a row worse than the best
+%     (sweepWorse), bead peak below dimKcps 100, no peak twice, peak within 0.5 um
+%     of a line end (edgeMargin), 2000 steps from the start (sweepMax). Boxes: before
+%     each part, at the + edge (go - side / skip / stop), at the best (go / stay / stop).
+%   mode 'estimate': the older one - test steps, then the estimate to reach 0:
 %   symStep 200 (green2 steps), symProbeSteps 10 (green2 test steps), symStay false (true = once symmetric, green2 not checked again on that axis)
 %   askMoves true: before EVERY move a box with the suggested steps - OK, or type
 %     your own (+/-), 0 = done with this part, Cancel = STOP; before each part

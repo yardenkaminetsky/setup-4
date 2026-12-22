@@ -28,7 +28,7 @@ M = struct('L0', [0.10 -0.08], 'k11', [1.0e-3 -0.9e-3], 'k12', [2e-4 -2e-4], ...
 c0 = ctrl.getPosition(1:4);
 common = struct('centre', bead(1:2) + [0.1 -0.1], 'z0', bead(3), 'scanFcn', @fakeScan, 'settle_s', 0, ...
     'outDir', '', 'live', false, ...
-    'askMoves', false, 'dimKcps', 18, 'symProbeSteps', 3, 'probeStep', 40, 'symStep', 40, 'maxStep', 200, 'maxTravel', 1500);     % (the simulated bead changes ~10x faster per step than the real one)
+    'mode', 'estimate', 'askMoves', false, 'dimKcps', 18, 'symProbeSteps', 3, 'probeStep', 40, 'symStep', 40, 'maxStep', 200, 'maxTravel', 1500);     % (the simulated bead changes ~10x faster per step than the real one)
 
 % 1. both axes: aligned, the true peaks matched and +dz symmetric
 res = alignGreenTwoZ(common);
@@ -110,6 +110,27 @@ rmpath(dlgDir); clear greenMoveBox questdlg; close all;
 c10 = ctrl.getPosition(1:4);
 check(isempty(err10) && res10.stopped && any(strcmp({res10.steps.why}, 'you: done with this part')) && c10(3) - c0(3) == 25 && isequal(c10([1 2 4]), c0([1 2 4])), ...
     sprintf('real boxes: green2 x moved %+d (want +25), Done - next part went on to green1 match, its first box STOP: %s%s', c10(3) - c0(3), res10.stopReason, err10));
+
+% 1h. SWEEP mode: small steps to each side until an edge, then the best point
+resetMirrors();
+c0 = ctrl.getPosition(1:4);
+o11 = common; o11.mode = 'sweep'; o11.axes = 'x'; o11.sweepStep = 4; o11.sweepMax = 160; o11.maxRounds = 4;
+res11 = alignGreenTwoZ(o11);
+[L, S] = truth();
+sw = res11.steps(contains({res11.steps.why}, 'sweep: best'));
+h11 = res11.history(contains({res11.history.step}, 'sweep'));
+dc = diff(arrayfun(@(hh) hh.counter(1), h11(strcmp({h11.mirror}, 'green1'))));
+check(~res11.stopped && ~isempty(sw) && abs(3 * L(1)) <= 0.1 && abs(S(1)) <= 0.1 && all(contains({sw.why}, 'edges + ')), ...
+    sprintf('sweep: %s; %d sweeps, true peak difference %+.3f, skew %+.3f; e.g. %s', res11.stopReason, numel(sw), 3 * L(1), S(1), ...
+    ifelse(isempty(sw), '-', sw(1).why)));
+check(~isempty(dc) && mean(abs(dc) == 4) >= 0.7, ...
+    sprintf('sweep steps of 4: %d of %d (the others: back to the start between the sides) %s', sum(abs(dc) == 4), numel(dc), mat2str(unique(dc))));
+% you: skip the - side, stay where it is
+resetMirrors();
+o12 = o11; o12.askMoves = true; o12.askFcn = @sweepAnswers; o12.maxRounds = 1; o12.axisPasses = 1; nAsk = 0; asked = {};
+res12 = alignGreenTwoZ(o12);
+sw12 = res12.steps(contains({res12.steps.why}, 'sweep: best'));
+check(~isempty(sw12) && contains(sw12(1).why, '- skipped (you)'), sprintf('sweep: you skipped the - side: %s', ifelse(isempty(sw12), res12.stopReason, sw12(1).why)));
 
 resetMirrors();
 c0 = ctrl.getPosition(1:4);
@@ -219,6 +240,11 @@ ok = nFail == 0;
         G = [0 0 0 0];
     end
 
+    function a = sweepAnswers(info)
+        nAsk = nAsk + 1;
+        if strcmp(info.what, 'edge'), a = 'Skip - side'; elseif strcmp(info.what, 'best'), a = 'Go to best'; else, a = 'go'; end
+    end
+
     function a = answerFcn(info)
         nAsk = nAsk + 1; asked{end + 1} = sprintf('%s %s %s', info.step, info.what, info.mirror);
         a = answers{min(nAsk, numel(answers))};
@@ -228,4 +254,8 @@ ok = nFail == 0;
         if tf, nPass = nPass + 1; fprintf('PASS  %s\n', msg);
         else, nFail = nFail + 1; fprintf('FAIL  %s\n', msg); end
     end
+end
+
+function out = ifelse(c, a, b)
+if c, out = a; else, out = b; end
 end

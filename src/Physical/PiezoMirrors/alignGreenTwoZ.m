@@ -59,6 +59,9 @@ function res = alignGreenTwoZ(opts)
 %   symStep 200 (green2 test steps and biggest move), symStay true (once symmetric, green2 stays),
 %   minStep 5, maxStep 500, gain 0.8, maxMoves 15, maxTravel 5000,
 %   askPeak true (no peak found: you click it), pickFcn [] (tests),
+%   askMoves true (before EVERY mirror move a box shows the suggested
+%   steps: OK moves them, or type your own signed number, 0 = done with this
+%   part, Cancel = STOP; and before each part: Go / Skip / Stop), askFcn [] (tests),
 %   dimFrac 0.3, aimFrac 0.5, settle_s 0.2, live true, outDir
 %   'C:\lab\piezoMirrorCalibration', json, stageName '', scanFcn [] (tests:
 %   S = scanFcn(c, z, oo), oo.kind 'line', oo.dir 'x'|'y', oo.half, oo.n;
@@ -73,7 +76,7 @@ o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matc
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'maxShift', 1.5, 'lineHalf', 3.0, ...
     'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symStay', true, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
-    'askPeak', true, 'pickFcn', [], 'dimFrac', 0.3, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
+    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'dimFrac', 0.3, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
 fn = fieldnames(opts);
 for k = 1:numel(fn)
@@ -163,15 +166,17 @@ while iRound < o.maxRounds && ~stopped
         for iPass = 1:o.axisPasses
             if stopped, break; end
             movedPass = 0;
-            if ~symDone
+            if ~symDone && askNext(ax, 'symmetry', mir.sym.name)
                 r = steer('sym', ax, @() symValue(ax), o.symTol, 'symmetry');    % 1. green2: +dz symmetric
                 movedPass = movedPass + r.moved;
                 symDone = o.symStay && r.reached;
                 if symDone, fprintf('  %s symmetric: green2 stays here (symStay)\n', ax); end
             end
             if stopped, break; end
-            r = steer('match', ax, @() matchValue(ax), o.tol, 'match');           % 2. green1: peaks
-            movedPass = movedPass + r.moved;
+            if askNext(ax, 'match', mir.match.name)
+                r = steer('match', ax, @() matchValue(ax), o.tol, 'match');       % 2. green1: peaks
+                movedPass = movedPass + r.moved;
+            end
             movedRound = movedRound + movedPass;
             if stopped, break; end
             if movedPass == 0, axisDone = true; break; end
@@ -234,8 +239,11 @@ end
                 if stopped, break; end
                 banner(sprintf('round %d, %s %s: test step %d of %d: %s %+d steps (value %+.3f)', iRound, ax, label, ...
                     kP, o.probeSteps, mName, s, v));
+                s = askMove(ax, label, mName, sprintf('test step %d of %d', kP, o.probeSteps), s, v, tol);
+                if stopped, break; end
+                if s == 0, r.why = 'you: done with this part'; finish(); return; end
                 if ~move(which, mAx, s), r.why = 'travel limit while probing'; finish(); return; end
-                r.moves = r.moves + 1; r.moved = r.moved + s; tot = tot + s;
+                r.moves = r.moves + 1; r.moved = r.moved + abs(s); tot = tot + s;
                 vPrev = v;
                 [v, okv, msg] = valueFcn(); record(which, ax, [label ' probe'], v, msg);
                 if ~okv, r.why = ['no good fit while probing: ' msg]; finish(); return; end
@@ -253,8 +261,12 @@ end
                 o.probeSteps, s, vStart, v, rate, ifelse(worse, ' - only got worse: back to the start', ''));
             if worse
                 banner(sprintf('round %d, %s %s: only got worse - %s back %+d steps', iRound, ax, label, mName, -tot));
-                if ~move(which, mAx, -tot), r.why = 'travel limit going back'; finish(); return; end
-                r.moves = r.moves + 1; r.moved = r.moved + tot;
+                nb = askMove(ax, label, mName, 'only got worse: back to the start', -tot, v, tol);
+                if stopped, r.why = 'STOP'; finish(); return; end
+                if nb ~= 0
+                    if ~move(which, mAx, nb), r.why = 'travel limit going back'; finish(); return; end
+                    r.moves = r.moves + 1; r.moved = r.moved + abs(nb);
+                end
                 [v, okv, msg] = valueFcn(); record(which, ax, [label ' back'], v, msg);
                 if ~okv, r.why = ['no good fit after going back: ' msg]; finish(); return; end
             end
@@ -267,6 +279,9 @@ end
             n = -o.gain * v / rate;
             n = sign(n) * min(ifelse(strcmp(which, 'sym'), o.symStep, o.maxStep), max(o.minStep, abs(n)));
             n = round(n);
+            n = askMove(ax, label, mName, 'move', n, v, tol);
+            if stopped, break; end
+            if n == 0, r.why = 'you: done with this part'; break; end
             banner(sprintf('round %d, %s %s: %s %+d steps (value %+.3f, aim 0 +- %.3f)', iRound, ax, label, mName, n, v, tol));
             if ~move(which, mAx, n), r.why = sprintf('maxTravel (%d steps from the start)', o.maxTravel); break; end
             r.moves = r.moves + 1; r.moved = r.moved + abs(n);
@@ -430,6 +445,52 @@ end
         lostMsg = sprintf('STOPPED: no bead in the xy scan at z0 %.3f twice (%s), none chosen by hand; the mirrors did not move', o.z0, B.msg);
         stopped = true;
         banner(lostMsg);
+    end
+
+    function n = askMove(ax, label, mName, what, n, v, tol)
+        % before every move: OK = the suggested steps, or your own number;
+        % 0 = done with this part; Cancel/empty = STOP. Tests: o.askFcn(info).
+        if ~o.askMoves || stopped, return; end
+        info = struct('axis', ax, 'step', label, 'mirror', mName, 'what', what, 'n', n, 'value', v, 'tol', tol);
+        if ~isempty(o.askFcn)
+            a = o.askFcn(info);
+        elseif o.live && isgraphics(V.fig)
+            q = sprintf(['round %d, %s %s (%s): %s\nvalue now %+.3f (aim 0 +- %.3f)\n\n' ...
+                'Suggested: %+d steps. Steps to move (+ or -, 0 = done with this part, Cancel = STOP):'], ...
+                iRound, ax, label, mName, what, v, tol, n);
+            banner(sprintf('waiting for you: %s %s %s, suggested %+d', ax, label, what, n));
+            c = inputdlg(q, 'alignGreenTwoZ: move?', [1 70], {sprintf('%d', n)});
+            if isempty(c), a = NaN; else, a = str2double(c{1}); end
+            while ~isempty(c) && ~isfinite(a)
+                c = inputdlg(['Not a number. ' q], 'alignGreenTwoZ: move?', [1 70], {sprintf('%d', n)});
+                if isempty(c), a = NaN; else, a = str2double(c{1}); end
+            end
+        else
+            return;
+        end
+        if ~isfinite(a), stopped = true; banner('STOP (you)'); n = 0; return; end
+        n = round(a);
+    end
+
+    function go = askNext(ax, label, mName)
+        % before each part: Go / Skip / Stop. Tests: o.askFcn with what 'next'.
+        go = true;
+        if ~o.askMoves || stopped, return; end
+        info = struct('axis', ax, 'step', label, 'mirror', mName, 'what', 'next', 'n', NaN, 'value', NaN, 'tol', NaN);
+        if ~isempty(o.askFcn)
+            a = o.askFcn(info);
+            if ischar(a), a = lower(a); elseif ~isfinite(a), a = 'stop'; else, a = 'go'; end
+        elseif o.live && isgraphics(V.fig)
+            q = sprintf('Round %d, pass %d: next is %s %s with %s.', iRound, iPass, ax, label, mName);
+            banner(['waiting for you: ' q]);
+            a = lower(questdlg(q, 'alignGreenTwoZ: next?', 'Go', 'Skip', 'Stop', 'Go'));
+            if isempty(a), a = 'stop'; end
+        else
+            return;
+        end
+        if strcmp(a, 'stop'), stopped = true; banner('STOP (you)'); go = false;
+        elseif strcmp(a, 'skip'), go = false; fprintf('  %s %s: skipped (you)\n', ax, label);
+        end
     end
 
     function pk = pickPeak(kind, D)

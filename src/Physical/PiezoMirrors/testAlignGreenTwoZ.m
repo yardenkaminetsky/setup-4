@@ -28,7 +28,7 @@ M = struct('L0', [0.10 -0.08], 'k11', [1.0e-3 -0.9e-3], 'k12', [2e-4 -2e-4], ...
 c0 = ctrl.getPosition(1:4);
 common = struct('centre', bead(1:2) + [0.1 -0.1], 'z0', bead(3), 'scanFcn', @fakeScan, 'settle_s', 0, ...
     'outDir', '', 'live', false, ...
-    'probeStep', 40, 'symStep', 40, 'maxStep', 200, 'maxTravel', 1500);     % (the simulated bead changes ~10x faster per step than the real one)
+    'askMoves', false, 'probeStep', 40, 'symStep', 40, 'maxStep', 200, 'maxTravel', 1500);     % (the simulated bead changes ~10x faster per step than the real one)
 
 % 1. both axes: aligned, the true peaks matched and +dz symmetric
 res = alignGreenTwoZ(common);
@@ -81,6 +81,17 @@ check(nTest == 3 && nBack == 1 && h8(find(strcmp({h8.step}, 'symmetry back'), 1)
 M = M0; resetMirrors();
 
 % 2. x only: the y channels do not move
+% 1f. you decide: skip symmetry, go match, your own +25 test step, then Cancel = STOP
+resetMirrors();
+c0 = ctrl.getPosition(1:4);
+answers = {'skip', 'go', 25, NaN}; nAsk = 0; asked = {};
+o9 = common; o9.axes = 'x'; o9.askMoves = true; o9.askFcn = @answerFcn;
+res9 = alignGreenTwoZ(o9);
+c9 = ctrl.getPosition(1:4);
+check(res9.stopped && nAsk == 4 && c9(1) - c0(1) == 25 && isequal(c9(2:4), c0(2:4)), ...
+    sprintf('you decide: asked %d times (%s), green1 x moved %+d (want +25), green2 still: %s -> %s, %s', ...
+    nAsk, strjoin(asked, ', '), c9(1) - c0(1), mat2str(c0), mat2str(c9), res9.stopReason));
+
 resetMirrors();
 c0 = ctrl.getPosition(1:4);
 o2 = common; o2.axes = 'x';
@@ -184,6 +195,11 @@ ok = nFail == 0;
         % detune again: as at the start
         upd();
         G = [0 0 0 0];
+    end
+
+    function a = answerFcn(info)
+        nAsk = nAsk + 1; asked{end + 1} = sprintf('%s %s %s', info.step, info.what, info.mirror);
+        a = answers{min(nAsk, numel(answers))};
     end
 
     function check(tf, msg)

@@ -250,6 +250,10 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   xyFirst true, xyHalf 1.5, xyPoints 31, maxShift 1.5 (um from centre)
 %   maxRounds 4, axisPasses 8, lineHalf 3.0 um, linePoints 61, pixelTime 0.015, fastScan false
 %   probeStep 500, probeSteps 3 (test steps; only worse = back), minStep 5, maxStep 500, gain 0.8, maxMoves 15
+%   symStep 200 (green2 steps), symStay true (once symmetric, green2 stays)
+%   askMoves true: before EVERY move a box with the suggested steps - OK, or type
+%     your own (+/-), 0 = done with this part, Cancel = STOP; before each part
+%     Go / Skip / Stop. askMoves false = runs on its own as before.
 %   maxTravel 5000 (steps from the start, per mirror axis), dimFrac 0.3
 %   outDir 'C:\lab\piezoMirrorCalibration' (saves greenTwoZAlign_<time>)
 

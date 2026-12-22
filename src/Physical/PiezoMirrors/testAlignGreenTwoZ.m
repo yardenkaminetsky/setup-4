@@ -27,7 +27,8 @@ M = struct('L0', [0.10 -0.08], 'k11', [1.0e-3 -0.9e-3], 'k12', [2e-4 -2e-4], ...
     'S0', [0.20 -0.15], 'k21', [1e-4 1e-4], 'k22', [-1.0e-3 0.8e-3], 'p1', 1e-3, 'p2', 5e-4, 'minus', 0.8);
 c0 = ctrl.getPosition(1:4);
 common = struct('centre', bead(1:2) + [0.1 -0.1], 'z0', bead(3), 'scanFcn', @fakeScan, 'settle_s', 0, ...
-    'outDir', '', 'live', false);
+    'outDir', '', 'live', false, ...
+    'probeStep', 40, 'maxStep', 200, 'maxTravel', 1500);     % (the simulated bead changes ~10x faster per step than the real one)
 
 % 1. both axes: aligned, the true peaks matched and +dz symmetric
 res = alignGreenTwoZ(common);
@@ -65,6 +66,19 @@ o6 = common; o6.axes = 'x'; o6.scanFcn = @flatScan;
 res6 = alignGreenTwoZ(o6);
 check(res6.stopped && contains(res6.stopReason, 'no bead') && nLost == 2, sprintf('bead lost: %d scans, then %s', ...
     nLost, res6.stopReason));
+
+% 1e. test steps: 3 the same way; only worse -> back to the start
+resetMirrors(); G = [0 0 0 0];
+M0 = M; M.k22 = -M.k22;           % (green2 + steps now make the x skew worse)
+c0 = ctrl.getPosition(1:4);
+o8 = common; o8.axes = 'x'; o8.maxRounds = 1; o8.axisPasses = 1; o8.maxMoves = 3;
+res8 = alignGreenTwoZ(o8);
+h8 = res8.history(strcmp({res8.history.mirror}, 'green2'));
+nTest = nnz(strcmp({h8.step}, 'symmetry probe')); nBack = nnz(strcmp({h8.step}, 'symmetry back'));
+check(nTest == 3 && nBack == 1 && h8(find(strcmp({h8.step}, 'symmetry back'), 1)).counter(1) == c0(3), ...
+    sprintf('only worse: %d test steps, %d back to the start (green2 x %d -> %d)', nTest, nBack, c0(3), ...
+    h8(end).counter(1)));
+M = M0; resetMirrors();
 
 % 2. x only: the y channels do not move
 resetMirrors();

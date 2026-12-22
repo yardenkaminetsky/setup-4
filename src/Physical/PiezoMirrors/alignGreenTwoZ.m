@@ -33,9 +33,11 @@ function res = alignGreenTwoZ(opts)
 % false: it just stops.)
 %
 % HOW A MIRROR IS STEERED (closed loop, no step table needed): the value is
-% measured, the mirror makes a probe move (probeStep 500 steps, doubled until
-% the value clearly changes, at most maxProbe 2000), that gives the change per
-% step; then moves of gain (80%) of the predicted way, minStep..maxStep
+% measured, the mirror makes probeSteps (3) test steps of probeStep (500)
+% the same way (+), a scan after each; if |value| got bigger after every one
+% (only worse) it goes back to the start. It stops the test steps early when
+% the value crosses 0 (already past the target). A straight line through the test
+% scans gives the change per step; then moves of gain (80%) of the predicted way, minStep..maxStep
 % (5..500) steps, a new measurement after every move (the rate is updated
 % from each move: + and - steps differ). The rate is remembered for the next
 % round. Stops at the tolerance, after maxMoves (15) moves, at maxTravel
@@ -53,7 +55,7 @@ function res = alignGreenTwoZ(opts)
 %   symMirror 'green2', mirrorAxes [1 2], axes 'xy' ('x', 'y', 'yx'),
 %   maxRounds 4, axisPasses 8, xyFirst true, xyHalf 1.5 (um), xyPoints 31,
 %   maxShift 1.5 (um, the bead found at most this far from centre), lineHalf 3.0 (um, a 6 um line), linePoints 61, pixelTime 0.015,
-%   fastScan false (slow scans), autoSave [] (= the GUI's box), probeStep 500, maxProbe 2000,
+%   fastScan false (slow scans), autoSave [] (= the GUI's box), probeStep 500, probeSteps 3,
 %   minStep 5, maxStep 500, gain 0.8, maxMoves 15, maxTravel 5000,
 %   askPeak true (no peak found: you click it), pickFcn [] (tests),
 %   dimFrac 0.3, aimFrac 0.5, settle_s 0.2, live true, outDir
@@ -68,7 +70,7 @@ function res = alignGreenTwoZ(opts)
 if nargin < 1 || isempty(opts), opts = struct(); end
 o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matchMirror', 'green1', ...
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'maxShift', 1.5, 'lineHalf', 3.0, ...
-    'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, ...
+    'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
     'askPeak', true, 'pickFcn', [], 'dimFrac', 0.3, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
@@ -218,24 +220,38 @@ end
         if isKey(rates, key)
             rate = rates(key);
         else
-            sgn = 1; tot = 0; s = o.probeStep; rate = NaN;
-            vStart = v;
-            while ~stopped
-                banner(sprintf('round %d, %s %s: probe %s %+d steps (value %+.3f)', iRound, ax, label, mName, sgn * s, v));
-                if ~move(which, mAx, sgn * s), r.why = 'travel limit while probing'; finish(); return; end
-                r.moves = r.moves + 1; r.moved = r.moved + s; tot = tot + sgn * s;
+            % probeSteps (3) steps of probeStep the same way (+), a scan after each;
+            % |value| bigger after every one of them (only got worse): back to
+            % the start. The change per step: a straight line through all of them.
+            s = o.probeStep; tot = 0; vStart = v; tt = 0; vv = v; worse = true;
+            for kP = 1:o.probeSteps
+                if stopped, break; end
+                banner(sprintf('round %d, %s %s: test step %d of %d: %s %+d steps (value %+.3f)', iRound, ax, label, ...
+                    kP, o.probeSteps, mName, s, v));
+                if ~move(which, mAx, s), r.why = 'travel limit while probing'; finish(); return; end
+                r.moves = r.moves + 1; r.moved = r.moved + s; tot = tot + s;
+                vPrev = v;
                 [v, okv, msg] = valueFcn(); record(which, ax, [label ' probe'], v, msg);
                 if ~okv, r.why = ['no good fit while probing: ' msg]; finish(); return; end
                 if isDim(), r.why = 'the bead got dim while probing'; finish(); return; end
-                if abs(v - vStart) >= max(tol, 0.25 * abs(vStart))
-                    rate = (v - vStart) / tot; break;
-                end
-                if abs(tot) >= o.maxProbe
-                    r.why = sprintf('no clear change after %d probe steps', abs(tot)); finish(); return;
-                end
-                s = min(2 * s, o.maxProbe - abs(tot));
+                tt(end + 1) = tot; vv(end + 1) = v; %#ok<AGROW>
+                worse = worse && abs(v) > abs(vPrev);
+                if sign(v) ~= sign(vStart), worse = false; break; end      % (crossed 0: past the target, enough)
             end
             if stopped, r.why = 'STOP'; finish(); return; end
+            pf = polyfit(tt, vv, 1); rate = pf(1);
+            if abs(rate * tot) < tol
+                r.why = sprintf('no clear change after %d test steps (%+.3f -> %+.3f)', tot, vStart, v); finish(); return;
+            end
+            fprintf('  %s %s %s: %d test steps of %+d: %+.3f -> %+.3f (%+.2g per step)%s\n', ax, label, mName, ...
+                o.probeSteps, s, vStart, v, rate, ifelse(worse, ' - only got worse: back to the start', ''));
+            if worse
+                banner(sprintf('round %d, %s %s: only got worse - %s back %+d steps', iRound, ax, label, mName, -tot));
+                if ~move(which, mAx, -tot), r.why = 'travel limit going back'; finish(); return; end
+                r.moves = r.moves + 1; r.moved = r.moved + tot;
+                [v, okv, msg] = valueFcn(); record(which, ax, [label ' back'], v, msg);
+                if ~okv, r.why = ['no good fit after going back: ' msg]; finish(); return; end
+            end
             rates(key) = rate;
         end
         % the moves

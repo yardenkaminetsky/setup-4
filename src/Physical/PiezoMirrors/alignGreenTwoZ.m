@@ -56,6 +56,7 @@ function res = alignGreenTwoZ(opts)
 %   maxRounds 4, axisPasses 8, xyFirst true, xyHalf 1.5 (um), xyPoints 31,
 %   maxShift 1.5 (um, the bead found at most this far from centre), lineHalf 3.0 (um, a 6 um line), linePoints 61, pixelTime 0.015,
 %   fastScan false (slow scans), autoSave [] (= the GUI's box), probeStep 500, probeSteps 3,
+%   symStep 200 (green2 test steps and biggest move), symStay true (once symmetric, green2 stays),
 %   minStep 5, maxStep 500, gain 0.8, maxMoves 15, maxTravel 5000,
 %   askPeak true (no peak found: you click it), pickFcn [] (tests),
 %   dimFrac 0.3, aimFrac 0.5, settle_s 0.2, live true, outDir
@@ -70,7 +71,7 @@ function res = alignGreenTwoZ(opts)
 if nargin < 1 || isempty(opts), opts = struct(); end
 o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matchMirror', 'green1', ...
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'maxShift', 1.5, 'lineHalf', 3.0, ...
-    'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, ...
+    'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symStay', true, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
     'askPeak', true, 'pickFcn', [], 'dimFrac', 0.3, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
@@ -158,11 +159,16 @@ while iRound < o.maxRounds && ~stopped
     for ax = o.axes
         % this axis again and again until a pass in which nothing moved
         axisDone = false;
+        symDone = false;                 % symStay: once symmetric, green2 stays there
         for iPass = 1:o.axisPasses
             if stopped, break; end
             movedPass = 0;
-            r = steer('sym', ax, @() symValue(ax), o.symTol, 'symmetry');        % 1. green2: +dz symmetric
-            movedPass = movedPass + r.moved;
+            if ~symDone
+                r = steer('sym', ax, @() symValue(ax), o.symTol, 'symmetry');    % 1. green2: +dz symmetric
+                movedPass = movedPass + r.moved;
+                symDone = o.symStay && r.reached;
+                if symDone, fprintf('  %s symmetric: green2 stays here (symStay)\n', ax); end
+            end
             if stopped, break; end
             r = steer('match', ax, @() matchValue(ax), o.tol, 'match');           % 2. green1: peaks
             movedPass = movedPass + r.moved;
@@ -223,7 +229,7 @@ end
             % probeSteps (3) steps of probeStep the same way (+), a scan after each;
             % |value| bigger after every one of them (only got worse): back to
             % the start. The change per step: a straight line through all of them.
-            s = o.probeStep; tot = 0; vStart = v; tt = 0; vv = v; worse = true;
+            s = ifelse(strcmp(which, 'sym'), o.symStep, o.probeStep); tot = 0; vStart = v; tt = 0; vv = v; worse = true;
             for kP = 1:o.probeSteps
                 if stopped, break; end
                 banner(sprintf('round %d, %s %s: test step %d of %d: %s %+d steps (value %+.3f)', iRound, ax, label, ...
@@ -259,7 +265,7 @@ end
             if abs(v) <= o.aimFrac * tol, r.reached = true; r.why = sprintf('reached %.0f%% of tol', 100 * o.aimFrac); break; end
             if r.moves >= o.maxMoves, r.why = sprintf('maxMoves (%d)', o.maxMoves); break; end
             n = -o.gain * v / rate;
-            n = sign(n) * min(o.maxStep, max(o.minStep, abs(n)));
+            n = sign(n) * min(ifelse(strcmp(which, 'sym'), o.symStep, o.maxStep), max(o.minStep, abs(n)));
             n = round(n);
             banner(sprintf('round %d, %s %s: %s %+d steps (value %+.3f, aim 0 +- %.3f)', iRound, ax, label, mName, n, v, tol));
             if ~move(which, mAx, n), r.why = sprintf('maxTravel (%d steps from the start)', o.maxTravel); break; end

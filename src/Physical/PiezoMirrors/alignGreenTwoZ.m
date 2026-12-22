@@ -20,7 +20,7 @@ function res = alignGreenTwoZ(opts)
 %      a one-sided profile still gives its top). green1 moves until the +dz
 %      peak is above the z0 peak: |peak(+dz) - peak(z0)| <= tol (0.05 um).
 %   1. SYMMETRY (green2, FIRST in each pass - the user, 22 Dec): only x lines at z0 + dz. green2 moves until that
-%      line is symmetric: |skew| <= symTol (0.05), skew = (wR - wL)/(wR + wL),
+%      line is symmetric: |skew| <= symTol (0.01), skew = (wR - wL)/(wR + wL),
 %      wL / wR measured on the POINTS (22 Dec): from the peak (the fit gives only
 %      its position) to where the points drop below half height, each side.
 %   Steps 1-2 are repeated on x (passes) until a pass in which nothing
@@ -54,7 +54,7 @@ function res = alignGreenTwoZ(opts)
 % for y lines mirrorAxes(2). The direction is measured, not assumed.
 %
 % Options (struct): centre [x y] (um; [] = the stage's), z0 (um; [] = the
-%   stage's z), dz 1.5, tol 0.05 (um), symTol 0.05, matchMirror 'green1',
+%   stage's z), dz 1.5, tol 0.05 (um), symTol 0.01, matchMirror 'green1',
 %   symMirror 'green2', mirrorAxes [1 2], axes 'xy' ('x', 'y', 'yx'),
 %   maxRounds 4, axisPasses 8, xyFirst true, xyHalf 1.5 (um), xyPoints 31,
 %   maxShift 1.5 (um, the bead found at most this far from centre), lineHalf 3.0 (um, a 6 um line), linePoints 61, pixelTime 0.015,
@@ -78,7 +78,7 @@ function res = alignGreenTwoZ(opts)
 % See also greenTwoZScan (the same scans, no moves), alignGreenTilt.
 
 if nargin < 1 || isempty(opts), opts = struct(); end
-o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matchMirror', 'green1', ...
+o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.01, 'matchMirror', 'green1', ...
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'focusFirst', false, 'xzHalf', 3.0, 'xzPoints', 25, 'zHalf', 3.0, 'maxShift', 1.5, 'lineHalf', 3.0, ...
     'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symProbeSteps', 10, 'symStay', false, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...

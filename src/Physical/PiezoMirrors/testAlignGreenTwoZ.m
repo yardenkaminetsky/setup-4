@@ -92,13 +92,13 @@ check(res9.stopped && nAsk == 4 && c9(1) - c0(1) == 25 && isequal(c9(2:4), c0(2:
     sprintf('you decide: asked %d times (%s), green1 x moved %+d (want +25), green2 still: %s -> %s, %s', ...
     nAsk, strjoin(asked, ', '), c9(1) - c0(1), mat2str(c0), mat2str(c9), res9.stopReason));
 
-% 1g. the real boxes (inputdlg/questdlg replaced by stand-ins): Go, Go, +25, Cancel
+% 1g. the real boxes (greenMoveBox/questdlg replaced by stand-ins): Go, +25, Done - next part, Go, STOP
 resetMirrors();
 c0 = ctrl.getPosition(1:4);
 dlgDir = fullfile(tempdir, 'alignGreenTwoZ_dialogs'); if ~exist(dlgDir, 'dir'), mkdir(dlgDir); end
 fid = fopen(fullfile(dlgDir, 'questdlg.m'), 'w'); fprintf(fid, 'function a = questdlg(varargin)\na = ''Go'';\nend\n'); fclose(fid);
-fid = fopen(fullfile(dlgDir, 'inputdlg.m'), 'w');
-fprintf(fid, 'function c = inputdlg(varargin)\npersistent k\nif isempty(k), k = 0; end\nk = k + 1;\nif k == 1, c = {''25''}; elseif contains(varargin{1}, ''ESTIMATE'') ~= isequal(varargin{4}, {''25''}), c = {}; k = []; else, c = {''999''}; end\nend\n'); fclose(fid);
+fid = fopen(fullfile(dlgDir, 'greenMoveBox.m'), 'w');
+fprintf(fid, 'function [kind, n] = greenMoveBox(q, def)\npersistent k\nif isempty(k), k = 0; end\nk = k + 1;\nif k == 1, kind = ''move''; n = 25;\nelseif k == 2 && contains(q, ''ESTIMATE'') ~= strcmp(def, ''25''), kind = ''next''; n = 0;\nelseif k == 3 && contains(q, ''match''), kind = ''stop''; n = NaN; k = [];\nelse, kind = ''move''; n = 999; end\nend\n'); fclose(fid);
 addpath(dlgDir); rehash;
 o10 = common; o10.axes = 'x'; o10.askMoves = true; o10.live = true; o10.xyFirst = false;
 try
@@ -106,10 +106,10 @@ try
 catch e
     res10 = struct('stopped', false, 'stopReason', ''); err10 = e.message;
 end
-rmpath(dlgDir); clear inputdlg questdlg; close all;
+rmpath(dlgDir); clear greenMoveBox questdlg; close all;
 c10 = ctrl.getPosition(1:4);
-check(isempty(err10) && res10.stopped && c10(3) - c0(3) == 25 && isequal(c10([1 2 4]), c0([1 2 4])), ...
-    sprintf('real boxes: green2 x moved %+d (want +25), next box = the ESTIMATE, or 25 for another test step, then Cancel = STOP: %s%s', c10(3) - c0(3), res10.stopReason, err10));
+check(isempty(err10) && res10.stopped && any(strcmp({res10.steps.why}, 'you: done with this part')) && c10(3) - c0(3) == 25 && isequal(c10([1 2 4]), c0([1 2 4])), ...
+    sprintf('real boxes: green2 x moved %+d (want +25), Done - next part went on to green1 match, its first box STOP: %s%s', c10(3) - c0(3), res10.stopReason, err10));
 
 resetMirrors();
 c0 = ctrl.getPosition(1:4);

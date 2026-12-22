@@ -161,6 +161,9 @@ aligned = false; iRound = 0; iPass = 0;
 while iRound < o.maxRounds && ~stopped
     iRound = iRound + 1;
     movedRound = 0;
+    if o.live && isgraphics(V.fig)            % a new round: clear the last round's line graphs
+        for axC = 'xy', cla(V.ax.(axC)); legend(V.ax.(axC), 'off'); title(V.ax.(axC), sprintf('%s lines, round %d', axC, iRound), 'FontSize', 9); end
+    end
     for ax = o.axes
         % this axis again and again until a pass in which nothing moved
         axisDone = false;
@@ -460,27 +463,21 @@ end
     end
 
     function n = askMove(ax, label, mName, what, n, v, tol)
-        % before every move: OK = the suggested steps, or your own number;
-        % 0 = done with this part; Cancel/empty = STOP. Tests: o.askFcn(info).
+        % before every move (greenMoveBox): Move = the steps in the box (yours or
+        % the suggestion); Done - next part (= 0); STOP or closing the box = STOP. Tests: o.askFcn(info).
         % The box starts with the number you typed last (the first time: the suggestion).
         if ~o.askMoves || stopped, return; end
         info = struct('axis', ax, 'step', label, 'mirror', mName, 'what', what, 'n', n, 'value', v, 'tol', tol);
         if ~isempty(o.askFcn)
             a = o.askFcn(info);
         elseif o.live && isgraphics(V.fig)
-            q = sprintf(['round %d, %s %s (%s): %s\nvalue now %+.3f (aim 0 +- %.3f)\n\n' ...
-                'Suggested: %+d steps. Steps to move (+ or -, 0 = done with this part, Cancel = STOP):'], ...
+            q = sprintf(['round %d, %s %s (%s):\n%s\n\nvalue now %+.3f (aim 0 +- %.3f).  Suggested: %+d steps.\n\n' ...
+                'Type the steps (+ or -) and Move, or Done - next part, or STOP.'], ...
                 iRound, ax, label, mName, what, v, tol, n);
             if isempty(lastTyped) || startsWith(what, 'ESTIMATE'), def = sprintf('%d', n); else, def = sprintf('%d', lastTyped); end
             banner(sprintf('waiting for you: %s %s %s, suggested %+d', ax, label, what, n));
-            cAns = inputdlg(q, 'alignGreenTwoZ: move?', [1 70], {def});
-            if isempty(cAns), a = NaN; else, a = str2double(cAns{1}); end
-            if isfinite(a), lastTyped = round(a); end
-            while ~isempty(cAns) && ~isfinite(a)
-                cAns = inputdlg(['Not a number. ' q], 'alignGreenTwoZ: move?', [1 70], {def});
-                if isempty(cAns), a = NaN; else, a = str2double(cAns{1}); end
-                if isfinite(a), lastTyped = round(a); end
-            end
+            [kind, a] = greenMoveBox(q, def);
+            if strcmp(kind, 'move'), lastTyped = a; end
         else
             return;
         end

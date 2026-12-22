@@ -20,9 +20,10 @@ function res = alignGreenTwoZ(opts)
 %      a one-sided profile still gives its top). green1 moves until the +dz
 %      peak is above the z0 peak: |peak(+dz) - peak(z0)| <= tol (0.05 um).
 %   1. SYMMETRY (green2, FIRST in each pass - the user, 22 Dec): only x lines at z0 + dz. green2 moves until that
-%      line is symmetric: |skew| <= symTol (0.01), skew = (wR - wL)/(wR + wL),
+%      line is symmetric: |skew| <= symTol (0.01), skew = (wR - wL)/(wR + wL), measured at
+%      symLevel (0.2) of the height: the TAILS (the user, 22 Dec; 0.5 = half height),
 %      wL / wR measured on the POINTS (22 Dec): from the peak (the fit gives only
-%      its position) to where the points drop below half height, each side.
+%      its position) to where the points drop below symLevel x the height, each side.
 %   Steps 1-2 are repeated on x (passes) until a pass in which nothing
 %   moved (both within tol), at most axisPasses (8); THEN the same for y.
 %   Rounds (x until done, then y until done) repeat until a whole round
@@ -84,7 +85,7 @@ function res = alignGreenTwoZ(opts)
 % See also greenTwoZScan (the same scans, no moves), alignGreenTilt.
 
 if nargin < 1 || isempty(opts), opts = struct(); end
-o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.01, 'matchMirror', 'green1', ...
+o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.01, 'symLevel', 0.2, 'matchMirror', 'green1', ...
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'focusFirst', false, 'xzHalf', 3.0, 'xzPoints', 25, 'zHalf', 3.0, 'maxShift', 1.5, 'lineHalf', 3.0, ...
     'linePoints', 121, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symProbeSteps', 10, 'symStay', false, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
@@ -612,7 +613,7 @@ end
         ok = F(2).ok; msg = F(2).msg;
         v = F(2).skew;
         if ok && ~isfinite(v), ok = false; msg = F(2).skewMsg; end
-        show(ax, F, sprintf('symmetry at +dz (from the points): %+.3f   (fit''s: %+.3f)', v, F(2).skewFit));
+        show(ax, F, sprintf('symmetry at +dz (points, at %.0f%% height): %+.3f   (at 50%%: %+.3f)', 100 * o.symLevel, v, F(2).skew50));
     end
 
     function F = scanPair(ax, which)
@@ -625,12 +626,12 @@ end
             cc = c;
             if ~isempty(prev) && isfinite(prev(i).mu), cc(1 + (ax == 'y')) = prev(i).mu; end
             S = scanLine(ax, cc, zs(i));
-            F(i) = asymGauss(S.pos, S.p);
+            F(i) = asymGauss(S.pos, S.p, o.symLevel);
             if ~F(i).ok && ~stopped
                 % no fit: the same line once more
                 fprintf('  %s line at z %.3f: no fit (%s) - scanning it again\n', ax, zs(i), F(i).msg);
                 S = scanLine(ax, cc, zs(i));
-                F(i) = asymGauss(S.pos, S.p);
+                F(i) = asymGauss(S.pos, S.p, o.symLevel);
                 if ~F(i).ok && inSweep
                     % sweeping: no click - an edge
                 elseif ~F(i).ok
@@ -638,7 +639,7 @@ end
                     why = F(i).msg;
                     pk = pickPeak('line', struct('ax', ax, 'z', zs(i), 'pos', S.pos, 'p', S.p, 'why', why));
                     if ~isempty(pk)
-                        F(i) = fitAt(S.pos, S.p, pk);
+                        F(i) = fitAt(S.pos, S.p, pk, o.symLevel);
                         fprintf('  %s line at z %.3f: peak chosen by hand at %.3f (fit there: skew %+.3f)\n', ax, zs(i), pk, F(i).skew);
                     end
                     if isempty(pk) || ~F(i).ok
@@ -1035,11 +1036,11 @@ end
 
 % ====================================================================
 function F = emptyFit()
-F = struct('ok', false, 'msg', '', 'mu', NaN, 'sL', NaN, 'sR', NaN, 'A', NaN, 'b', NaN, 'skew', NaN, 'skewFit', NaN, 'skewMsg', '', 'wL', NaN, 'wR', NaN, ...
+F = struct('ok', false, 'msg', '', 'mu', NaN, 'sL', NaN, 'sR', NaN, 'A', NaN, 'b', NaN, 'skew', NaN, 'skewFit', NaN, 'skewMsg', '', 'wL', NaN, 'wR', NaN, 'skew50', NaN, ...
     'z', NaN, 'pos', [], 'p', [], 'dim', false);
 end
 
-function F = asymGauss(x, y)
+function F = asymGauss(x, y, level)
 % asymmetric Gaussian: b + A exp(-(x-mu)^2 / (2 s^2)), s = sL left of mu, sR right
 F = emptyFit();
 x = x(:)'; y = y(:)';
@@ -1056,47 +1057,59 @@ cost = @(p) sum((asymModel(p, x) - y).^2) + 1e12 * (any(p(4:5) <= 0) + (p(2) <= 
 p = fminsearch(cost, p0, optimset('Display', 'off', 'MaxIter', 4000, 'MaxFunEvals', 8000, 'TolX', 1e-6));
 F.b = p(1); F.A = p(2); F.mu = p(3); F.sL = abs(p(4)); F.sR = abs(p(5));
 F.skewFit = (F.sR - F.sL) / (F.sR + F.sL);
-F = pointSkew(F, x, y, ne);
+F = pointSkew(F, x, y, ne, level);
 if F.mu < x(1) || F.mu > x(end), F.msg = 'peak outside the line'; return; end
 if F.A < 3 * max(noise, eps), F.msg = 'fit below the noise'; return; end
 F.ok = true;
 end
 
-function F = pointSkew(F, x, y, ne)
+function F = pointSkew(F, x, y, ne, level)
 % symmetry from the measured points; only the peak position mu is the fit's.
 % background = median of the end points, top = mean of the points within one
 % step of mu; wL / wR = distance from mu to where the points first drop below
-% half height on each side (interpolated between points).
-% skew = (wR - wL) / (wR + wL).
-F.skew = NaN; F.wL = NaN; F.wR = NaN;
+% bg + level x (top - bg) on each side (interpolated between points).
+% level = symLevel (0.2: the TAILS - the user, 22 Dec; 0.5 = half height).
+% skew = (wR - wL) / (wR + wL). skew50: the same at half height (shown only).
+F.skew = NaN; F.wL = NaN; F.wR = NaN; F.skew50 = NaN;
 dx = abs(x(2) - x(1));
 bg = median([y(1:ne) y(end - ne + 1:end)]);
 near = abs(x - F.mu) <= 1.01 * dx;
 if ~any(near) || F.mu < x(1) || F.mu > x(end), F.skewMsg = 'peak outside the line'; return; end
 top = mean(y(near));
-hl = bg + (top - bg) / 2;
 if top <= bg, F.skewMsg = 'no peak above the background'; return; end
-iR = find(x > F.mu, 1); iL = find(x < F.mu, 1, 'last');
-xr = NaN;
-for k = iR:numel(x)
-    if y(k) < hl
-        if k > iR, xr = x(k - 1) + (hl - y(k - 1)) * (x(k) - x(k - 1)) / (y(k) - y(k - 1)); else, xr = x(k); end
-        break;
-    end
+[sk, wL, wR] = widthsAt(level);
+if isnan(sk)
+    F.skewMsg = sprintf('the points do not drop to %.0f%% of the height on both sides (line too short?)', 100 * level);
+    return;
 end
-xl = NaN;
-for k = iL:-1:1
-    if y(k) < hl
-        if k < iL, xl = x(k + 1) + (hl - y(k + 1)) * (x(k) - x(k + 1)) / (y(k) - y(k + 1)); else, xl = x(k); end
-        break;
+F.skew = sk; F.wL = wL; F.wR = wR;
+F.skew50 = widthsAt(0.5);
+
+    function [sk, wL, wR] = widthsAt(lv)
+        sk = NaN; wL = NaN; wR = NaN;
+        hl = bg + (top - bg) * lv;
+        iR = find(x > F.mu, 1); iL = find(x < F.mu, 1, 'last');
+        xr = NaN;
+        for k = iR:numel(x)
+            if y(k) < hl
+                if k > iR, xr = x(k - 1) + (hl - y(k - 1)) * (x(k) - x(k - 1)) / (y(k) - y(k - 1)); else, xr = x(k); end
+                break;
+            end
+        end
+        xl = NaN;
+        for k = iL:-1:1
+            if y(k) < hl
+                if k < iL, xl = x(k + 1) + (hl - y(k + 1)) * (x(k) - x(k + 1)) / (y(k) - y(k + 1)); else, xl = x(k); end
+                break;
+            end
+        end
+        if isnan(xr) || isnan(xl), return; end
+        wL = max(F.mu - xl, eps); wR = max(xr - F.mu, eps);
+        sk = (wR - wL) / (wR + wL);
     end
-end
-if isnan(xr) || isnan(xl), F.skewMsg = 'the points do not drop to half height on both sides (line too short?)'; return; end
-F.wL = max(F.mu - xl, eps); F.wR = max(xr - F.mu, eps);
-F.skew = (F.wR - F.wL) / (F.wR + F.wL);
 end
 
-function F = fitAt(x, y, mu0)
+function F = fitAt(x, y, mu0, level)
 % the asymmetric Gaussian around a peak chosen by hand (mu starts there and
 % may move at most 0.3 um)
 F = emptyFit();
@@ -1109,7 +1122,7 @@ cost = @(p) sum((asymModel(p, x) - y).^2) + 1e12 * (any(p(4:5) <= 0) + (p(2) <= 
 p = fminsearch(cost, [b0 A0 mu0 w0 w0], optimset('Display', 'off', 'MaxIter', 4000, 'MaxFunEvals', 8000));
 F.b = p(1); F.A = p(2); F.mu = p(3); F.sL = abs(p(4)); F.sR = abs(p(5));
 F.skewFit = (F.sR - F.sL) / (F.sR + F.sL);
-F = pointSkew(F, x, y, ne);
+F = pointSkew(F, x, y, ne, level);
 F.ok = F.A > 0 && F.mu >= x(1) && F.mu <= x(end);
 F.msg = 'peak chosen by hand';
 end

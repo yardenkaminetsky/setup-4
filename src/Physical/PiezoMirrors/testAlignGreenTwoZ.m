@@ -236,7 +236,7 @@ ok = nFail == 0;
         % the first x line at z0 comes back flat twice; the rest is the bead
         S = fakeScan(c, z, oo);
         if strcmp(oo.kind, 'line') && z < bead(3) + 0.5 && nFlat < 2
-            nFlat = nFlat + 1; S.p = 5 + randn(size(S.p)) * 0.8;
+            nFlat = nFlat + 1; S.p = 5 * ones(size(S.p));          % (nothing on the line)
         end
     end
 

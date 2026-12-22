@@ -245,6 +245,7 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   centre [x y], z0      the bead (default: the stage's position)
 %   dz 1.5                um above and below z0
 %   tol 0.05              um, peak match;  symTol 0.01  skew at +dz
+%   symLevel 0.2          the skew is measured at 20% of the height (the tails); 0.5 = half height
 %   aimFrac 0.5           once moving, aim inside 50% of the tol
 %   matchMirror 'green1', symMirror 'green2', mirrorAxes [1 2], axes 'xy'
 %   xyFirst true, xyHalf 1.5, xyPoints 31, maxShift 1.5 (um from centre)

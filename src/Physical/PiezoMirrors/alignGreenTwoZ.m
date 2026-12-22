@@ -8,7 +8,7 @@ function res = alignGreenTwoZ(opts)
 %
 % Put the stage on the gold bead (centre [x y], z0 = its focus), the green
 % laser on. FIRST an xy scan at z0 (xyHalf 1.5 um around centre, 31 x 31),
-% then (focusFirst) an xz scan through the bead (x +- xzHalf 3, z0 +- zHalf 3 um, 61 x 41):
+% then (focusFirst) an xz scan through the bead (x +- xzHalf 3, z0 +- zHalf 3 um, xzPoints 61 on both axes):
 % its brightest z is the new z0, an xy scan there, lines at z0 -/+ dz. No questions.
 % finds the bead: its brightest spot (smoothed), refined by the centroid of
 % the light above half its height within 0.5 um; the lines start there. No
@@ -79,7 +79,7 @@ function res = alignGreenTwoZ(opts)
 
 if nargin < 1 || isempty(opts), opts = struct(); end
 o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matchMirror', 'green1', ...
-    'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'focusFirst', true, 'xzHalf', 3.0, 'xzPoints', 61, 'zHalf', 3.0, 'zPoints', 41, 'maxShift', 1.5, 'lineHalf', 3.0, ...
+    'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'focusFirst', true, 'xzHalf', 3.0, 'xzPoints', 61, 'zHalf', 3.0, 'maxShift', 1.5, 'lineHalf', 3.0, ...
     'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symProbeSteps', 10, 'symStay', false, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
     'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepMax', 2000, 'sweepWorse', 10, 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
@@ -558,7 +558,7 @@ end
     function findFocus()
         % xz scan through the bead (x: +- xzHalf, z: z0 +- zHalf); the brightest z
         % (each z row's brightest x, smoothed, parabola through the top 3) -> z0
-        oo = struct('kind', 'xz', 'dir', 'x', 'half', [o.xzHalf o.zHalf], 'n', [o.xzPoints o.zPoints], ...
+        oo = struct('kind', 'xz', 'dir', 'x', 'half', [o.xzHalf o.zHalf], 'n', [o.xzPoints o.xzPoints], ...
             'pixelTime', o.pixelTime, 'fastScan', o.fastScan, 'autoSave', o.autoSave);
         banner(sprintf('xz scan through the bead (%.3f, %.3f), z %.3f +- %.1f: the brightest z', c, o.z0, o.zHalf));
         nScans = nScans + 1;

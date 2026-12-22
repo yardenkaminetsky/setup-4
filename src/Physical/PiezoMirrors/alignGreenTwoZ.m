@@ -162,7 +162,7 @@ while iRound < o.maxRounds && ~stopped
     iRound = iRound + 1;
     movedRound = 0;
     if o.live && isgraphics(V.fig)            % a new round: clear the last round's line graphs
-        for axC = 'xy', cla(V.ax.(axC)); legend(V.ax.(axC), 'off'); title(V.ax.(axC), sprintf('%s lines, round %d', axC, iRound), 'FontSize', 9); end
+        for axC = 'xy', clearAx(V.ax.(axC)); legend(V.ax.(axC), 'off'); title(V.ax.(axC), sprintf('%s lines, round %d', axC, iRound), 'FontSize', 9); end
     end
     for ax = o.axes
         % this axis again and again until a pass in which nothing moved
@@ -516,7 +516,7 @@ end
             showXY(S0, struct('ok', false, 'x', NaN, 'y', NaN, 'msg', D.why));
             q = sprintf('No bead found in the xy scan (%s). Click the bead in the xy picture?', D.why);
         else
-            h = V.ax.(D.ax); cla(h);
+            h = V.ax.(D.ax); clearAx(h);
             plot(h, D.pos, D.p, 'k.-'); xlabel(h, sprintf('%s [\\mum]', D.ax)); ylabel(h, 'kcps');
             title(h, sprintf('%s line at z %.3f: NO peak found - click it', D.ax, D.z), 'FontSize', 9);
             q = sprintf('No peak found on the %s line at z %.3f (%s). Click the peak on the graph?', D.ax, D.z, D.why);
@@ -537,7 +537,7 @@ end
 
     function showXY(S, B)
         if ~o.live || ~isgraphics(V.fig), return; end
-        h = V.xy; cla(h);
+        h = V.xy; clearAx(h);
         imagesc(h, S.x, S.y, S.img); axis(h, 'xy', 'image'); colormap(h, parula); hold(h, 'on');
         plot(h, o.centre(1), o.centre(2), 'wx', 'MarkerSize', 10, 'LineWidth', 1.5);
         if B.ok, plot(h, B.x, B.y, 'r+', 'MarkerSize', 14, 'LineWidth', 2); end
@@ -616,7 +616,7 @@ end
 
     function show(ax, F, ttl)
         if ~o.live || ~isgraphics(V.fig), return; end
-        h = V.ax.(ax); cla(h); hold(h, 'on');
+        h = V.ax.(ax); clearAx(h); hold(h, 'on');
         cols = {[0.2 0.4 0.9], [0.9 0.3 0.2]}; names = {'-dz', '+dz'}; hp = gobjects(0);
         for i = 1:2
             if isempty(F(i).pos), continue; end
@@ -638,7 +638,7 @@ end
         if ~o.live || ~isgraphics(V.fig) || isempty(hist), return; end
         isM = startsWith({hist.step}, 'match');
         for pp = 1:2
-            h = ifelse(pp == 1, V.hm, V.hs); cla(h); hold(h, 'on');
+            h = ifelse(pp == 1, V.hm, V.hs); clearAx(h); hold(h, 'on');
             sel = ifelse(pp == 1, isM, ~isM);
             tl = ifelse(pp == 1, o.tol, o.symTol);
             for a = 'xy'
@@ -817,4 +817,10 @@ end
 
 function v = ifelse(t, a, b)
 if t, v = a; else, v = b; end
+end
+
+function clearAx(h)
+% cla leaves objects with HandleVisibility 'off' (fit curves, peak lines):
+% delete everything drawn in the axes
+delete(allchild(h)); legend(h, 'off');
 end

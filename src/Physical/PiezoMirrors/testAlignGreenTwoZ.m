@@ -137,6 +137,9 @@ tmp = tempname; mkdir(tmp);
 resetMirrors();
 o5 = common; o5.live = true; o5.outDir = tmp; o5.axes = 'y';
 res5 = alignGreenTwoZ(o5);
+fig5 = findall(groot, 'Type', 'figure'); nLines = 0;
+for f5 = fig5(:)', for a5 = findall(f5, 'Type', 'axes')', if contains(a5.Title.String, 'y lines'), nLines = max(nLines, numel(findall(a5, 'Type', 'line')) + numel(findall(a5, 'Type', 'constantline'))); end, end, end
+check(nLines > 0 && nLines <= 6, sprintf('y line graph not stacked: %d curves (at most 6: 2 dots, 2 fits, 2 peak lines)', nLines));
 d = dir(fullfile(tmp, 'greenTwoZAlign_*'));
 have = {};
 if ~isempty(d), fl = dir(fullfile(tmp, d(1).name)); have = {fl.name}; end

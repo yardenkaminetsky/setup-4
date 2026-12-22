@@ -57,7 +57,7 @@ function res = alignGreenTwoZ(opts)
 %   maxRounds 4, axisPasses 8, xyFirst true, xyHalf 1.5 (um), xyPoints 31,
 %   maxShift 1.5 (um, the bead found at most this far from centre), lineHalf 3.0 (um, a 6 um line), linePoints 61, pixelTime 0.015,
 %   fastScan false (slow scans), autoSave [] (= the GUI's box), probeStep 500, probeSteps 3,
-%   symStep 200 (green2 test steps and biggest move), symStay false (true = once symmetric, green2 is not checked again on that axis),
+%   symStep 200 (green2 test steps and biggest move), symProbeSteps 10 (green2 test steps before 'no clear change'), symStay false (true = once symmetric, green2 is not checked again on that axis),
 %   minStep 5, maxStep 500, gain 0.8, maxMoves 15, maxTravel 5000,
 %   askPeak true (no peak found: you click it), pickFcn [] (tests),
 %   askMoves true (before EVERY mirror move a box shows the suggested
@@ -76,7 +76,7 @@ function res = alignGreenTwoZ(opts)
 if nargin < 1 || isempty(opts), opts = struct(); end
 o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matchMirror', 'green1', ...
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'maxShift', 1.5, 'lineHalf', 3.0, ...
-    'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symStay', false, ...
+    'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symProbeSteps', 10, 'symStay', false, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
     'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
@@ -241,11 +241,12 @@ end
             % |value| bigger after every one of them (only got worse): back to
             % the start. The change per step: a straight line through all of them.
             s = ifelse(strcmp(which, 'sym'), o.symStep, o.probeStep); tot = 0; vStart = v; tt = 0; vv = v; worse = true;
-            for kP = 1:o.probeSteps
+            nP = ifelse(strcmp(which, 'sym'), o.symProbeSteps, o.probeSteps);
+            for kP = 1:nP
                 if stopped, break; end
                 banner(sprintf('round %d, %s %s: test step %d of %d: %s %+d steps (value %+.3f)', iRound, ax, label, ...
-                    kP, o.probeSteps, mName, s, v));
-                s = askMove(ax, label, mName, sprintf('test step %d of %d', kP, o.probeSteps), s, v, tol);
+                    kP, nP, mName, s, v));
+                s = askMove(ax, label, mName, sprintf('test step %d of %d', kP, nP), s, v, tol);
                 if stopped, break; end
                 if s == 0, r.why = 'you: done with this part'; finish(); return; end
                 if ~move(which, mAx, s), r.why = 'travel limit while probing'; finish(); return; end
@@ -267,7 +268,7 @@ end
                 r.why = sprintf('no clear change after %d test steps (%+.3f -> %+.3f)', tot, vStart, v); finish(); return;
             end
             fprintf('  %s %s %s: %d test steps of %+d: %+.3f -> %+.3f (%+.2g per step)%s\n', ax, label, mName, ...
-                o.probeSteps, s, vStart, v, rate, ifelse(worse, ' - only got worse: back to the start', ''));
+                nP, s, vStart, v, rate, ifelse(worse, ' - only got worse: back to the start', ''));
             if worse
                 banner(sprintf('round %d, %s %s: only got worse - %s back %+d steps', iRound, ax, label, mName, -tot));
                 nb = askMove(ax, label, mName, 'only got worse: back to the start', -tot, v, tol);

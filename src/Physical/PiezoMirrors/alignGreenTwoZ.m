@@ -68,6 +68,7 @@ function res = alignGreenTwoZ(opts)
 %   mode 'sweep' (default; see sweep() for the EDGES): sweepStep 50, sweepMax 2000,
 %   dirFile 'C:\lab\piezoMirrorCalibration\greenTwoZ_lastDirs.mat' (the side that
 %   improved last, per mirror and axis, kept between runs; '' = not kept),
+%   maxOneMove 400 (no mirror move bigger than this in one go: bigger ones in pieces),
 %   crossStep 20, crossMax 5 (a sweep crossed 0 without a point within tol: back
 %   in steps of 20, at most 5, until within tol), sweepFine 20 (the step when |value| <= fineZone (3) x tol; also the steps CLOSER
 %   after the move to the best point: at most fineMax 30, the other way after fineWorse 6 worse), sweepWorse 10, edgeMargin 0.5 um, bestRetries 8 (not within tol at the best
@@ -87,7 +88,7 @@ o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.01, 'matc
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'focusFirst', false, 'xzHalf', 3.0, 'xzPoints', 25, 'zHalf', 3.0, 'maxShift', 1.5, 'lineHalf', 3.0, ...
     'linePoints', 121, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symProbeSteps', 10, 'symStay', false, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
-    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepFine', 20, 'crossStep', 20, 'crossMax', 5, 'fineZone', 3, 'fineMax', 30, 'fineWorse', 6, 'sweepMax', 2000, 'sweepWorse', 10, 'bestRetries', 8, 'dirFile', 'C:\lab\piezoMirrorCalibration\greenTwoZ_lastDirs.mat', 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
+    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepFine', 20, 'crossStep', 20, 'crossMax', 5, 'fineZone', 3, 'fineMax', 30, 'fineWorse', 6, 'sweepMax', 2000, 'sweepWorse', 10, 'bestRetries', 8, 'maxOneMove', 400, 'dirFile', 'C:\lab\piezoMirrorCalibration\greenTwoZ_lastDirs.mat', 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
 fn = fieldnames(opts);
 for k = 1:numel(fn)
@@ -584,9 +585,16 @@ end
         m = mir.(which);
         p = m.getPosition(); s0 = start.(which);
         if abs(p(mAx) + n - s0(mAx)) > o.maxTravel, ok = false; return; end
-        d = [0 0]; d(mAx) = n;
-        m.moveBy(d);
-        if o.settle_s > 0, pause(o.settle_s); end
+        % never more than maxOneMove (400) steps in one go (the user, 22 Dec):
+        % a bigger move is made of pieces of at most 400, the same way
+        left = n;
+        while left ~= 0
+            piece = sign(left) * min(abs(left), o.maxOneMove);
+            d = [0 0]; d(mAx) = piece;
+            m.moveBy(d);
+            left = left - piece;
+            if o.settle_s > 0, pause(o.settle_s); end
+        end
         ok = true;
     end
 

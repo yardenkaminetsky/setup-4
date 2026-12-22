@@ -261,7 +261,7 @@ ok = nFail == 0;
 
     function a = sweepAnswers(info)
         nAsk = nAsk + 1;
-        if strcmp(info.what, 'edge'), a = 'Skip - side'; elseif strcmp(info.what, 'best'), a = 'Go to best'; else, a = 'go'; end
+        if strcmp(info.what, 'edge'), a = 'Skip other side'; elseif strcmp(info.what, 'best'), a = 'Go to best'; else, a = 'go'; end
     end
 
     function a = answerFcn(info)

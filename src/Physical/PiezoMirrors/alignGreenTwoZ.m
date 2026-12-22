@@ -148,6 +148,7 @@ zs = o.z0 + [0 1] * o.dz;
 % ---------------- state ----------------
 stopped = false; lostMsg = ''; t0 = datetime('now');
 rates = containers.Map();      % 'match_x' etc. -> value change per step
+sweepDir = containers.Map();   % 'sym_x' etc. -> the side (+1/-1) that improved in the last sweep
 amp0 = containers.Map();       % the bead's height at the start, per line kind
 hist = struct('n', {}, 'round', {}, 'axis', {}, 'step', {}, 'mirror', {}, 'counter', {}, 'value', {}, 'note', {});
 steps = struct('round', {}, 'pass', {}, 'axis', {}, 'step', {}, 'mirror', {}, 'v0', {}, 'v1', {}, 'moves', {}, 'moved', {}, ...
@@ -260,34 +261,39 @@ end
         inSweep = true; inTol = false;
         off = 0;                                  % steps from the start
         P = struct('off', 0, 'v', v, 'good', ~isDim());
-        edges = {'', ''}; sides = [1 -1]; sideNames = {'+', '-'};
+        % edges{1} = the + side, edges{2} = the - side. The side that improved in
+        % the last sweep of this mirror and axis goes FIRST (the user, 22 Dec)
+        dKey = sprintf('%s_%s', which, ax); d0 = 1;
+        if isKey(sweepDir, dKey), d0 = sweepDir(dKey); end
+        edges = {'', ''}; sides = [d0 -d0]; sideNames = {'+', '-'};
+        if d0 < 0, fprintf('  %s %s (%s): the - side first (it improved last time)\n', ax, label, mName); end
         for kS = 1:2
-            sd = sides(kS);
+            sd = sides(kS); ie = 1 + (sd < 0);
             if stopped, break; end
             if off ~= 0                           % back to the start
-                if ~move(which, mAx, -off), edges{kS} = 'travel limit going back'; break; end
+                if ~move(which, mAx, -off), edges{ie} = 'travel limit going back'; break; end
                 r.moves = r.moves + 1; r.moved = r.moved + abs(off); off = 0;
             end
             best = abs(P(1).v); nW = 0;
             while ~stopped
                 % close to the tol boundaries (|value| <= fineZone x tol): smaller steps
                 if okv && isfinite(v) && abs(v) <= o.fineZone * tol, n = sd * o.sweepFine; else, n = sd * o.sweepStep; end
-                if abs(off + n) > o.sweepMax, edges{kS} = sprintf('%d steps from the start (sweepMax)', o.sweepMax); break; end
-                banner(sprintf('round %d, %s %s sweep, %s side: %s %+d (at %+d from the start)', iRound, ax, label, sideNames{kS}, mName, n, off));
-                if ~move(which, mAx, n), edges{kS} = sprintf('maxTravel (%d from the run''s start)', o.maxTravel); break; end
+                if abs(off + n) > o.sweepMax, edges{ie} = sprintf('%d steps from the start (sweepMax)', o.sweepMax); break; end
+                banner(sprintf('round %d, %s %s sweep, %s side: %s %+d (at %+d from the start)', iRound, ax, label, sideNames{ie}, mName, n, off));
+                if ~move(which, mAx, n), edges{ie} = sprintf('maxTravel (%d from the run''s start)', o.maxTravel); break; end
                 r.moves = r.moves + 1; r.moved = r.moved + abs(n); off = off + n;
                 [v, okv, msg] = valueFcn(); record(which, ax, [label ' sweep'], v, msg);
                 dimNow = okv && isDim();
                 P(end + 1) = struct('off', off, 'v', v, 'good', okv && ~dimNow && isfinite(v)); %#ok<AGROW>
                 if stopped, break; end
-                if ~okv, edges{kS} = ['bead lost: no peak twice (' strtrim(msg) ')']; break; end
-                if dimNow, edges{kS} = sprintf('too dim: bead peak below %g kcps', o.dimKcps); break; end
-                if peakNearEnd(ax), edges{kS} = sprintf('peak within %.1f um of a line end', o.edgeMargin); break; end
-                if abs(v) <= tol, inTol = true; edges{kS} = sprintf('within tol here (%+.3f): staying', v); break; end
+                if ~okv, edges{ie} = ['bead lost: no peak twice (' strtrim(msg) ')']; break; end
+                if dimNow, edges{ie} = sprintf('too dim: bead peak below %g kcps', o.dimKcps); break; end
+                if peakNearEnd(ax), edges{ie} = sprintf('peak within %.1f um of a line end', o.edgeMargin); break; end
+                if abs(v) <= tol, inTol = true; edges{ie} = sprintf('within tol here (%+.3f): staying', v); break; end
                 if abs(v) < best, best = abs(v); nW = 0;
                 else
                     nW = nW + 1;
-                    if nW >= o.sweepWorse, edges{kS} = sprintf('past the best: %d points in a row worse', o.sweepWorse); break; end
+                    if nW >= o.sweepWorse, edges{ie} = sprintf('past the best: %d points in a row worse', o.sweepWorse); break; end
                 end
             end
             if stopped, break; end
@@ -295,12 +301,12 @@ end
                 fprintf('  %s %s sweep (%s): within tol at %+d (%+.3f) - staying here\n', ax, label, mName, off, v);
                 break;
             end
-            fprintf('  %s %s sweep (%s), %s side: EDGE at %+d: %s\n', ax, label, mName, sideNames{kS}, off, edges{kS});
+            fprintf('  %s %s sweep (%s), %s side: EDGE at %+d: %s\n', ax, label, mName, sideNames{ie}, off, edges{ie});
             if kS == 1
-                a = askChoice(sprintf('%s %s sweep (%s): the + side ended at %+d steps.\nEDGE: %s\n\nNow the - side?', ...
-                    ax, label, mName, off, edges{kS}), {'Go - side', 'Skip - side', 'Stop'}, 'edge');
+                a = askChoice(sprintf('%s %s sweep (%s): the %s side ended at %+d steps.\nEDGE: %s\n\nNow the %s side?', ...
+                    ax, label, mName, sideNames{ie}, off, edges{ie}, sideNames{3 - ie}), {'Go other side', 'Skip other side', 'Stop'}, 'edge');
                 if strcmp(a, 'Stop'), stopped = true; break; end
-                if strcmp(a, 'Skip - side'), edges{2} = 'skipped (you)'; break; end
+                if strcmp(a, 'Skip other side'), edges{3 - ie} = 'skipped (you)'; break; end
             end
         end
         inSweep = false;
@@ -309,6 +315,7 @@ end
         end
         if inTol
             % a point within tol: stay there (the user, 22 Dec)
+            if off ~= 0, sweepDir(dKey) = sign(off); end
             r.reached = true;
             r.why = sprintf('sweep: within tol at %+d (%+.3f) - stayed there', off, v);
             fin(); return;
@@ -317,6 +324,7 @@ end
         if isempty(G), r.why = sprintf('no good point (edges: + %s, - %s)', edges{1}, edges{2}); fin(); return; end
         [~, ib] = min(abs([G.v]));
         bOff = G(ib).off; bV = G(ib).v;
+        if bOff ~= 0, sweepDir(dKey) = sign(bOff); end
         a = askChoice(sprintf(['%s %s sweep (%s):\nedges: + side: %s\n- side: %s\n\nBEST point: %+d steps from the start, ' ...
             'value %+.3f (aim 0 +- %.3f).\nNow at %+d. Go there (back to the start, then to the best)?'], ...
             ax, label, mName, edges{1}, edges{2}, bOff, bV, tol, off), {'Go to best', 'Stay here', 'Stop'}, 'best');

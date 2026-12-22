@@ -135,6 +135,14 @@ check(~res11.stopped && ~isempty(sw) && stay > 0 && abs(1.5 * L(1)) <= 0.1 && ab
     res11.stopReason, numel(sw), stay, 1.5 * L(1), S(1), eg));
 check(~isempty(dc) && mean(abs(dc) == 4 | abs(dc) == 1) >= 0.6 && any(abs(dc) == 1), ...
     sprintf('sweep steps of 4 (1 near tol): %d of %d (the others: back to the start between the sides) %s', sum(abs(dc) == 4 | abs(dc) == 1), numel(dc), mat2str(unique(dc))));
+% crossed 0 with a big step, not within tol: back in small steps until within tol
+resetMirrors();
+o14 = o11; o14.sweepStep = 60; o14.sweepFine = 60; o14.crossStep = 3; o14.crossMax = 25; o14.symTol = 0.015; o14.tol = 0.015; o14.sweepMax = 900; o14.maxRounds = 1; o14.axisPasses = 1;
+res14 = alignGreenTwoZ(o14);
+hb = res14.history(contains({res14.history.step}, 'back over 0'));
+s14 = res14.steps(contains({res14.steps.why}, 'stayed there'));
+check(~isempty(hb) && ~isempty(s14), sprintf('crossed 0: %d small steps back, %d parts stayed within tol (%s)', numel(hb), numel(s14), res14.stopReason));
+
 % you: skip the - side, stay where it is
 resetMirrors();
 o12 = o11; o12.tol = 1e-4; o12.symTol = 1e-4; o12.askMoves = true; o12.askFcn = @sweepAnswers; o12.maxRounds = 1; o12.axisPasses = 1; nAsk = 0; asked = {};

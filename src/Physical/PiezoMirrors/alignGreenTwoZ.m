@@ -66,7 +66,8 @@ function res = alignGreenTwoZ(opts)
 %   steps: OK moves them, or type your own signed number, 0 = done with this
 %   part, Cancel = STOP; and before each part: Go / Skip / Stop), askFcn [] (tests),
 %   mode 'sweep' (default; see sweep() for the EDGES): sweepStep 50, sweepMax 2000,
-%   sweepFine 20 (the step when |value| <= fineZone (3) x tol; also the steps CLOSER
+%   crossStep 20, crossMax 5 (a sweep crossed 0 without a point within tol: back
+%   in steps of 20, at most 5, until within tol), sweepFine 20 (the step when |value| <= fineZone (3) x tol; also the steps CLOSER
 %   after the move to the best point: at most fineMax 30, the other way after fineWorse 6 worse), sweepWorse 10, edgeMargin 0.5 um, bestRetries 8 (not within tol at the best
 %   point: to the start and to it again, up to 8 times); mode 'estimate' = test steps + estimate (steer()),
 %   dimKcps 100 (stop a part when the bead peak, above background, is below
@@ -84,7 +85,7 @@ o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.01, 'matc
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'focusFirst', false, 'xzHalf', 3.0, 'xzPoints', 25, 'zHalf', 3.0, 'maxShift', 1.5, 'lineHalf', 3.0, ...
     'linePoints', 121, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symProbeSteps', 10, 'symStay', false, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
-    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepFine', 20, 'fineZone', 3, 'fineMax', 30, 'fineWorse', 6, 'sweepMax', 2000, 'sweepWorse', 10, 'bestRetries', 8, 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
+    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepFine', 20, 'crossStep', 20, 'crossMax', 5, 'fineZone', 3, 'fineMax', 30, 'fineWorse', 6, 'sweepMax', 2000, 'sweepWorse', 10, 'bestRetries', 8, 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
 fn = fieldnames(opts);
 for k = 1:numel(fn)
@@ -291,6 +292,16 @@ end
                 if dimNow, edges{ie} = sprintf('too dim: bead peak below %g kcps', o.dimKcps); break; end
                 if peakNearEnd(ax), edges{ie} = sprintf('peak within %.1f um of a line end', o.edgeMargin); break; end
                 if abs(v) <= tol, inTol = true; edges{ie} = sprintf('within tol here (%+.3f): staying', v); break; end
+                vPrev = P(end - 1).v;
+                if P(end - 1).good && vPrev ~= 0 && sign(v) ~= sign(vPrev)
+                    % crossed 0 between the last two points but not within tol:
+                    % back in small steps (crossStep 20) until within tol (the user, 22 Dec)
+                    vFar = v;
+                    if crossBack(sd, vPrev), inTol = true; edges{ie} = sprintf('crossed 0, back in steps of %d: within tol (%+.3f): staying', o.crossStep, v); end
+                    if inTol || stopped, break; end
+                    edges{ie} = sprintf('crossed 0 (%+.3f -> %+.3f), back in steps of %d: none within tol', vPrev, vFar, o.crossStep);
+                    break;
+                end
                 if abs(v) < best, best = abs(v); nW = 0;
                 else
                     nW = nW + 1;
@@ -358,6 +369,27 @@ end
             ifelse(nTry > 0, sprintf(' after %d more tries', nTry), ''), edges{1}, edges{2});
         fin();
 
+        function ok = crossBack(dir, vBefore)
+            % crossed 0 going `dir` (from vBefore to v), not within tol: back in
+            % steps of crossStep (20), at most crossMax (5), until within tol;
+            % stops if it goes over 0 again (the user, 22 Dec)
+            ok = false; vFar0 = v;
+            fprintf('  %s %s (%s): crossed 0 (%+.3f -> %+.3f) - back in steps of %d\n', ax, label, mName, vBefore, vFar0, o.crossStep);
+            for kB = 1:o.crossMax
+                nb = -dir * o.crossStep;
+                banner(sprintf('round %d, %s %s: crossed 0 - back %s %+d (value %+.3f)', iRound, ax, label, mName, nb, v));
+                if ~move(which, mAx, nb), break; end
+                r.moves = r.moves + 1; r.moved = r.moved + abs(nb); off = off + nb;
+                [v, okv, msg] = valueFcn(); record(which, ax, [label ' back over 0'], v, msg);
+                dimB = okv && isDim();
+                P(end + 1) = struct('off', off, 'v', v, 'good', okv && ~dimB && isfinite(v));
+                if stopped || ~okv, break; end
+                if abs(v) <= tol, ok = true; break; end
+                if sign(v) ~= sign(vFar0), break; end              % over 0 again
+            end
+            fprintf('  %s %s (%s): back over 0: %+.3f%s\n', ax, label, mName, v, ifelse(ok, ' - within tol', ' - none within tol'));
+        end
+
         function fineWalk()
             % at the best point but not within tol: CLOSER in steps of sweepFine
             % (20), the way the sweep's slope there says (|value| down); worse
@@ -374,8 +406,13 @@ end
                 banner(sprintf('round %d, %s %s: closer - %s %+d (value %+.3f, aim 0 +- %.3f)', iRound, ax, label, mName, n, v, tol));
                 if ~move(which, mAx, n), break; end
                 r.moves = r.moves + 1; r.moved = r.moved + abs(n); off = off + n;
+                vPrevW = v;
                 [v, okv, msg] = valueFcn(); record(which, ax, [label ' closer'], v, msg);
                 if ~okv || abs(v) <= tol, break; end
+                if vPrevW ~= 0 && sign(v) ~= sign(vPrevW)
+                    crossBack(d, vPrevW);                      % over 0, not within tol: back in small steps
+                    break;
+                end
                 if abs(v) < bestA, bestA = abs(v); nW = 0;
                 else
                     nW = nW + 1;

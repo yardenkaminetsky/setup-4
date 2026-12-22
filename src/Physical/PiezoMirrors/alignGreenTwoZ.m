@@ -135,6 +135,7 @@ if isempty(o.autoSave), o.autoSave = false; end
 if isempty(o.centre) || numel(o.centre) ~= 2, error('alignGreenTwoZ:centre', 'Give centre = [x y] (um).'); end
 if isempty(o.z0), error('alignGreenTwoZ:z0', 'Give z0 (um): the bead''s focus.'); end
 c = double(o.centre(:)');
+lastTyped = [];                  % the number you typed last in the move box
 zs = o.z0 + [-1 1] * o.dz;
 
 % ---------------- state ----------------
@@ -452,6 +453,7 @@ end
     function n = askMove(ax, label, mName, what, n, v, tol)
         % before every move: OK = the suggested steps, or your own number;
         % 0 = done with this part; Cancel/empty = STOP. Tests: o.askFcn(info).
+        % The box starts with the number you typed last (the first time: the suggestion).
         if ~o.askMoves || stopped, return; end
         info = struct('axis', ax, 'step', label, 'mirror', mName, 'what', what, 'n', n, 'value', v, 'tol', tol);
         if ~isempty(o.askFcn)
@@ -460,12 +462,15 @@ end
             q = sprintf(['round %d, %s %s (%s): %s\nvalue now %+.3f (aim 0 +- %.3f)\n\n' ...
                 'Suggested: %+d steps. Steps to move (+ or -, 0 = done with this part, Cancel = STOP):'], ...
                 iRound, ax, label, mName, what, v, tol, n);
+            if isempty(lastTyped), def = sprintf('%d', n); else, def = sprintf('%d', lastTyped); end
             banner(sprintf('waiting for you: %s %s %s, suggested %+d', ax, label, what, n));
-            cAns = inputdlg(q, 'alignGreenTwoZ: move?', [1 70], {sprintf('%d', n)});
+            cAns = inputdlg(q, 'alignGreenTwoZ: move?', [1 70], {def});
             if isempty(cAns), a = NaN; else, a = str2double(cAns{1}); end
+            if isfinite(a), lastTyped = round(a); end
             while ~isempty(cAns) && ~isfinite(a)
-                cAns = inputdlg(['Not a number. ' q], 'alignGreenTwoZ: move?', [1 70], {sprintf('%d', n)});
+                cAns = inputdlg(['Not a number. ' q], 'alignGreenTwoZ: move?', [1 70], {def});
                 if isempty(cAns), a = NaN; else, a = str2double(cAns{1}); end
+                if isfinite(a), lastTyped = round(a); end
             end
         else
             return;

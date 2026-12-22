@@ -253,19 +253,19 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %     brightest z = new z0, an xy scan there; no questions)
 %   maxRounds 4, axisPasses 8, lineHalf 3.0 um, linePoints 121, pixelTime 0.015, fastScan false
 %   probeStep 500, probeSteps 3 (test steps; only worse = back), minStep 5, maxStep 500, gain 0.8, maxMoves 15
-%   mode 'sweep' (default): each part steps sweepStep 50 to the + side, a scan after
+%   mode 'sweep' (default): each part steps sweepStep 100 to the + side, a scan after
 %     each, until an EDGE; back to the start; the same to the - side; then to the
-%     best point (smallest |value|). EDGES: 10 points in a row worse than the best
+%     best point (smallest |value|). EDGES: 6 points in a row worse than the best
 %     (sweepWorse), bead peak below dimKcps 100, no peak twice, peak within 0.5 um
 %     of a line end (edgeMargin), 2000 steps from the start (sweepMax). Boxes: before
 %     each part, at the + edge (go - side / skip / stop), at the best (go / stay / stop).
-%     Near tol (|value| <= fineZone 3 x tol): steps of sweepFine 20 instead of 50.
+%     Steps: 100; |value| <= midZone 4 x tol: midStep 50; <= fineZone 2 x tol: sweepFine 20.
 %     The side that improved in the last sweep (same mirror, same axis) goes first.
 %     Kept between runs in dirFile (greenTwoZ_lastDirs.mat in piezoMirrorCalibration).
 %     A sweep point within tol: the sweep stops and stays there.
 %     maxOneMove 400: no move bigger than 400 steps in one go (bigger ones in pieces).
-%     Crossed 0 without a point within tol: back in steps of 50, of crossStep 20 when close
-%     (|value| <= fineZone 3 x tol), at most crossMax 5
+%     Crossed 0 without a point within tol: back in steps of 100 / 50 / 20 (as the
+%     sweep), at most crossMax 5
 %     until within tol (then stays).
 %     At the best point not within tol: closer in steps of 20 (the sweep's slope says
 %     which way; fineMax 30, fineWorse 6); still not: to the start and to it again

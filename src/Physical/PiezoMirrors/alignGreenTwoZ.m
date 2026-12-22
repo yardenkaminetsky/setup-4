@@ -66,13 +66,14 @@ function res = alignGreenTwoZ(opts)
 %   askMoves true (before EVERY mirror move a box shows the suggested
 %   steps: OK moves them, or type your own signed number, 0 = done with this
 %   part, Cancel = STOP; and before each part: Go / Skip / Stop), askFcn [] (tests),
-%   mode 'sweep' (default; see sweep() for the EDGES): sweepStep 50, sweepMax 2000,
+%   mode 'sweep' (default; see sweep() for the EDGES): sweepStep 100 (midStep 50 when
+%   |value| <= midZone 4 x tol, sweepFine 20 when <= fineZone 2 x tol), sweepMax 2000,
 %   dirFile 'C:\lab\piezoMirrorCalibration\greenTwoZ_lastDirs.mat' (the side that
 %   improved last, per mirror and axis, kept between runs; '' = not kept),
 %   maxOneMove 400 (no mirror move bigger than this in one go: bigger ones in pieces),
 %   crossStep 20, crossMax 5 (crossed 0 without a point within tol: back in steps of
-%   sweepStep 50, of 20 when |value| <= fineZone x tol, at most 5, until within tol), sweepFine 20 (the step when |value| <= fineZone (3) x tol; also the steps CLOSER
-%   after the move to the best point: at most fineMax 30, the other way after fineWorse 6 worse), sweepWorse 10, edgeMargin 0.5 um, bestRetries 8 (not within tol at the best
+%   100 / 50 / 20 as in the sweep, at most 5, until within tol), sweepFine 20 (also the steps CLOSER
+%   after the move to the best point: at most fineMax 30, the other way after fineWorse 6 worse), sweepWorse 6, edgeMargin 0.5 um, bestRetries 8 (not within tol at the best
 %   point: to the start and to it again, up to 8 times); mode 'estimate' = test steps + estimate (steer()),
 %   dimKcps 100 (stop a part when the bead peak, above background, is below
 %   100 kcps), dimFrac 0 (> 0: also stop below that fraction of the start), aimFrac 0.5, settle_s 0.2, live true, outDir
@@ -89,7 +90,7 @@ o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.01, 'symL
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'focusFirst', false, 'xzHalf', 3.0, 'xzPoints', 25, 'zHalf', 3.0, 'maxShift', 1.5, 'lineHalf', 3.0, ...
     'linePoints', 121, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symProbeSteps', 10, 'symStay', false, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
-    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepFine', 20, 'crossStep', 20, 'crossMax', 5, 'fineZone', 3, 'fineMax', 30, 'fineWorse', 6, 'sweepMax', 2000, 'sweepWorse', 10, 'bestRetries', 8, 'maxOneMove', 400, 'dirFile', 'C:\lab\piezoMirrorCalibration\greenTwoZ_lastDirs.mat', 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
+    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 100, 'midStep', 50, 'midZone', 4, 'sweepFine', 20, 'crossStep', 20, 'crossMax', 5, 'fineZone', 2, 'fineMax', 30, 'fineWorse', 6, 'sweepMax', 2000, 'sweepWorse', 6, 'bestRetries', 8, 'maxOneMove', 400, 'dirFile', 'C:\lab\piezoMirrorCalibration\greenTwoZ_lastDirs.mat', 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
 fn = fieldnames(opts);
 for k = 1:numel(fn)
@@ -261,7 +262,7 @@ end
         % SWEEP (the user, 22 Dec): steps of sweepStep (50) to the + side, a scan
         % after each, until an EDGE; back to the start; the same to the - side;
         % then to the scanned point with the smallest |value|.
-        % EDGES: past the best (|value| worse than that side's best sweepWorse (10)
+        % EDGES: past the best (|value| worse than that side's best sweepWorse (6)
         % points in a row), too dim (peak below dimKcps), bead lost (no peak
         % twice), peak within edgeMargin (0.5 um) of a line end, sweepMax (2000)
         % steps from the start (or maxTravel from the run's start).
@@ -293,7 +294,7 @@ end
             best = abs(P(1).v); nW = 0;
             while ~stopped
                 % close to the tol boundaries (|value| <= fineZone x tol): smaller steps
-                if okv && isfinite(v) && abs(v) <= o.fineZone * tol, n = sd * o.sweepFine; else, n = sd * o.sweepStep; end
+                n = sd * stepFor(v, okv, tol, o.sweepFine);       % 100; 50 within midZone x tol; 20 within fineZone x tol
                 if abs(off + n) > o.sweepMax, edges{ie} = sprintf('%d steps from the start (sweepMax)', o.sweepMax); break; end
                 banner(sprintf('round %d, %s %s sweep, %s side: %s %+d (at %+d from the start)', iRound, ax, label, sideNames{ie}, mName, n, off));
                 if ~move(which, mAx, n), edges{ie} = sprintf('maxTravel (%d from the run''s start)', o.maxTravel); break; end
@@ -391,7 +392,7 @@ end
             fprintf('  %s %s (%s): crossed 0 (%+.3f -> %+.3f) - back (steps of %d, %d when close)\n', ax, label, mName, vBefore, vFar0, o.sweepStep, o.crossStep);
             for kB = 1:o.crossMax
                 % far from 0: the normal sweep step; close (|value| <= fineZone x tol): crossStep (20)
-                if abs(v) <= o.fineZone * tol, nb = -dir * o.crossStep; else, nb = -dir * o.sweepStep; end
+                nb = -dir * stepFor(v, okv, tol, o.crossStep);
                 banner(sprintf('round %d, %s %s: crossed 0 - back %s %+d (value %+.3f)', iRound, ax, label, mName, nb, v));
                 if ~move(which, mAx, nb), break; end
                 r.moves = r.moves + 1; r.moved = r.moved + abs(nb); off = off + nb;
@@ -446,6 +447,17 @@ end
             steps(end + 1) = r;
             fprintf('  round %d pass %d %s %s (%s): %+.3f -> %+.3f, %d moves, %d steps: %s\n', iRound, iPass, ax, label, ...
                 mName, r.v0, r.v1, r.moves, r.moved, r.why);
+        end
+    end
+
+    function n = stepFor(v, okv, tol, nFine)
+        % the step size by how far the value is from 0 (the user, 22 Dec):
+        % sweepStep (100); |value| <= midZone (4) x tol: midStep (50);
+        % |value| <= fineZone (2) x tol: nFine (20)
+        n = o.sweepStep;
+        if okv && isfinite(v)
+            if abs(v) <= o.fineZone * tol, n = nFine;
+            elseif abs(v) <= o.midZone * tol, n = o.midStep; end
         end
     end
 

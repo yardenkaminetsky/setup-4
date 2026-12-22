@@ -121,7 +121,7 @@ check(isempty(err10) && res10.stopped && any(strcmp({res10.steps.why}, 'you: don
 % 1h. SWEEP mode: small steps to each side until an edge, then the best point
 resetMirrors();
 c0 = ctrl.getPosition(1:4);
-o11 = common; o11.mode = 'sweep'; o11.axes = 'x'; o11.sweepStep = 4; o11.sweepFine = 1; o11.sweepMax = 160; o11.sweepWorse = 10;   % (6 x 4 steps is inside the simulated noise) o11.maxRounds = 4;
+o11 = common; o11.mode = 'sweep'; o11.axes = 'x'; o11.sweepStep = 4; o11.midStep = 4; o11.sweepFine = 1; o11.sweepMax = 160; o11.sweepWorse = 10;   % (6 x 4 steps is inside the simulated noise) o11.maxRounds = 4;
 res11 = alignGreenTwoZ(o11);
 [L, S] = truth();
 sw = res11.steps(startsWith({res11.steps.why}, 'sweep:'));
@@ -137,7 +137,7 @@ check(~isempty(dc) && mean(abs(dc) == 4 | abs(dc) == 1) >= 0.6 && any(abs(dc) ==
     sprintf('sweep steps of 4 (1 near tol): %d of %d (the others: back to the start between the sides) %s', sum(abs(dc) == 4 | abs(dc) == 1), numel(dc), mat2str(unique(dc))));
 % crossed 0 with a big step, not within tol: back in small steps until within tol
 resetMirrors();
-o14 = o11; o14.sweepStep = 60; o14.sweepFine = 60; o14.crossStep = 3; o14.crossMax = 25; o14.symTol = 0.015; o14.tol = 0.015; o14.sweepMax = 900; o14.maxRounds = 1; o14.axisPasses = 1;
+o14 = o11; o14.sweepStep = 60; o14.midStep = 60; o14.sweepFine = 60; o14.crossStep = 3; o14.crossMax = 25; o14.symTol = 0.015; o14.tol = 0.015; o14.sweepMax = 900; o14.maxRounds = 1; o14.axisPasses = 1;
 res14 = alignGreenTwoZ(o14);
 hb = res14.history(contains({res14.history.step}, 'back over 0'));
 s14 = res14.steps(contains({res14.steps.why}, 'stayed there'));

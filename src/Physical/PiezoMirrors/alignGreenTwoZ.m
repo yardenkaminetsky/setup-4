@@ -13,11 +13,11 @@ function res = alignGreenTwoZ(opts)
 % bead found (or more than maxShift from centre): scanned again; still not:
 % the run stops. (xyFirst false: no xy scan, the lines start at centre.)
 % Per round, for x and then y (axes 'xy'):
-%   1. MATCH (green1): an x line at z0 - dz and one at z0 + dz. Each peak is
+%   2. MATCH (green1, after the symmetry): an x line at z0 - dz and one at z0 + dz. Each peak is
 %      found with an asymmetric Gaussian (a different width on each side, so
 %      a one-sided profile still gives its top). green1 moves until the +dz
 %      peak is above the -dz peak: |peak(+dz) - peak(-dz)| <= tol (0.05 um).
-%   2. SYMMETRY (green2): only x lines at z0 + dz. green2 moves until that
+%   1. SYMMETRY (green2, FIRST in each pass - the user, 22 Dec): only x lines at z0 + dz. green2 moves until that
 %      line is symmetric: |skew| <= symTol (0.05), skew = (wR - wL)/(wR + wL),
 %      wL / wR the fitted widths left / right of the peak (0 = symmetric).
 %   Steps 1-2 are repeated on x (passes) until a pass in which nothing
@@ -155,10 +155,10 @@ while iRound < o.maxRounds && ~stopped
         for iPass = 1:o.axisPasses
             if stopped, break; end
             movedPass = 0;
-            r = steer('match', ax, @() matchValue(ax), o.tol, 'match');           % 1. green1: peaks
+            r = steer('sym', ax, @() symValue(ax), o.symTol, 'symmetry');        % 1. green2: +dz symmetric
             movedPass = movedPass + r.moved;
             if stopped, break; end
-            r = steer('sym', ax, @() symValue(ax), o.symTol, 'symmetry');        % 2. green2: symmetric
+            r = steer('match', ax, @() matchValue(ax), o.tol, 'match');           % 2. green1: peaks
             movedPass = movedPass + r.moved;
             movedRound = movedRound + movedPass;
             if stopped, break; end
@@ -501,10 +501,17 @@ end
             tl = ifelse(pp == 1, o.tol, o.symTol);
             for a = 'xy'
                 k = find(sel & [hist.axis] == a);
-                if ~isempty(k), plot(h, [hist(k).n], [hist(k).value], 'o-', 'DisplayName', a); end
+                if isempty(k), continue; end
+                mAx = o.mirrorAxes(1 + (a == 'y'));
+                cnt = arrayfun(@(hh) hh.counter(mAx), hist(k));
+                plot(h, cnt, [hist(k).value], 'o-', 'DisplayName', sprintf('%s lines (mirror axis %d)', a, mAx));
+                plot(h, cnt(end), hist(k(end)).value, 'o', 'MarkerSize', 10, 'LineWidth', 2, ...
+                    'HandleVisibility', 'off');                % (the latest)
             end
-            yline(h, tl, 'k:'); yline(h, -tl, 'k:'); yline(h, 0, 'k-');
-            hold(h, 'off'); xlabel(h, 'scan #');
+            yline(h, tl, 'k:', 'HandleVisibility', 'off'); yline(h, -tl, 'k:', 'HandleVisibility', 'off');
+            yline(h, 0, 'k-', 'HandleVisibility', 'off');
+            hold(h, 'off');
+            xlabel(h, sprintf('%s counter [steps]', ifelse(pp == 1, o.matchMirror, o.symMirror)));
             if pp == 1, ylabel(h, 'peak(+dz) - peak(-dz) [\mum]'); title(h, sprintf('match (%s), tol %.3f um', o.matchMirror, tl));
             else, ylabel(h, 'skew at +dz'); title(h, sprintf('symmetry (%s), tol %.3f', o.symMirror, tl)); end
             if any(sel), legend(h, 'Location', 'best'); end

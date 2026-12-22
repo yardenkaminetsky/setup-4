@@ -229,6 +229,7 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 % First: an xy scan at z0 (xyHalf 1.5 um, 31 x 31) finds the bead; the lines start
 % there. No bead: scanned again, then the run stops (xyFirst false = skip it).
 % Per axis (x, then y), per round:
+%   (order: 2 first, then 1)
 %   1. green1: x lines at -dz and +dz; the peaks (asymmetric Gaussian fit)
 %      brought on top of each other: |peak(+dz) - peak(-dz)| <= tol.
 %   2. green2: x lines at +dz only; made symmetric: |skew| <= symTol,

@@ -67,7 +67,7 @@ function res = alignGreenTwoZ(opts)
 %   part, Cancel = STOP; and before each part: Go / Skip / Stop), askFcn [] (tests),
 %   mode 'sweep' (default; see sweep() for the EDGES): sweepStep 50, sweepMax 2000,
 %   sweepFine 20 (the step when |value| <= fineZone (3) x tol; also the steps CLOSER
-%   after the move to the best point: at most fineMax 30, the other way after fineWorse 6 worse), sweepWorse 6, edgeMargin 0.5 um, bestRetries 8 (not within tol at the best
+%   after the move to the best point: at most fineMax 30, the other way after fineWorse 6 worse), sweepWorse 10, edgeMargin 0.5 um, bestRetries 8 (not within tol at the best
 %   point: to the start and to it again, up to 8 times); mode 'estimate' = test steps + estimate (steer()),
 %   dimKcps 100 (stop a part when the bead peak, above background, is below
 %   100 kcps), dimFrac 0 (> 0: also stop below that fraction of the start), aimFrac 0.5, settle_s 0.2, live true, outDir
@@ -84,7 +84,7 @@ o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.01, 'matc
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'focusFirst', false, 'xzHalf', 3.0, 'xzPoints', 25, 'zHalf', 3.0, 'maxShift', 1.5, 'lineHalf', 3.0, ...
     'linePoints', 121, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symProbeSteps', 10, 'symStay', false, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
-    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepFine', 20, 'fineZone', 3, 'fineMax', 30, 'fineWorse', 6, 'sweepMax', 2000, 'sweepWorse', 6, 'bestRetries', 8, 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
+    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepFine', 20, 'fineZone', 3, 'fineMax', 30, 'fineWorse', 6, 'sweepMax', 2000, 'sweepWorse', 10, 'bestRetries', 8, 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
 fn = fieldnames(opts);
 for k = 1:numel(fn)
@@ -244,7 +244,7 @@ end
         % SWEEP (the user, 22 Dec): steps of sweepStep (50) to the + side, a scan
         % after each, until an EDGE; back to the start; the same to the - side;
         % then to the scanned point with the smallest |value|.
-        % EDGES: past the best (|value| worse than that side's best sweepWorse (6)
+        % EDGES: past the best (|value| worse than that side's best sweepWorse (10)
         % points in a row), too dim (peak below dimKcps), bead lost (no peak
         % twice), peak within edgeMargin (0.5 um) of a line end, sweepMax (2000)
         % steps from the start (or maxTravel from the run's start).

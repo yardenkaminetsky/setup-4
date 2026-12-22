@@ -121,7 +121,7 @@ check(isempty(err10) && res10.stopped && any(strcmp({res10.steps.why}, 'you: don
 % 1h. SWEEP mode: small steps to each side until an edge, then the best point
 resetMirrors();
 c0 = ctrl.getPosition(1:4);
-o11 = common; o11.mode = 'sweep'; o11.axes = 'x'; o11.sweepStep = 4; o11.sweepFine = 1; o11.sweepMax = 160; o11.maxRounds = 4;
+o11 = common; o11.mode = 'sweep'; o11.axes = 'x'; o11.sweepStep = 4; o11.sweepFine = 1; o11.sweepMax = 160; o11.sweepWorse = 10;   % (6 x 4 steps is inside the simulated noise) o11.maxRounds = 4;
 res11 = alignGreenTwoZ(o11);
 [L, S] = truth();
 sw = res11.steps(startsWith({res11.steps.why}, 'sweep:'));

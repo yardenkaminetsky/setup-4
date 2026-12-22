@@ -258,10 +258,10 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %     (sweepWorse), bead peak below dimKcps 100, no peak twice, peak within 0.5 um
 %     of a line end (edgeMargin), 2000 steps from the start (sweepMax). Boxes: before
 %     each part, at the + edge (go - side / skip / stop), at the best (go / stay / stop).
-%     Near tol (|value| <= fineZone 3 x tol): steps of sweepFine 10 instead of 50.
+%     Near tol (|value| <= fineZone 3 x tol): steps of sweepFine 20 instead of 50.
 %     A sweep point within tol: the sweep stops and stays there.
-%     At the best point not within tol: closer in steps of 10 (the sweep's slope says
-%     which way; fineMax 30, fineWorse 4); still not: to the start and to it again
+%     At the best point not within tol: closer in steps of 20 (the sweep's slope says
+%     which way; fineMax 30, fineWorse 6); still not: to the start and to it again
 %     (bestRetries 8), closer again.
 %   mode 'estimate': the older one - test steps, then the estimate to reach 0:
 %   symStep 200 (green2 steps), symProbeSteps 10 (green2 test steps), symStay false (true = once symmetric, green2 not checked again on that axis)

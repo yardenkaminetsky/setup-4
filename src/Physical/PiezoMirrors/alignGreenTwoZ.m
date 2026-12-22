@@ -7,7 +7,9 @@ function res = alignGreenTwoZ(opts)
 %   res = alignGreenTwoZ(struct('centre', [3324.93 734.28], 'z0', 4906.5, 'dz', 1.0, 'axes', 'x'));
 %
 % Put the stage on the gold bead (centre [x y], z0 = its focus), the green
-% laser on. FIRST an xy scan at z0 (xyHalf 1.5 um around centre, 31 x 31)
+% laser on. FIRST an xy scan at z0 (xyHalf 1.5 um around centre, 31 x 31),
+% then (focusFirst) an xz scan through the bead (z0 +- zHalf 3 um, 31 x 41):
+% its brightest z is the new z0, an xy scan there, lines at z0 -/+ dz. No questions.
 % finds the bead: its brightest spot (smoothed), refined by the centroid of
 % the light above half its height within 0.5 um; the lines start there. No
 % bead found (or more than maxShift from centre): scanned again; still not:
@@ -77,7 +79,7 @@ function res = alignGreenTwoZ(opts)
 
 if nargin < 1 || isempty(opts), opts = struct(); end
 o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matchMirror', 'green1', ...
-    'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'maxShift', 1.5, 'lineHalf', 3.0, ...
+    'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'focusFirst', true, 'zHalf', 3.0, 'zPoints', 41, 'maxShift', 1.5, 'lineHalf', 3.0, ...
     'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symProbeSteps', 10, 'symStay', false, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
     'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepMax', 2000, 'sweepWorse', 10, 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
@@ -148,7 +150,7 @@ amp0 = containers.Map();       % the bead's height at the start, per line kind
 hist = struct('n', {}, 'round', {}, 'axis', {}, 'step', {}, 'mirror', {}, 'counter', {}, 'value', {}, 'note', {});
 steps = struct('round', {}, 'pass', {}, 'axis', {}, 'step', {}, 'mirror', {}, 'v0', {}, 'v1', {}, 'moves', {}, 'moved', {}, ...
     'reached', {}, 'why', {});
-inSweep = false;
+inSweep = false; xzScan = [];
 nScans = 0; last = struct('x', [], 'y', []); beadXY = [NaN NaN];
 V = makeWindow();
 banner(sprintf('Start: bead (%.3f, %.3f), z0 %.3f, dz %.2f um; %s %s, %s %s', c, o.z0, o.dz, ...
@@ -157,7 +159,15 @@ fprintf('alignGreenTwoZ: start counters %s %s, %s %s (to go back: PiezoMirrors.g
     o.matchMirror, mat2str(start.match), o.symMirror, mat2str(start.sym), o.matchMirror, mat2str(start.match));
 
 % ---------------- the xy scan: where is the bead ----------------
-if o.xyFirst, findBead(); end
+if o.xyFirst
+    findBead(o.centre);
+    % then an xz scan through the bead: the brightest z is the new z0, an xy
+    % scan there, and -dz / +dz around it (the user, 22 Dec: no questions here)
+    if o.focusFirst && ~stopped
+        findFocus();
+        if ~stopped, findBead(c); end
+    end
+end
 
 % ---------------- the rounds ----------------
 stopReason = sprintf('maxRounds (%d) reached', o.maxRounds);
@@ -212,7 +222,7 @@ end
 endPos = struct('match', mir.match.getPosition(), 'sym', mir.sym.getPosition());
 txt = summaryLines();
 res = struct('ok', aligned, 'stopped', stopped, 'stopReason', stopReason, 'rounds', iRound, 'steps', steps, ...
-    'history', hist, 'bead', beadXY, 'centre', c, 'z', zs, 'start', start, 'end', endPos, 'summary', {txt}, 'opts', o, 'outDir', '');
+    'history', hist, 'bead', beadXY, 'xz', xzScan, 'centre', c, 'z', zs, 'start', start, 'end', endPos, 'summary', {txt}, 'opts', o, 'outDir', '');
 fprintf('alignGreenTwoZ: %s\n%s\n', stopReason, strjoin(txt, newline));
 if o.live && isgraphics(V.fig)
     set(V.banner, 'BackgroundColor', ifelse(aligned, [0.85 1 0.85], [1 0.88 0.75]));
@@ -545,34 +555,77 @@ end
         end
     end
 
-    function findBead()
-        % an xy scan at z0 around centre; the bead's middle -> c
+    function findFocus()
+        % xz scan through the bead (x: xyHalf, z: z0 +- zHalf); the brightest z
+        % (each z row's brightest x, smoothed, parabola through the top 3) -> z0
+        oo = struct('kind', 'xz', 'dir', 'x', 'half', [o.xyHalf o.zHalf], 'n', [o.xyPoints o.zPoints], ...
+            'pixelTime', o.pixelTime, 'fastScan', o.fastScan, 'autoSave', o.autoSave);
+        banner(sprintf('xz scan through the bead (%.3f, %.3f), z %.3f +- %.1f: the brightest z', c, o.z0, o.zHalf));
+        nScans = nScans + 1;
+        try
+            if ~isempty(o.scanFcn), S = o.scanFcn(c, o.z0, oo); else, S = labScan(c, o.z0, oo); end
+        catch e
+            warning('alignGreenTwoZ:scan', 'xz scan failed: %s - z0 stays %.3f', e.message, o.z0);
+            return;
+        end
+        img = double(S.img); xv = double(S.x(:)'); zv = double(S.z(:)');
+        if isequal(size(img), [numel(xv) numel(zv)]) && numel(xv) ~= numel(zv), img = img'; end   % (rows must be z)
+        if ~isequal(size(img), [numel(zv) numel(xv)]) || all(img(:) == img(1))
+            fprintf('  xz scan: empty - z0 stays %.3f\n', o.z0); return;
+        end
+        prof = max(conv2(img, ones(1, 3) / 3, 'same'), [], 2)';      % brightest x per z
+        prof = conv(prof, ones(1, 3) / 3, 'same');
+        [~, k] = max(prof(2:end - 1)); k = k + 1;
+        zb = zv(k);
+        d = prof(k - 1) - 2 * prof(k) + prof(k + 1);
+        if d < 0, zb = zv(k) + 0.5 * (prof(k - 1) - prof(k + 1)) / d * (zv(2) - zv(1)); end
+        atEdge = k <= 2 || k >= numel(zv) - 1;
+        zOld = o.z0;
+        o.z0 = zb; zs = o.z0 + [-1 1] * o.dz;
+        xzScan = struct('img', img, 'x', xv, 'z', zv, 'zBest', zb, 'zOld', zOld);
+        showXZ(xzScan);
+        fprintf('alignGreenTwoZ: xz scan: brightest z %.3f (was %.3f, %+.3f)%s; lines at %.3f and %.3f\n', zb, zOld, zb - zOld, ...
+            ifelse(atEdge, ' - AT THE EDGE of the z range, maybe not the real focus: give a bigger zHalf', ''), zs);
+    end
+
+    function showXZ(X)
+        if ~o.live || ~isgraphics(V.fig), return; end
+        h = V.ax.x; clearAx(h);
+        imagesc(h, X.x, X.z, X.img); axis(h, 'xy'); colormap(h, parula); hold(h, 'on');
+        yline(h, X.zBest, 'r-', 'LineWidth', 1.5); yline(h, X.zBest - o.dz, 'w--'); yline(h, X.zBest + o.dz, 'w--');
+        hold(h, 'off'); xlabel(h, 'x [\mum]'); ylabel(h, 'z [\mum]');
+        title(h, sprintf('xz: brightest z %.3f (red), -dz / +dz (white)', X.zBest), 'FontSize', 9);
+        drawnow;
+    end
+
+    function findBead(cen)
+        % an xy scan at z0 around cen; the bead's middle -> c
         oo = struct('kind', 'xy', 'dir', '', 'half', o.xyHalf, 'n', o.xyPoints, ...
             'pixelTime', o.pixelTime, 'fastScan', o.fastScan, 'autoSave', o.autoSave);
         for attempt = 1:2
             if stopped, return; end
-            banner(sprintf('xy scan at z0 %.3f around (%.3f, %.3f): where is the bead? (try %d)', o.z0, o.centre, attempt));
+            banner(sprintf('xy scan at z0 %.3f around (%.3f, %.3f): where is the bead? (try %d)', o.z0, cen, attempt));
             nScans = nScans + 1;
             try
-                if ~isempty(o.scanFcn), S = o.scanFcn(o.centre, o.z0, oo); else, S = labScan(o.centre, o.z0, oo); end
+                if ~isempty(o.scanFcn), S = o.scanFcn(cen, o.z0, oo); else, S = labScan(cen, o.z0, oo); end
             catch e
                 S = struct('img', zeros(o.xyPoints), 'x', [], 'y', []);
                 warning('alignGreenTwoZ:scan', 'xy scan failed: %s', e.message);
             end
             n = o.xyPoints;
-            if ~isfield(S, 'x') || numel(S.x) ~= n, S.x = o.centre(1) + linspace(-o.xyHalf, o.xyHalf, n); end
-            if ~isfield(S, 'y') || numel(S.y) ~= n, S.y = o.centre(2) + linspace(-o.xyHalf, o.xyHalf, n); end
+            if ~isfield(S, 'x') || numel(S.x) ~= n, S.x = cen(1) + linspace(-o.xyHalf, o.xyHalf, n); end
+            if ~isfield(S, 'y') || numel(S.y) ~= n, S.y = cen(2) + linspace(-o.xyHalf, o.xyHalf, n); end
             B = beadSpot(double(S.img), double(S.x(:)'), double(S.y(:)'));
-            if B.ok && hypot(B.x - o.centre(1), B.y - o.centre(2)) > o.maxShift
+            if B.ok && hypot(B.x - cen(1), B.y - cen(2)) > o.maxShift
                 B.ok = false; B.msg = sprintf('found %.2f um from centre (more than maxShift %.1f)', ...
-                    hypot(B.x - o.centre(1), B.y - o.centre(2)), o.maxShift);
+                    hypot(B.x - cen(1), B.y - cen(2)), o.maxShift);
             end
             showXY(S, B);
             if B.ok
                 c = [B.x B.y];
                 beadXY = c;
                 fprintf('alignGreenTwoZ: the bead at (%.3f, %.3f) (xy scan at z0; %+.3f, %+.3f from centre)\n', ...
-                    c, c - o.centre);
+                    c, c - cen);
                 return;
             end
             fprintf('  xy scan: no bead (%s)\n', B.msg);
@@ -677,6 +730,20 @@ end
     function S = labScan(cc, z, oo)
         sp = StageScanParams();
         hw = oo.half;
+        if strcmp(oo.kind, 'xz')
+            sp.from = [cc(1) - hw(1), cc(2), z - hw(2)]; sp.to = [cc(1) + hw(1), cc(2), z + hw(2)];
+            sp.numPoints = [oo.n(1) 1 oo.n(2)]; sp.isFixed = [false true false];
+            sp.fixedPos = [cc(1) cc(2) z];
+            sp.pixelTime = oo.pixelTime; sp.continuous = false; sp.fastScan = oo.fastScan;
+            sp.autoSave = oo.autoSave; sp.isMWContrastScan = false;
+            if ~isequal(scanner.mStageName, stageName), scanner.switchTo(stageName); end
+            scanner.startScan(sp);
+            img = scanner.mScan;
+            xv = sp.getFirstScanAxisVector(); zv = sp.getSecondScanAxisVector();
+            if isempty(img) || ~isnumeric(img), img = zeros(numel(zv), numel(xv)); end
+            S = struct('img', double(img(:, :, 1)), 'x', double(xv(:))', 'z', double(zv(:))');
+            return;
+        end
         if strcmp(oo.kind, 'xy')
             sp.from = [cc(1) - hw, cc(2) - hw, z]; sp.to = [cc(1) + hw, cc(2) + hw, z];
             sp.numPoints = [oo.n oo.n 1]; sp.isFixed = [false false true];

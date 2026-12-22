@@ -46,6 +46,13 @@ check(any(strcmp({res.steps.step}, 'match')) && all(strcmp({res.steps(strcmp({re
 check(isfield(res, 'bead') && norm(res.bead - bead(1:2)) <= 0.05, sprintf('xy scan: bead found at %s (true %s)', ...
     mat2str(res.bead, 6), mat2str(bead(1:2), 6)));
 
+% 1i. the xz scan: z0 0.8 um off -> the brightest z is the bead's focus
+o13 = common; o13.z0 = bead(3) + 0.8; o13.axes = 'x'; o13.maxRounds = 1; o13.axisPasses = 1;
+res13 = alignGreenTwoZ(o13);
+check(~isempty(res13.xz) && abs(mean(res13.z) - bead(3)) <= 0.1 && abs(diff(res13.z) - 3) < 1e-9, ...
+    sprintf('xz scan: brightest z %.3f (true %.3f, started at %.3f); lines at %s', ifelse(isempty(res13.xz), NaN, res13.xz.zBest), ...
+    bead(3), o13.z0, mat2str(res13.z, 7)));
+
 % 1b. round 1: all x steps come before any y step
 s1 = res.steps([res.steps.round] == 1);
 ix = find([s1.axis] == 'x'); iy = find([s1.axis] == 'y');
@@ -173,6 +180,14 @@ ok = nFail == 0;
 % ====================================================================
     function S = fakeScan(c, z, oo)
         upd();
+        if strcmp(oo.kind, 'xz')
+            g1 = G([1 2]); g2 = G([3 4]);
+            bx = bead(1) + M.p1 * g1(1) + M.p2 * g2(1);
+            xv = c(1) + linspace(-oo.half(1), oo.half(1), oo.n(1)); zv = z + linspace(-oo.half(2), oo.half(2), oo.n(2));
+            [XX, ZZ] = meshgrid(xv, zv);
+            img = 5 + 60 * exp(-(XX - bx).^2 / (2 * 0.3^2) - (ZZ - bead(3)).^2 / (2 * 0.8^2)) + randn(size(XX)) * 0.8;
+            S = struct('img', img, 'x', xv, 'z', zv); return;
+        end
         if strcmp(oo.kind, 'xy')
             g1 = G([1 2]); g2 = G([3 4]);
             bp = bead(1:2) + M.p1 * g1 + M.p2 * g2;

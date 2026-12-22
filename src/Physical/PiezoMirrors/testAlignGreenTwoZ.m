@@ -92,6 +92,25 @@ check(res9.stopped && nAsk == 4 && c9(1) - c0(1) == 25 && isequal(c9(2:4), c0(2:
     sprintf('you decide: asked %d times (%s), green1 x moved %+d (want +25), green2 still: %s -> %s, %s', ...
     nAsk, strjoin(asked, ', '), c9(1) - c0(1), mat2str(c0), mat2str(c9), res9.stopReason));
 
+% 1g. the real boxes (inputdlg/questdlg replaced by stand-ins): Go, Go, +25, Cancel
+resetMirrors();
+c0 = ctrl.getPosition(1:4);
+dlgDir = fullfile(tempdir, 'alignGreenTwoZ_dialogs'); if ~exist(dlgDir, 'dir'), mkdir(dlgDir); end
+fid = fopen(fullfile(dlgDir, 'questdlg.m'), 'w'); fprintf(fid, 'function a = questdlg(varargin)\na = ''Go'';\nend\n'); fclose(fid);
+fid = fopen(fullfile(dlgDir, 'inputdlg.m'), 'w');
+fprintf(fid, 'function c = inputdlg(varargin)\npersistent k\nif isempty(k), k = 0; end\nk = k + 1;\nif k == 1, c = {''25''}; else, c = {}; k = []; end\nend\n'); fclose(fid);
+addpath(dlgDir); rehash;
+o10 = common; o10.axes = 'x'; o10.askMoves = true; o10.live = true; o10.xyFirst = false;
+try
+    res10 = alignGreenTwoZ(o10); err10 = '';
+catch e
+    res10 = struct('stopped', false, 'stopReason', ''); err10 = e.message;
+end
+rmpath(dlgDir); clear inputdlg questdlg; close all;
+c10 = ctrl.getPosition(1:4);
+check(isempty(err10) && res10.stopped && c10(3) - c0(3) == 25 && isequal(c10([1 2 4]), c0([1 2 4])), ...
+    sprintf('real boxes: green2 x moved %+d (want +25), then Cancel = STOP: %s%s', c10(3) - c0(3), res10.stopReason, err10));
+
 resetMirrors();
 c0 = ctrl.getPosition(1:4);
 o2 = common; o2.axes = 'x';
@@ -179,9 +198,9 @@ ok = nFail == 0;
 
     function upd()
         cur = ctrl.getPosition(1:4);
-        dd = cur - lastC;
-        dd(dd < 0) = dd(dd < 0) * M.minus;
-        G = G + dd; lastC = cur;
+        dG = cur - lastC;
+        dG(dG < 0) = dG(dG < 0) * M.minus;
+        G = G + dG; lastC = cur;
     end
 
     function [L, S] = truth()

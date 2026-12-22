@@ -459,11 +459,11 @@ end
                 'Suggested: %+d steps. Steps to move (+ or -, 0 = done with this part, Cancel = STOP):'], ...
                 iRound, ax, label, mName, what, v, tol, n);
             banner(sprintf('waiting for you: %s %s %s, suggested %+d', ax, label, what, n));
-            c = inputdlg(q, 'alignGreenTwoZ: move?', [1 70], {sprintf('%d', n)});
-            if isempty(c), a = NaN; else, a = str2double(c{1}); end
-            while ~isempty(c) && ~isfinite(a)
-                c = inputdlg(['Not a number. ' q], 'alignGreenTwoZ: move?', [1 70], {sprintf('%d', n)});
-                if isempty(c), a = NaN; else, a = str2double(c{1}); end
+            cAns = inputdlg(q, 'alignGreenTwoZ: move?', [1 70], {sprintf('%d', n)});
+            if isempty(cAns), a = NaN; else, a = str2double(cAns{1}); end
+            while ~isempty(cAns) && ~isfinite(a)
+                cAns = inputdlg(['Not a number. ' q], 'alignGreenTwoZ: move?', [1 70], {sprintf('%d', n)});
+                if isempty(cAns), a = NaN; else, a = str2double(cAns{1}); end
             end
         else
             return;

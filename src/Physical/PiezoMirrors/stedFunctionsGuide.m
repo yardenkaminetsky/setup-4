@@ -223,6 +223,30 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   exposurePeak 0.5, nAvg 3, settle_s 0.5 (after switching the lasers)
 %   outDir 'C:\lab\piezoMirrorCalibration'
 
+%% ======================= F. GREEN ON A GOLD BEAD, TWO HEIGHTS (scans) =======================
+
+%% alignGreenTwoZ - lines at z0 - dz and z0 + dz on a gold bead
+% Per axis (x, then y), per round:
+%   1. green1: x lines at -dz and +dz; the peaks (asymmetric Gaussian fit)
+%      brought on top of each other: |peak(+dz) - peak(-dz)| <= tol.
+%   2. green2: x lines at +dz only; made symmetric: |skew| <= symTol,
+%      skew = (right width - left width) / (sum) of the fit.
+% Rounds repeat until one starts within tol everywhere and nothing moves.
+% Closed loop: a probe move measures the change per step, then moves of 80%
+% of the predicted way, a scan after each. STOP button / closing the window = stop.
+%   % res = alignGreenTwoZ(struct('centre', [3324.93 734.28], 'z0', 4906.5));
+%   % res = alignGreenTwoZ(struct('centre', [3324.93 734.28], 'z0', 4906.5, 'dz', 1.0, 'axes', 'x'));
+% Options:
+%   centre [x y], z0      the bead (default: the stage's position)
+%   dz 1.5                um above and below z0
+%   tol 0.05              um, peak match;  symTol 0.05  skew at +dz
+%   aimFrac 0.5           once moving, aim inside 50% of the tol
+%   matchMirror 'green1', symMirror 'green2', mirrorAxes [1 2], axes 'xy'
+%   maxRounds 4, lineHalf 2.0 um, linePoints 41, pixelTime 0.015, fastScan true
+%   probeStep 50, maxProbe 400, minStep 5, maxStep 200, gain 0.8, maxMoves 15
+%   maxTravel 1500 (steps from the start, per mirror axis), dimFrac 0.3
+%   outDir 'C:\lab\piezoMirrorCalibration' (saves greenTwoZAlign_<time>)
+
 %% ======================= TYPICAL ORDER =======================
 % 1. alignStedBeam             - beam through the iris (camera)
 % 2. alignStedTilt or alignStedTail  - bead straight in xz / yz (scans)

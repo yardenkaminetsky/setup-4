@@ -1,0 +1,122 @@
+function ok = testAlignGreenTwoZ(seed)
+% testAlignGreenTwoZ - alignGreenTwoZ offline: dummy green mirrors (no
+% hardware) and a simulated gold bead. Per axis, the line's peak moves with
+% z by the lean (green1 changes it most), and the +dz line is one-sided by
+% the skew (green2 changes it most); both mirrors change both a little.
+%
+%   ok = testAlignGreenTwoZ();     % seed 7
+%
+% Run with figures hidden: set(groot, 'DefaultFigureVisible', 'off').
+
+if nargin < 1 || isempty(seed), seed = 7; end
+rng(seed);
+nPass = 0; nFail = 0;
+PiezoMirrors.close();
+cleanup = onCleanup(@() PiezoMirrors.close()); %#ok<NASGU>
+cfg.positionFile = '';
+cfg.controllers = {struct('nickname', 'green', 'serial', 'simGreen', 'dummy', true, 'stepRate', 5000)};
+cfg.mirrors = { ...
+    struct('name', 'green1', 'group', 'green', 'controller', 'green', 'channels', [1 2], 'maxSingleMove', 2000), ...
+    struct('name', 'green2', 'group', 'green', 'controller', 'green', 'channels', [3 4], 'maxSingleMove', 2000)};
+PiezoMirrors.init(cfg);
+ctrl = PiezoMirrors.get('green1').controller;
+G = [0 0 0 0]; lastC = ctrl.getPosition(1:4);
+
+bead = [3324.9 734.3 4906.5];
+M = struct('L0', [0.10 -0.08], 'k11', [1.0e-3 -0.9e-3], 'k12', [2e-4 -2e-4], ...
+    'S0', [0.20 -0.15], 'k21', [1e-4 1e-4], 'k22', [-1.0e-3 0.8e-3], 'p1', 1e-3, 'p2', 5e-4, 'minus', 0.8);
+c0 = ctrl.getPosition(1:4);
+common = struct('centre', bead(1:2) + [0.1 -0.1], 'z0', bead(3), 'scanFcn', @fakeScan, 'settle_s', 0, ...
+    'outDir', '', 'live', false);
+
+% 1. both axes: aligned, the true peaks matched and +dz symmetric
+res = alignGreenTwoZ(common);
+[L, S] = truth();
+check(res.ok && contains(res.stopReason, 'aligned'), sprintf('aligned: %s (rounds %d)', res.stopReason, res.rounds));
+check(all(abs(2 * 1.5 * L) <= 0.07), sprintf('true peak difference x %+.3f, y %+.3f um', 3 * L));
+check(all(abs(S) <= 0.07), sprintf('true skew at +dz x %+.3f, y %+.3f', S));
+c1 = ctrl.getPosition(1:4);
+check(all(c1 ~= c0), sprintf('both green mirrors, both axes moved: %s -> %s', mat2str(c0), mat2str(c1)));
+check(any(strcmp({res.steps.step}, 'match')) && all(strcmp({res.steps(strcmp({res.steps.step}, 'match')).mirror}, 'green1')) ...
+    && all(strcmp({res.steps(strcmp({res.steps.step}, 'symmetry')).mirror}, 'green2')), ...
+    'match by green1, symmetry by green2');
+
+% 2. x only: the y channels do not move
+resetMirrors();
+c0 = ctrl.getPosition(1:4);
+o2 = common; o2.axes = 'x';
+res2 = alignGreenTwoZ(o2);
+c2 = ctrl.getPosition(1:4);
+check(isequal(c2([2 4]), c0([2 4])) && all(c2([1 3]) ~= c0([1 3])), sprintf('axes x: only the x channels moved %s -> %s (%s)', ...
+    mat2str(c0), mat2str(c2), res2.stopReason));
+
+% 3. already aligned: nothing moves
+c0 = ctrl.getPosition(1:4);
+o3 = common; o3.axes = 'x';
+res3 = alignGreenTwoZ(o3);
+check(res3.ok && res3.rounds == 1 && isequal(ctrl.getPosition(1:4), c0), sprintf('already aligned: round 1, nothing moved (%s)', res3.stopReason));
+
+% 4. a STED mirror is refused
+try
+    o4 = common; o4.matchMirror = 'sted2'; alignGreenTwoZ(o4); check(false, 'sted2 refused');
+catch e
+    check(strcmp(e.identifier, 'alignGreenTwoZ:opts'), ['sted2 refused: ' e.message]);
+end
+
+% 5. the window and saving work
+tmp = tempname; mkdir(tmp);
+resetMirrors();
+o5 = common; o5.live = true; o5.outDir = tmp; o5.axes = 'y';
+res5 = alignGreenTwoZ(o5);
+d = dir(fullfile(tmp, 'greenTwoZAlign_*'));
+have = {};
+if ~isempty(d), fl = dir(fullfile(tmp, d(1).name)); have = {fl.name}; end
+check(all(ismember({'summary.txt', 'result.mat', 'window.png'}, have)), sprintf('saved: %s (%s)', strjoin(have, ' '), res5.stopReason));
+close all force;
+
+fprintf('\ntestAlignGreenTwoZ: %d passed, %d failed\n', nPass, nFail);
+ok = nFail == 0;
+
+% ====================================================================
+    function S = fakeScan(c, z, oo)
+        upd();
+        a = 1 + strcmp(oo.dir, 'y');
+        g1 = G([1 2]); g2 = G([3 4]);
+        lean = M.L0(a) + M.k11(a) * g1(a) + M.k12(a) * g2(a);
+        skew = M.S0(a) + M.k21(a) * g1(a) + M.k22(a) * g2(a);
+        pos0 = bead(a) + M.p1 * g1(a) + M.p2 * g2(a);
+        dzz = z - bead(3);
+        mu = pos0 + lean * dzz;
+        sk = skew * (dzz > 0) + 0.2 * skew * (dzz <= 0);
+        s = 0.30 + 0.08 * abs(dzz);
+        pos = c(a) + linspace(-oo.half, oo.half, oo.n);
+        sg = s * (1 - sk) * (pos < mu) + s * (1 + sk) * (pos >= mu);
+        p = 5 + 60 * exp(-(pos - mu).^2 ./ (2 * sg.^2)) + randn(size(pos)) * 0.8;
+        S = struct('p', p, 'pos', pos);
+    end
+
+    function upd()
+        cur = ctrl.getPosition(1:4);
+        dd = cur - lastC;
+        dd(dd < 0) = dd(dd < 0) * M.minus;
+        G = G + dd; lastC = cur;
+    end
+
+    function [L, S] = truth()
+        upd();
+        g1 = G([1 2]); g2 = G([3 4]);
+        L = M.L0 + M.k11 .* g1 + M.k12 .* g2;
+        S = M.S0 + M.k21 .* g1 + M.k22 .* g2;
+    end
+
+    function resetMirrors()
+        % detune again: as at the start
+        upd();
+        G = [0 0 0 0];
+    end
+
+    function check(tf, msg)
+        if tf, nPass = nPass + 1; fprintf('PASS  %s\n', msg);
+        else, nFail = nFail + 1; fprintf('FAIL  %s\n', msg); end
+    end
+end

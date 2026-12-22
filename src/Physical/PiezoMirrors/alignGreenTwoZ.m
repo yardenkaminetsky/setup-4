@@ -1,0 +1,485 @@
+function res = alignGreenTwoZ(opts)
+% alignGreenTwoZ - GREEN alignment on a gold bead with line scans at two
+% heights, z0 - dz and z0 + dz (the user, 22 Dec 2026). Green code only:
+% it moves only green1 and green2.
+%
+%   res = alignGreenTwoZ(struct('centre', [3324.93 734.28], 'z0', 4906.5));
+%   res = alignGreenTwoZ(struct('centre', [3324.93 734.28], 'z0', 4906.5, 'dz', 1.0, 'axes', 'x'));
+%
+% Put the stage on the gold bead (centre [x y], z0 = its focus), the green
+% laser on. Per round, for x and then y (axes 'xy'):
+%   1. MATCH (green1): an x line at z0 - dz and one at z0 + dz. Each peak is
+%      found with an asymmetric Gaussian (a different width on each side, so
+%      a one-sided profile still gives its top). green1 moves until the +dz
+%      peak is above the -dz peak: |peak(+dz) - peak(-dz)| <= tol (0.05 um).
+%   2. SYMMETRY (green2): only x lines at z0 + dz. green2 moves until that
+%      line is symmetric: |skew| <= symTol (0.05), skew = (wR - wL)/(wR + wL),
+%      wL / wR the fitted widths left / right of the peak (0 = symmetric).
+%   Then the same for y. Rounds repeat (step 2 moves the peaks a little, so
+%   step 1 is checked again) until a whole round starts within both
+%   tolerances and nothing moves ("aligned"), or maxRounds.
+%
+% HOW A MIRROR IS STEERED (closed loop, no step table needed): the value is
+% measured, the mirror makes a probe move (probeStep 50 steps, doubled until
+% the value clearly changes, at most maxProbe 400), that gives the change per
+% step; then moves of gain (80%) of the predicted way, minStep..maxStep
+% (5..200) steps, a new measurement after every move (the rate is updated
+% from each move: + and - steps differ). The rate is remembered for the next
+% round. Stops at the tolerance, after maxMoves (15) moves, at maxTravel
+% A mirror starts moving only when the value is outside tol, and once it
+% moves it aims inside aimFrac (50%) of tol, so noise near the edge does not
+% keep the rounds going.
+% (1500) steps from the run's start on that mirror axis, when the bead is
+% dimmer than dimFrac (30%) of its start, or STOP. The lines follow the
+% bead: every line is centred on the peaks seen last.
+% The mirror axis for x lines is mirrorAxes(1) (1 = the json's x channel),
+% for y lines mirrorAxes(2). The direction is measured, not assumed.
+%
+% Options (struct): centre [x y] (um; [] = the stage's), z0 (um; [] = the
+%   stage's z), dz 1.5, tol 0.05 (um), symTol 0.05, matchMirror 'green1',
+%   symMirror 'green2', mirrorAxes [1 2], axes 'xy' ('x', 'y', 'yx'),
+%   maxRounds 4, lineHalf 2.0 (um), linePoints 41, pixelTime 0.015,
+%   fastScan true, autoSave [] (= the GUI's box), probeStep 50, maxProbe 400,
+%   minStep 5, maxStep 200, gain 0.8, maxMoves 15, maxTravel 1500,
+%   dimFrac 0.3, aimFrac 0.5, settle_s 0.2, live true, outDir
+%   'C:\lab\piezoMirrorCalibration', json, stageName '', scanFcn [] (tests:
+%   S = scanFcn(c, z, oo), oo.kind 'line', oo.dir 'x'|'y', oo.half, oo.n;
+%   S.p counts, S.pos positions - as greenTwoZScan).
+% STOP button (or closing the window): stops after the scan running now;
+% the mirrors stay where they are.
+% Saved in outDir\greenTwoZAlign_<time>: summary.txt, result.mat, window.png.
+% See also greenTwoZScan (the same scans, no moves), alignGreenTilt.
+
+if nargin < 1 || isempty(opts), opts = struct(); end
+o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matchMirror', 'green1', ...
+    'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'lineHalf', 2.0, ...
+    'linePoints', 41, 'pixelTime', 0.015, 'fastScan', true, 'autoSave', [], 'probeStep', 50, ...
+    'maxProbe', 400, 'minStep', 5, 'maxStep', 200, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 1500, ...
+    'dimFrac', 0.3, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
+    'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
+fn = fieldnames(opts);
+for k = 1:numel(fn)
+    if ~isfield(o, fn{k}), error('alignGreenTwoZ:opts', 'Unknown option "%s".', fn{k}); end
+    o.(fn{k}) = opts.(fn{k});
+end
+grp = {o.matchMirror, o.symMirror};
+if ~all(ismember(lower(grp), {'green1', 'green2'}))
+    error('alignGreenTwoZ:opts', 'Only the green mirrors (green1, green2) can be used here.');
+end
+if ~all(ismember(o.axes, 'xy')) || isempty(o.axes), error('alignGreenTwoZ:opts', 'axes must be ''x'', ''y'', ''xy'' or ''yx''.'); end
+if ~(o.dz > 0), error('alignGreenTwoZ:opts', 'dz must be more than 0 um.'); end
+if o.linePoints < 15, error('alignGreenTwoZ:opts', 'linePoints must be at least 15.'); end
+
+% ---------------- the mirrors ----------------
+inst = PiezoMirrors.getInstanceIfExists();
+if isempty(inst)
+    PiezoMirrors.init(o.json, {'green1', 'green2'});
+else
+    have = cellfun(@(mm) mm.name, inst.mirrors, 'UniformOutput', false);
+    if ~all(ismember(lower(grp), lower(have)))
+        want = unique([have(:)', {'green1', 'green2'}], 'stable');
+        fprintf('The open mirror connection has %s: reconnecting with %s (nothing moves)\n', ...
+            strjoin(have, ', '), strjoin(want, ', '));
+        PiezoMirrors.close();
+        PiezoMirrors.init(o.json, want);
+    end
+end
+mir = struct('match', PiezoMirrors.get(o.matchMirror), 'sym', PiezoMirrors.get(o.symMirror));
+start = struct('match', mir.match.getPosition(), 'sym', mir.sym.getPosition());
+
+% ---------------- the scanner ----------------
+scanner = []; stageName = '';
+if isempty(o.scanFcn)
+    scanner = getObjByName(StageScanner.NAME);
+    if isempty(scanner)
+        error('alignGreenTwoZ:scanner', 'No stage scanner: start the lab setup (the GUI) in this MATLAB first.');
+    end
+    stageName = o.stageName;
+    if isempty(stageName), stageName = scanner.mStageName; end
+    if (isempty(stageName) || (isnumeric(stageName) && isnan(stageName))) && ~isempty(getObjByName(ClassMCS2.NAME))
+        stageName = ClassMCS2.NAME;
+    end
+    if isempty(stageName) || (isnumeric(stageName) && isnan(stageName))
+        error('alignGreenTwoZ:stage', 'No stage selected: choose the stage in the GUI (or give stageName).');
+    end
+    stage = getObjByName(stageName);
+    if isempty(o.centre), o.centre = [stage.Pos('x') stage.Pos('y')]; end
+    if isempty(o.z0), o.z0 = stage.Pos('z'); end
+    if isempty(o.autoSave)
+        try, o.autoSave = logical(stage.scanParams.autoSave); catch, o.autoSave = false; end
+    end
+end
+if isempty(o.autoSave), o.autoSave = false; end
+if isempty(o.centre) || numel(o.centre) ~= 2, error('alignGreenTwoZ:centre', 'Give centre = [x y] (um).'); end
+if isempty(o.z0), error('alignGreenTwoZ:z0', 'Give z0 (um): the bead''s focus.'); end
+c = double(o.centre(:)');
+zs = o.z0 + [-1 1] * o.dz;
+
+% ---------------- state ----------------
+stopped = false; t0 = datetime('now');
+rates = containers.Map();      % 'match_x' etc. -> value change per step
+amp0 = containers.Map();       % the bead's height at the start, per line kind
+hist = struct('n', {}, 'round', {}, 'axis', {}, 'step', {}, 'mirror', {}, 'counter', {}, 'value', {}, 'note', {});
+steps = struct('round', {}, 'axis', {}, 'step', {}, 'mirror', {}, 'v0', {}, 'v1', {}, 'moves', {}, 'moved', {}, ...
+    'reached', {}, 'why', {});
+nScans = 0; last = struct('x', [], 'y', []);
+V = makeWindow();
+banner(sprintf('Start: bead (%.3f, %.3f), z0 %.3f, dz %.2f um; %s %s, %s %s', c, o.z0, o.dz, ...
+    o.matchMirror, mat2str(start.match), o.symMirror, mat2str(start.sym)));
+fprintf('alignGreenTwoZ: start counters %s %s, %s %s (to go back: PiezoMirrors.get(''%s'').moveTo(%s))\n', ...
+    o.matchMirror, mat2str(start.match), o.symMirror, mat2str(start.sym), o.matchMirror, mat2str(start.match));
+
+% ---------------- the rounds ----------------
+stopReason = sprintf('maxRounds (%d) reached', o.maxRounds);
+aligned = false; iRound = 0;
+while iRound < o.maxRounds && ~stopped
+    iRound = iRound + 1;
+    movedRound = 0;
+    for ax = o.axes
+        if stopped, break; end
+        % 1. MATCH with the match mirror
+        r = steer('match', ax, @() matchValue(ax), o.tol, 'match');
+        movedRound = movedRound + r.moved;
+        if stopped, break; end
+        % 2. SYMMETRY with the sym mirror
+        r = steer('sym', ax, @() symValue(ax), o.symTol, 'symmetry');
+        movedRound = movedRound + r.moved;
+    end
+    if stopped, stopReason = 'STOP'; break; end
+    if movedRound == 0
+        aligned = true;
+        stopReason = sprintf('aligned: round %d started within tol on every axis, nothing moved', iRound);
+        break;
+    end
+end
+
+% ---------------- the result ----------------
+endPos = struct('match', mir.match.getPosition(), 'sym', mir.sym.getPosition());
+txt = summaryLines();
+res = struct('ok', aligned, 'stopped', stopped, 'stopReason', stopReason, 'rounds', iRound, 'steps', steps, ...
+    'history', hist, 'centre', c, 'z', zs, 'start', start, 'end', endPos, 'summary', {txt}, 'opts', o, 'outDir', '');
+fprintf('alignGreenTwoZ: %s\n%s\n', stopReason, strjoin(txt, newline));
+if o.live && isgraphics(V.fig)
+    set(V.banner, 'BackgroundColor', ifelse(aligned, [0.85 1 0.85], [1 0.88 0.75]));
+end
+banner(sprintf('DONE: %s', stopReason));
+if ~isempty(o.outDir)
+    res.outDir = saveAll(fullfile(o.outDir, ['greenTwoZAlign_' stamp('yyyyMMdd_HHmmss')]));
+end
+
+% ====================================================================
+    function r = steer(which, ax, valueFcn, tol, label)
+        % closed loop: move mirror `which` on the axis for lines along `ax`
+        % until |value| <= tol
+        mAx = o.mirrorAxes(1 + (ax == 'y'));
+        key = sprintf('%s_%s', which, ax);
+        mName = mir.(which).name;
+        r = struct('round', iRound, 'axis', ax, 'step', label, 'mirror', mName, 'v0', NaN, 'v1', NaN, ...
+            'moves', 0, 'moved', 0, 'reached', false, 'why', '');
+        [v, okv, msg] = valueFcn();
+        record(which, ax, label, v, msg);
+        r.v0 = v; r.v1 = v;
+        if ~okv, r.why = ['no good fit: ' msg]; finish(); return; end
+        if abs(v) <= tol, r.reached = true; r.why = 'within tol, nothing moved'; finish(); return; end
+        % the rate: remembered, or probed
+        if isKey(rates, key)
+            rate = rates(key);
+        else
+            sgn = 1; tot = 0; s = o.probeStep; rate = NaN;
+            vStart = v;
+            while ~stopped
+                banner(sprintf('round %d, %s %s: probe %s %+d steps (value %+.3f)', iRound, ax, label, mName, sgn * s, v));
+                if ~move(which, mAx, sgn * s), r.why = 'travel limit while probing'; finish(); return; end
+                r.moves = r.moves + 1; r.moved = r.moved + s; tot = tot + sgn * s;
+                [v, okv, msg] = valueFcn(); record(which, ax, [label ' probe'], v, msg);
+                if ~okv, r.why = ['no good fit while probing: ' msg]; finish(); return; end
+                if isDim(), r.why = 'the bead got dim while probing'; finish(); return; end
+                if abs(v - vStart) >= max(tol, 0.25 * abs(vStart))
+                    rate = (v - vStart) / tot; break;
+                end
+                if abs(tot) >= o.maxProbe
+                    r.why = sprintf('no clear change after %d probe steps', abs(tot)); finish(); return;
+                end
+                s = min(2 * s, o.maxProbe - abs(tot));
+            end
+            if stopped, r.why = 'STOP'; finish(); return; end
+            rates(key) = rate;
+        end
+        % the moves
+        while ~stopped
+            if abs(v) <= o.aimFrac * tol, r.reached = true; r.why = sprintf('reached %.0f%% of tol', 100 * o.aimFrac); break; end
+            if r.moves >= o.maxMoves, r.why = sprintf('maxMoves (%d)', o.maxMoves); break; end
+            n = -o.gain * v / rate;
+            n = sign(n) * min(o.maxStep, max(o.minStep, abs(n)));
+            n = round(n);
+            banner(sprintf('round %d, %s %s: %s %+d steps (value %+.3f, aim 0 +- %.3f)', iRound, ax, label, mName, n, v, tol));
+            if ~move(which, mAx, n), r.why = sprintf('maxTravel (%d steps from the start)', o.maxTravel); break; end
+            r.moves = r.moves + 1; r.moved = r.moved + abs(n);
+            vOld = v;
+            [v, okv, msg] = valueFcn(); record(which, ax, label, v, msg);
+            if ~okv, r.why = ['no good fit: ' msg]; break; end
+            if isDim(), r.why = sprintf('the bead is dimmer than %.0f%% of its start', 100 * o.dimFrac); break; end
+            if abs(v - vOld) >= 0.5 * tol
+                newRate = (v - vOld) / n;
+                if isfinite(newRate) && newRate ~= 0, rate = newRate; rates(key) = rate; end
+            end
+        end
+        if stopped && isempty(r.why), r.why = 'STOP'; end
+        r.v1 = v;
+        finish();
+
+        function finish()
+            r.v1 = v;
+            steps(end + 1) = r;
+            fprintf('  round %d %s %s (%s): %+.3f -> %+.3f, %d moves, %d steps: %s\n', iRound, ax, label, ...
+                mName, r.v0, r.v1, r.moves, r.moved, r.why);
+        end
+    end
+
+    function ok = move(which, mAx, n)
+        m = mir.(which);
+        p = m.getPosition(); s0 = start.(which);
+        if abs(p(mAx) + n - s0(mAx)) > o.maxTravel, ok = false; return; end
+        d = [0 0]; d(mAx) = n;
+        m.moveBy(d);
+        if o.settle_s > 0, pause(o.settle_s); end
+        ok = true;
+    end
+
+    function [v, ok, msg] = matchValue(ax)
+        % peak(+dz) - peak(-dz) on lines along ax
+        F = scanPair(ax, [1 2]);
+        ok = F(1).ok && F(2).ok; msg = [F(1).msg ' ' F(2).msg];
+        v = F(2).mu - F(1).mu;
+        show(ax, F, sprintf('match: peak(+dz) - peak(-dz) = %+.3f um', v));
+    end
+
+    function [v, ok, msg] = symValue(ax)
+        F = scanPair(ax, 2);
+        ok = F(2).ok; msg = F(2).msg;
+        v = F(2).skew;
+        show(ax, F, sprintf('symmetry at +dz: skew %+.3f', v));
+    end
+
+    function F = scanPair(ax, which)
+        % lines along ax at the z's in `which` (1 = -dz, 2 = +dz), centred on
+        % the last peaks; F(i) the fit (empty fits for the ones not scanned)
+        F = repmat(emptyFit(), 1, 2);
+        prev = last.(ax);
+        for i = which
+            if stopped, return; end
+            cc = c;
+            if ~isempty(prev) && isfinite(prev(i).mu), cc(1 + (ax == 'y')) = prev(i).mu; end
+            S = scanLine(ax, cc, zs(i));
+            F(i) = asymGauss(S.pos, S.p);
+            F(i).z = zs(i); F(i).pos = S.pos; F(i).p = S.p;
+            k = sprintf('%s%d', ax, i);
+            if F(i).ok && ~isKey(amp0, k), amp0(k) = F(i).A; end
+            F(i).dim = F(i).ok && isKey(amp0, k) && F(i).A < o.dimFrac * amp0(k);
+        end
+        % keep the other z's last fit for display / centring
+        if ~isempty(prev)
+            for i = setdiff(1:2, which), F(i) = prev(i); end
+        end
+        last.(ax) = F;
+        % the other coordinate follows the bead too
+        good = F([F.ok]);
+        if ~isempty(good), c(1 + (ax == 'y')) = mean([good.mu]); end
+    end
+
+    function tf = isDim()
+        tf = false;
+        for a = 'xy'
+            F = last.(a);
+            if ~isempty(F), tf = tf || any([F.dim]); end
+        end
+    end
+
+    function S = scanLine(ax, cc, z)
+        oo = struct('kind', 'line', 'dir', ax, 'half', o.lineHalf, 'n', o.linePoints, ...
+            'pixelTime', o.pixelTime, 'fastScan', o.fastScan, 'autoSave', o.autoSave);
+        nScans = nScans + 1;
+        try
+            if ~isempty(o.scanFcn), S = o.scanFcn(cc, z, oo); else, S = labScan(cc, z, oo); end
+        catch e
+            S = struct('p', zeros(1, oo.n), 'pos', cc(1 + (ax == 'y')) + linspace(-oo.half, oo.half, oo.n));
+            warning('alignGreenTwoZ:scan', 'Scan failed: %s', e.message);
+        end
+        S.p = double(S.p(:)'); S.pos = double(S.pos(:)');
+        if all(S.p == 0) && ~stopped        % empty: once more
+            if ~isempty(o.scanFcn), S2 = o.scanFcn(cc, z, oo); else, S2 = labScan(cc, z, oo); end
+            S.p = double(S2.p(:)'); S.pos = double(S2.pos(:)');
+        end
+    end
+
+    function S = labScan(cc, z, oo)
+        sp = StageScanParams();
+        hw = oo.half;
+        if strcmp(oo.dir, 'y')
+            sp.from = [cc(1), cc(2) - hw, z]; sp.to = [cc(1), cc(2) + hw, z];
+            sp.numPoints = [1 oo.n 1]; sp.isFixed = [true false true];
+        else
+            sp.from = [cc(1) - hw, cc(2), z]; sp.to = [cc(1) + hw, cc(2), z];
+            sp.numPoints = [oo.n 1 1]; sp.isFixed = [false true true];
+        end
+        sp.fixedPos = [cc(1) cc(2) z];
+        sp.pixelTime = oo.pixelTime;
+        sp.continuous = false;
+        sp.fastScan = oo.fastScan;
+        sp.autoSave = oo.autoSave;
+        sp.isMWContrastScan = false;
+        if ~isequal(scanner.mStageName, stageName), scanner.switchTo(stageName); end
+        scanner.startScan(sp);
+        img = scanner.mScan;
+        v = sp.getFirstScanAxisVector();
+        if isempty(img) || ~isnumeric(img) || numel(img(:, 1)) ~= numel(v), img = zeros(numel(v), 1); end
+        S = struct('p', double(img(:, 1))', 'pos', double(v(:))');
+    end
+
+    function record(which, ax, label, v, msg)
+        p = mir.(which).getPosition();
+        hist(end + 1) = struct('n', nScans, 'round', iRound, 'axis', ax, 'step', label, ...
+            'mirror', mir.(which).name, 'counter', p, 'value', v, 'note', msg);
+        showHistory();
+    end
+
+    % ---------------- window ----------------
+    function V = makeWindow()
+        V = struct('fig', []);
+        if ~o.live, return; end
+        V.fig = figure('Name', 'alignGreenTwoZ (green: match the peaks at -dz / +dz, then make +dz symmetric)', ...
+            'NumberTitle', 'off', 'Color', 'w', 'Position', [60 60 1250 760], 'CloseRequestFcn', @onClose);
+        V.banner = uicontrol(V.fig, 'Style', 'text', 'Units', 'normalized', 'Position', [0.01 0.955 0.86 0.04], ...
+            'FontSize', 11, 'FontWeight', 'bold', 'HorizontalAlignment', 'left', 'BackgroundColor', [0.92 0.95 1]);
+        uicontrol(V.fig, 'Style', 'pushbutton', 'String', 'STOP', 'Units', 'normalized', ...
+            'Position', [0.885 0.955 0.105 0.04], 'FontWeight', 'bold', 'BackgroundColor', [1 0.8 0.8], ...
+            'Callback', @(~, ~) doStop());
+        V.ax.x = axes(V.fig, 'Position', [0.05 0.55 0.42 0.36]);
+        V.ax.y = axes(V.fig, 'Position', [0.55 0.55 0.42 0.36]);
+        V.hm = axes(V.fig, 'Position', [0.05 0.08 0.42 0.36]);
+        V.hs = axes(V.fig, 'Position', [0.55 0.08 0.42 0.36]);
+    end
+
+    function show(ax, F, ttl)
+        if ~o.live || ~isgraphics(V.fig), return; end
+        h = V.ax.(ax); cla(h); hold(h, 'on');
+        cols = {[0.2 0.4 0.9], [0.9 0.3 0.2]}; names = {'-dz', '+dz'}; leg = {};
+        for i = 1:2
+            if isempty(F(i).pos), continue; end
+            plot(h, F(i).pos, F(i).p, '.', 'Color', cols{i}, 'MarkerSize', 10);
+            leg{end + 1} = sprintf('%s (z %.2f)', names{i}, F(i).z); %#ok<AGROW>
+            if F(i).ok
+                xx = linspace(F(i).pos(1), F(i).pos(end), 300);
+                plot(h, xx, asymModel([F(i).b F(i).A F(i).mu F(i).sL F(i).sR], xx), '-', 'Color', cols{i}, 'LineWidth', 1.5);
+                xline(h, F(i).mu, '--', 'Color', cols{i}, 'LineWidth', 1.2);
+                leg{end + 1} = sprintf('fit: peak %.3f, skew %+.2f', F(i).mu, F(i).skew); %#ok<AGROW>
+                leg{end + 1} = ''; %#ok<AGROW>
+            end
+        end
+        hold(h, 'off');
+        if ~isempty(leg), legend(h, leg(~cellfun(@isempty, leg)), 'Location', 'northeast', 'FontSize', 8); end
+        xlabel(h, sprintf('%s [\\mum]', ax)); ylabel(h, 'kcps');
+        title(h, sprintf('%s lines, round %d - %s', ax, iRound, ttl), 'FontSize', 9);
+        drawnow;
+    end
+
+    function showHistory()
+        if ~o.live || ~isgraphics(V.fig) || isempty(hist), return; end
+        isM = startsWith({hist.step}, 'match');
+        for pp = 1:2
+            h = ifelse(pp == 1, V.hm, V.hs); cla(h); hold(h, 'on');
+            sel = ifelse(pp == 1, isM, ~isM);
+            tl = ifelse(pp == 1, o.tol, o.symTol);
+            for a = 'xy'
+                k = find(sel & [hist.axis] == a);
+                if ~isempty(k), plot(h, [hist(k).n], [hist(k).value], 'o-', 'DisplayName', a); end
+            end
+            yline(h, tl, 'k:'); yline(h, -tl, 'k:'); yline(h, 0, 'k-');
+            hold(h, 'off'); xlabel(h, 'scan #');
+            if pp == 1, ylabel(h, 'peak(+dz) - peak(-dz) [\mum]'); title(h, sprintf('match (%s), tol %.3f um', o.matchMirror, tl));
+            else, ylabel(h, 'skew at +dz'); title(h, sprintf('symmetry (%s), tol %.3f', o.symMirror, tl)); end
+            if any(sel), legend(h, 'Location', 'best'); end
+        end
+        drawnow;
+    end
+
+    function banner(s)
+        if o.live && isgraphics(V.fig), set(V.banner, 'String', s); drawnow; end
+    end
+
+    function doStop()
+        stopped = true;
+        banner('STOP pressed: stopping after the scan running now ...');
+    end
+
+    function onClose(src, ~)
+        stopped = true;
+        delete(src);
+    end
+
+    % ---------------- summary / save ----------------
+    function txt = summaryLines()
+        txt = {sprintf('%s | bead (%.3f, %.3f), z0 %.3f, dz %.2f | %s', stamp('yyyy-MM-dd HH:mm:ss'), ...
+            o.centre, o.z0, o.dz, stopReason), ...
+            sprintf('%s: %s -> %s; %s: %s -> %s', o.matchMirror, mat2str(start.match), mat2str(endPos.match), ...
+            o.symMirror, mat2str(start.sym), mat2str(endPos.sym))};
+        for ii = 1:numel(steps)
+            s = steps(ii);
+            txt{end + 1} = sprintf('round %d %s %-8s %s: %+.3f -> %+.3f, %d moves: %s', s.round, s.axis, ...
+                s.step, s.mirror, s.v0, s.v1, s.moves, s.why); %#ok<AGROW>
+        end
+    end
+
+    function s = stamp(fmt)
+        t1 = t0; t1.Format = fmt; s = char(t1);
+    end
+
+    function d = saveAll(d)
+        try
+            if ~exist(d, 'dir'), mkdir(d); end
+            result = res; %#ok<NASGU>
+            save(fullfile(d, 'result.mat'), 'result');
+            fid = fopen(fullfile(d, 'summary.txt'), 'w'); fprintf(fid, '%s\n', txt{:}); fclose(fid);
+            if o.live && isgraphics(V.fig), print(V.fig, fullfile(d, 'window.png'), '-dpng', '-r90'); end
+        catch e
+            warning('alignGreenTwoZ:save', 'Could not save the results: %s', e.message); d = '';
+        end
+    end
+end
+
+% ====================================================================
+function F = emptyFit()
+F = struct('ok', false, 'msg', '', 'mu', NaN, 'sL', NaN, 'sR', NaN, 'A', NaN, 'b', NaN, 'skew', NaN, ...
+    'z', NaN, 'pos', [], 'p', [], 'dim', false);
+end
+
+function F = asymGauss(x, y)
+% asymmetric Gaussian: b + A exp(-(x-mu)^2 / (2 s^2)), s = sL left of mu, sR right
+F = emptyFit();
+x = x(:)'; y = y(:)';
+if numel(x) < 7 || all(y == y(1)), F.msg = 'flat line'; return; end
+ne = max(2, min(5, floor(numel(y) / 6)));
+b0 = median([y(1:ne) y(end - ne + 1:end)]);
+[A0, i0] = max(y - b0);
+noise = std(diff([y(1:ne) y(end - ne + 1:end)])) / sqrt(2);
+if A0 <= 0 || (noise > 0 && A0 < 3 * noise), F.msg = 'no peak above the noise'; return; end
+half = (y - b0) >= A0 / 2;
+w0 = max(abs(x(2) - x(1)), (max(x(half)) - min(x(half))) / 2.355);
+p0 = [b0 A0 x(i0) w0 w0];
+cost = @(p) sum((asymModel(p, x) - y).^2) + 1e12 * (any(p(4:5) <= 0) + (p(2) <= 0));
+p = fminsearch(cost, p0, optimset('Display', 'off', 'MaxIter', 4000, 'MaxFunEvals', 8000, 'TolX', 1e-6));
+F.b = p(1); F.A = p(2); F.mu = p(3); F.sL = abs(p(4)); F.sR = abs(p(5));
+F.skew = (F.sR - F.sL) / (F.sR + F.sL);
+if F.mu < x(1) || F.mu > x(end), F.msg = 'peak outside the line'; return; end
+if F.A < 3 * max(noise, eps), F.msg = 'fit below the noise'; return; end
+F.ok = true;
+end
+
+function v = asymModel(p, x)
+s = p(4) * (x < p(3)) + p(5) * (x >= p(3));
+v = p(1) + p(2) * exp(-(x - p(3)).^2 ./ (2 * s.^2));
+end
+
+function v = ifelse(t, a, b)
+if t, v = a; else, v = b; end
+end

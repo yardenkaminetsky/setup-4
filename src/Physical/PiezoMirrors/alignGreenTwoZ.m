@@ -36,7 +36,7 @@ function res = alignGreenTwoZ(opts)
 % measured, the mirror makes a probe move (probeStep 500 steps, doubled until
 % the value clearly changes, at most maxProbe 2000), that gives the change per
 % step; then moves of gain (80%) of the predicted way, minStep..maxStep
-% (5..200) steps, a new measurement after every move (the rate is updated
+% (5..500) steps, a new measurement after every move (the rate is updated
 % from each move: + and - steps differ). The rate is remembered for the next
 % round. Stops at the tolerance, after maxMoves (15) moves, at maxTravel
 % A mirror starts moving only when the value is outside tol, and once it

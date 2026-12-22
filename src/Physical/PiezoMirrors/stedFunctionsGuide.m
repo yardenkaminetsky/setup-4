@@ -254,7 +254,8 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   askMoves true: before EVERY move a box with the suggested steps - OK, or type
 %     your own (+/-), 0 = done with this part, Cancel = STOP; before each part
 %     Go / Skip / Stop. askMoves false = runs on its own as before.
-%   maxTravel 5000 (steps from the start, per mirror axis), dimFrac 0.3
+%   maxTravel 5000 (steps from the start, per mirror axis), dimKcps 100 (stop when the
+%   bead peak is below 100 kcps), dimFrac 0 (off)
 %   outDir 'C:\lab\piezoMirrorCalibration' (saves greenTwoZAlign_<time>)
 
 %% ======================= TYPICAL ORDER =======================

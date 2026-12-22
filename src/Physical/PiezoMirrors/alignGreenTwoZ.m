@@ -46,7 +46,7 @@ function res = alignGreenTwoZ(opts)
 % moves it aims inside aimFrac (50%) of tol, so noise near the edge does not
 % keep the rounds going.
 % (5000) steps from the run's start on that mirror axis, when the bead is
-% dimmer than dimFrac (30%) of its start, or STOP. The lines follow the
+% below dimKcps (100 kcps above background), or STOP. The lines follow the
 % bead: every line is centred on the peaks seen last.
 % The mirror axis for x lines is mirrorAxes(1) (1 = the json's x channel),
 % for y lines mirrorAxes(2). The direction is measured, not assumed.
@@ -63,7 +63,8 @@ function res = alignGreenTwoZ(opts)
 %   askMoves true (before EVERY mirror move a box shows the suggested
 %   steps: OK moves them, or type your own signed number, 0 = done with this
 %   part, Cancel = STOP; and before each part: Go / Skip / Stop), askFcn [] (tests),
-%   dimFrac 0.3, aimFrac 0.5, settle_s 0.2, live true, outDir
+%   dimKcps 100 (stop a part when the bead peak, above background, is below
+%   100 kcps), dimFrac 0 (> 0: also stop below that fraction of the start), aimFrac 0.5, settle_s 0.2, live true, outDir
 %   'C:\lab\piezoMirrorCalibration', json, stageName '', scanFcn [] (tests:
 %   S = scanFcn(c, z, oo), oo.kind 'line', oo.dir 'x'|'y', oo.half, oo.n;
 %   S.p counts, S.pos positions - as greenTwoZScan).
@@ -77,7 +78,7 @@ o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matc
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'maxShift', 1.5, 'lineHalf', 3.0, ...
     'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symStay', false, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
-    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'dimFrac', 0.3, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
+    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
 fn = fieldnames(opts);
 for k = 1:numel(fn)
@@ -252,7 +253,7 @@ end
                 vPrev = v;
                 [v, okv, msg] = valueFcn(); record(which, ax, [label ' probe'], v, msg);
                 if ~okv, r.why = ['no good fit while probing: ' msg]; finish(); return; end
-                if isDim(), r.why = 'the bead got dim while probing'; finish(); return; end
+                if isDim(), r.why = sprintf('the bead peak fell below %g kcps while probing (dimKcps)', o.dimKcps); finish(); return; end
                 tt(end + 1) = tot; vv(end + 1) = v; %#ok<AGROW>
                 worse = worse && abs(v) > abs(vPrev);
                 if sign(v) ~= sign(vStart), worse = false; break; end      % (crossed 0: past the target, enough)
@@ -302,7 +303,7 @@ end
             vOld = v;
             [v, okv, msg] = valueFcn(); record(which, ax, label, v, msg);
             if ~okv, r.why = ['no good fit: ' msg]; break; end
-            if isDim(), r.why = sprintf('the bead is dimmer than %.0f%% of its start', 100 * o.dimFrac); break; end
+            if isDim(), r.why = sprintf('the bead peak is below %g kcps (dimKcps)', o.dimKcps); break; end
             if abs(v - vOld) >= 0.5 * tol
                 newRate = (v - vOld) / n;
                 if isfinite(newRate) && newRate ~= 0, rate = newRate; rates(key) = rate; end
@@ -381,7 +382,7 @@ end
             F(i).z = zs(i); F(i).pos = S.pos; F(i).p = S.p;
             k = sprintf('%s%d', ax, i);
             if F(i).ok && ~isKey(amp0, k), amp0(k) = F(i).A; end
-            F(i).dim = F(i).ok && isKey(amp0, k) && F(i).A < o.dimFrac * amp0(k);
+            F(i).dim = F(i).ok && (F(i).A < o.dimKcps || (o.dimFrac > 0 && isKey(amp0, k) && F(i).A < o.dimFrac * amp0(k)));
         end
         % keep the other z's last fit for display / centring
         if ~isempty(prev)

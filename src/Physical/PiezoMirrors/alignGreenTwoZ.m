@@ -66,7 +66,8 @@ function res = alignGreenTwoZ(opts)
 %   steps: OK moves them, or type your own signed number, 0 = done with this
 %   part, Cancel = STOP; and before each part: Go / Skip / Stop), askFcn [] (tests),
 %   mode 'sweep' (default; see sweep() for the EDGES): sweepStep 50, sweepMax 2000,
-%   sweepWorse 10, edgeMargin 0.5 um; mode 'estimate' = test steps + estimate (steer()),
+%   sweepWorse 10, edgeMargin 0.5 um, bestRetries 3 (not within tol at the best
+%   point: to the start and to it again, up to 3 times); mode 'estimate' = test steps + estimate (steer()),
 %   dimKcps 100 (stop a part when the bead peak, above background, is below
 %   100 kcps), dimFrac 0 (> 0: also stop below that fraction of the start), aimFrac 0.5, settle_s 0.2, live true, outDir
 %   'C:\lab\piezoMirrorCalibration', json, stageName '', scanFcn [] (tests:
@@ -82,7 +83,7 @@ o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.01, 'matc
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'focusFirst', false, 'xzHalf', 3.0, 'xzPoints', 25, 'zHalf', 3.0, 'maxShift', 1.5, 'lineHalf', 3.0, ...
     'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, 'probeSteps', 3, 'symStep', 200, 'symProbeSteps', 10, 'symStay', false, ...
     'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
-    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepMax', 2000, 'sweepWorse', 10, 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
+    'askPeak', true, 'pickFcn', [], 'askMoves', true, 'askFcn', [], 'mode', 'sweep', 'sweepStep', 50, 'sweepMax', 2000, 'sweepWorse', 10, 'bestRetries', 3, 'edgeMargin', 0.5, 'dimKcps', 100, 'dimFrac', 0, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
 fn = fieldnames(opts);
 for k = 1:numel(fn)
@@ -315,9 +316,22 @@ end
             end
         end
         [v, okv, msg] = valueFcn(); record(which, ax, [label ' best'], v, msg);
+        % not within tol at the best point: back to the start and to it again
+        % (the mirror does not land on the same spot every time), up to bestRetries
+        nTry = 0;
+        while strcmp(a, 'Go to best') && ~stopped && ~(okv && abs(v) <= tol) && nTry < o.bestRetries
+            nTry = nTry + 1;
+            fprintf('  %s %s (%s): at the best point %+.3f, not within tol %.3f - to the start and to it again (%d of %d)\n', ...
+                ax, label, mName, v, tol, nTry, o.bestRetries);
+            banner(sprintf('round %d, %s %s: not within tol at the best point (%+.3f) - again (%d of %d)', iRound, ax, label, v, nTry, o.bestRetries));
+            if off ~= 0 && move(which, mAx, -off), r.moves = r.moves + 1; r.moved = r.moved + abs(off); off = 0; end
+            if bOff ~= off && move(which, mAx, bOff - off), r.moves = r.moves + 1; r.moved = r.moved + abs(bOff - off); off = bOff; end
+            [v, okv, msg] = valueFcn(); record(which, ax, [label ' best again'], v, msg);
+        end
         r.v1 = v;
         r.reached = okv && abs(v) <= tol;
-        r.why = sprintf('sweep: best at %+d (%+.3f), now %+.3f; edges + %s / - %s', bOff, bV, v, edges{1}, edges{2});
+        r.why = sprintf('sweep: best at %+d (%+.3f), now %+.3f%s; edges + %s / - %s', bOff, bV, v, ...
+            ifelse(nTry > 0, sprintf(' after %d more tries', nTry), ''), edges{1}, edges{2});
         fin();
 
         function fin()

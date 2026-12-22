@@ -41,6 +41,10 @@ check(any(strcmp({res.steps.step}, 'match')) && all(strcmp({res.steps(strcmp({re
     && all(strcmp({res.steps(strcmp({res.steps.step}, 'symmetry')).mirror}, 'green2')), ...
     'match by green1, symmetry by green2');
 
+% 1a. the xy scan found the bead (centre was 0.14 um off)
+check(isfield(res, 'bead') && norm(res.bead - bead(1:2)) <= 0.05, sprintf('xy scan: bead found at %s (true %s)', ...
+    mat2str(res.bead, 6), mat2str(bead(1:2), 6)));
+
 % 1b. round 1: all x steps come before any y step
 s1 = res.steps([res.steps.round] == 1);
 ix = find([s1.axis] == 'x'); iy = find([s1.axis] == 'y');
@@ -52,7 +56,7 @@ resetMirrors();
 nLost = 0;
 o6 = common; o6.axes = 'x'; o6.scanFcn = @flatScan;
 res6 = alignGreenTwoZ(o6);
-check(res6.stopped && contains(res6.stopReason, 'no fit') && nLost == 2, sprintf('bead lost: %d scans, then %s', ...
+check(res6.stopped && contains(res6.stopReason, 'no bead') && nLost == 2, sprintf('bead lost: %d scans, then %s', ...
     nLost, res6.stopReason));
 
 % 2. x only: the y channels do not move
@@ -94,6 +98,14 @@ ok = nFail == 0;
 % ====================================================================
     function S = fakeScan(c, z, oo)
         upd();
+        if strcmp(oo.kind, 'xy')
+            g1 = G([1 2]); g2 = G([3 4]);
+            bp = bead(1:2) + M.p1 * g1 + M.p2 * g2;
+            xv = c(1) + linspace(-oo.half, oo.half, oo.n); yv = c(2) + linspace(-oo.half, oo.half, oo.n);
+            [XX, YY] = meshgrid(xv, yv);
+            img = 5 + 60 * exp(-((XX - bp(1)).^2 + (YY - bp(2)).^2) / (2 * 0.3^2)) + randn(size(XX)) * 0.8;
+            S = struct('img', img, 'x', xv, 'y', yv); return;
+        end
         a = 1 + strcmp(oo.dir, 'y');
         g1 = G([1 2]); g2 = G([3 4]);
         lean = M.L0(a) + M.k11(a) * g1(a) + M.k12(a) * g2(a);
@@ -111,6 +123,9 @@ ok = nFail == 0;
 
     function S = flatScan(c, ~, oo)
         nLost = nLost + 1;
+        if strcmp(oo.kind, 'xy')
+            S = struct('img', 5 + randn(oo.n) * 0.8); return;
+        end
         a = 1 + strcmp(oo.dir, 'y');
         pos = c(a) + linspace(-oo.half, oo.half, oo.n);
         S = struct('p', 5 + randn(size(pos)) * 0.8, 'pos', pos);

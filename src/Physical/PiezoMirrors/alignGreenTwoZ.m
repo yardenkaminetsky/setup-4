@@ -7,7 +7,12 @@ function res = alignGreenTwoZ(opts)
 %   res = alignGreenTwoZ(struct('centre', [3324.93 734.28], 'z0', 4906.5, 'dz', 1.0, 'axes', 'x'));
 %
 % Put the stage on the gold bead (centre [x y], z0 = its focus), the green
-% laser on. Per round, for x and then y (axes 'xy'):
+% laser on. FIRST an xy scan at z0 (xyHalf 1.5 um around centre, 31 x 31)
+% finds the bead: its brightest spot (smoothed), refined by the centroid of
+% the light above half its height within 0.5 um; the lines start there. No
+% bead found (or more than maxShift from centre): scanned again; still not:
+% the run stops. (xyFirst false: no xy scan, the lines start at centre.)
+% Per round, for x and then y (axes 'xy'):
 %   1. MATCH (green1): an x line at z0 - dz and one at z0 + dz. Each peak is
 %      found with an asymmetric Gaussian (a different width on each side, so
 %      a one-sided profile still gives its top). green1 moves until the +dz
@@ -43,7 +48,8 @@ function res = alignGreenTwoZ(opts)
 % Options (struct): centre [x y] (um; [] = the stage's), z0 (um; [] = the
 %   stage's z), dz 1.5, tol 0.05 (um), symTol 0.05, matchMirror 'green1',
 %   symMirror 'green2', mirrorAxes [1 2], axes 'xy' ('x', 'y', 'yx'),
-%   maxRounds 4, axisPasses 8, lineHalf 2.0 (um), linePoints 41, pixelTime 0.015,
+%   maxRounds 4, axisPasses 8, xyFirst true, xyHalf 1.5 (um), xyPoints 31,
+%   maxShift 1.5 (um, the bead found at most this far from centre), lineHalf 2.0 (um), linePoints 41, pixelTime 0.015,
 %   fastScan true, autoSave [] (= the GUI's box), probeStep 50, maxProbe 400,
 %   minStep 5, maxStep 200, gain 0.8, maxMoves 15, maxTravel 1500,
 %   dimFrac 0.3, aimFrac 0.5, settle_s 0.2, live true, outDir
@@ -57,7 +63,7 @@ function res = alignGreenTwoZ(opts)
 
 if nargin < 1 || isempty(opts), opts = struct(); end
 o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matchMirror', 'green1', ...
-    'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'lineHalf', 2.0, ...
+    'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'maxShift', 1.5, 'lineHalf', 2.0, ...
     'linePoints', 41, 'pixelTime', 0.015, 'fastScan', true, 'autoSave', [], 'probeStep', 50, ...
     'maxProbe', 400, 'minStep', 5, 'maxStep', 200, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 1500, ...
     'dimFrac', 0.3, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
@@ -127,12 +133,15 @@ amp0 = containers.Map();       % the bead's height at the start, per line kind
 hist = struct('n', {}, 'round', {}, 'axis', {}, 'step', {}, 'mirror', {}, 'counter', {}, 'value', {}, 'note', {});
 steps = struct('round', {}, 'pass', {}, 'axis', {}, 'step', {}, 'mirror', {}, 'v0', {}, 'v1', {}, 'moves', {}, 'moved', {}, ...
     'reached', {}, 'why', {});
-nScans = 0; last = struct('x', [], 'y', []);
+nScans = 0; last = struct('x', [], 'y', []); beadXY = [NaN NaN];
 V = makeWindow();
 banner(sprintf('Start: bead (%.3f, %.3f), z0 %.3f, dz %.2f um; %s %s, %s %s', c, o.z0, o.dz, ...
     o.matchMirror, mat2str(start.match), o.symMirror, mat2str(start.sym)));
 fprintf('alignGreenTwoZ: start counters %s %s, %s %s (to go back: PiezoMirrors.get(''%s'').moveTo(%s))\n', ...
     o.matchMirror, mat2str(start.match), o.symMirror, mat2str(start.sym), o.matchMirror, mat2str(start.match));
+
+% ---------------- the xy scan: where is the bead ----------------
+if o.xyFirst, findBead(); end
 
 % ---------------- the rounds ----------------
 stopReason = sprintf('maxRounds (%d) reached', o.maxRounds);
@@ -177,7 +186,7 @@ end
 endPos = struct('match', mir.match.getPosition(), 'sym', mir.sym.getPosition());
 txt = summaryLines();
 res = struct('ok', aligned, 'stopped', stopped, 'stopReason', stopReason, 'rounds', iRound, 'steps', steps, ...
-    'history', hist, 'centre', c, 'z', zs, 'start', start, 'end', endPos, 'summary', {txt}, 'opts', o, 'outDir', '');
+    'history', hist, 'bead', beadXY, 'centre', c, 'z', zs, 'start', start, 'end', endPos, 'summary', {txt}, 'opts', o, 'outDir', '');
 fprintf('alignGreenTwoZ: %s\n%s\n', stopReason, strjoin(txt, newline));
 if o.live && isgraphics(V.fig)
     set(V.banner, 'BackgroundColor', ifelse(aligned, [0.85 1 0.85], [1 0.88 0.75]));
@@ -344,9 +353,76 @@ end
         end
     end
 
+    function findBead()
+        % an xy scan at z0 around centre; the bead's middle -> c
+        oo = struct('kind', 'xy', 'dir', '', 'half', o.xyHalf, 'n', o.xyPoints, ...
+            'pixelTime', o.pixelTime, 'fastScan', o.fastScan, 'autoSave', o.autoSave);
+        for attempt = 1:2
+            if stopped, return; end
+            banner(sprintf('xy scan at z0 %.3f around (%.3f, %.3f): where is the bead? (try %d)', o.z0, o.centre, attempt));
+            nScans = nScans + 1;
+            try
+                if ~isempty(o.scanFcn), S = o.scanFcn(o.centre, o.z0, oo); else, S = labScan(o.centre, o.z0, oo); end
+            catch e
+                S = struct('img', zeros(o.xyPoints), 'x', [], 'y', []);
+                warning('alignGreenTwoZ:scan', 'xy scan failed: %s', e.message);
+            end
+            n = o.xyPoints;
+            if ~isfield(S, 'x') || numel(S.x) ~= n, S.x = o.centre(1) + linspace(-o.xyHalf, o.xyHalf, n); end
+            if ~isfield(S, 'y') || numel(S.y) ~= n, S.y = o.centre(2) + linspace(-o.xyHalf, o.xyHalf, n); end
+            B = beadSpot(double(S.img), double(S.x(:)'), double(S.y(:)'));
+            if B.ok && hypot(B.x - o.centre(1), B.y - o.centre(2)) > o.maxShift
+                B.ok = false; B.msg = sprintf('found %.2f um from centre (more than maxShift %.1f)', ...
+                    hypot(B.x - o.centre(1), B.y - o.centre(2)), o.maxShift);
+            end
+            showXY(S, B);
+            if B.ok
+                c = [B.x B.y];
+                beadXY = c;
+                fprintf('alignGreenTwoZ: the bead at (%.3f, %.3f) (xy scan at z0; %+.3f, %+.3f from centre)\n', ...
+                    c, c - o.centre);
+                return;
+            end
+            fprintf('  xy scan: no bead (%s)\n', B.msg);
+        end
+        lostMsg = sprintf('STOPPED: no bead in the xy scan at z0 %.3f twice (%s); the mirrors did not move', o.z0, B.msg);
+        stopped = true;
+        banner(lostMsg);
+    end
+
+    function showXY(S, B)
+        if ~o.live || ~isgraphics(V.fig), return; end
+        h = V.xy; cla(h);
+        imagesc(h, S.x, S.y, S.img); axis(h, 'xy', 'image'); colormap(h, parula); hold(h, 'on');
+        plot(h, o.centre(1), o.centre(2), 'wx', 'MarkerSize', 10, 'LineWidth', 1.5);
+        if B.ok, plot(h, B.x, B.y, 'r+', 'MarkerSize', 14, 'LineWidth', 2); end
+        hold(h, 'off'); xlabel(h, 'x [\mum]'); ylabel(h, 'y [\mum]');
+        if B.ok, t2 = sprintf('+ bead (%.3f, %.3f)', B.x, B.y); else, t2 = ['NO bead: ' B.msg]; end
+        title(h, {sprintf('xy at z0 %.3f (x: centre)', o.z0), t2}, 'FontSize', 9);
+        drawnow;
+    end
+
     function S = labScan(cc, z, oo)
         sp = StageScanParams();
         hw = oo.half;
+        if strcmp(oo.kind, 'xy')
+            sp.from = [cc(1) - hw, cc(2) - hw, z]; sp.to = [cc(1) + hw, cc(2) + hw, z];
+            sp.numPoints = [oo.n oo.n 1]; sp.isFixed = [false false true];
+            sp.fixedPos = [cc(1) cc(2) z];
+            sp.pixelTime = oo.pixelTime; sp.continuous = false; sp.fastScan = oo.fastScan;
+            sp.autoSave = oo.autoSave; sp.isMWContrastScan = false;
+            if ~isequal(scanner.mStageName, stageName), scanner.switchTo(stageName); end
+            scanner.startScan(sp);
+            img = scanner.mScan;
+            xv = sp.getFirstScanAxisVector(); yv = sp.getSecondScanAxisVector();
+            nx = numel(xv); ny = numel(yv);
+            if isempty(img) || ~isnumeric(img), img = zeros(ny, nx); end
+            img = double(img(:, :, 1));
+            if isequal(size(img), [nx ny]) && nx ~= ny, img = img'; end     % (rows must be y)
+            if ~isequal(size(img), [ny nx]), img = zeros(ny, nx); end
+            S = struct('img', img, 'x', double(xv(:))', 'y', double(yv(:))');
+            return;
+        end
         if strcmp(oo.dir, 'y')
             sp.from = [cc(1), cc(2) - hw, z]; sp.to = [cc(1), cc(2) + hw, z];
             sp.numPoints = [1 oo.n 1]; sp.isFixed = [true false true];
@@ -386,8 +462,9 @@ end
         uicontrol(V.fig, 'Style', 'pushbutton', 'String', 'STOP', 'Units', 'normalized', ...
             'Position', [0.885 0.955 0.105 0.04], 'FontWeight', 'bold', 'BackgroundColor', [1 0.8 0.8], ...
             'Callback', @(~, ~) doStop());
-        V.ax.x = axes(V.fig, 'Position', [0.05 0.55 0.42 0.36]);
-        V.ax.y = axes(V.fig, 'Position', [0.55 0.55 0.42 0.36]);
+        V.xy = axes(V.fig, 'Position', [0.04 0.55 0.24 0.36]);
+        V.ax.x = axes(V.fig, 'Position', [0.34 0.55 0.30 0.36]);
+        V.ax.y = axes(V.fig, 'Position', [0.69 0.55 0.30 0.36]);
         V.hm = axes(V.fig, 'Position', [0.05 0.08 0.42 0.36]);
         V.hs = axes(V.fig, 'Position', [0.55 0.08 0.42 0.36]);
     end
@@ -505,6 +582,30 @@ F.skew = (F.sR - F.sL) / (F.sR + F.sL);
 if F.mu < x(1) || F.mu > x(end), F.msg = 'peak outside the line'; return; end
 if F.A < 3 * max(noise, eps), F.msg = 'fit below the noise'; return; end
 F.ok = true;
+end
+
+function B = beadSpot(img, x, y)
+% the bright bead in an xy scan (rows = y): the brightest point of the
+% 3x3-smoothed image, refined by the centroid of the light above half its
+% height within 0.5 um of it
+B = struct('ok', false, 'x', NaN, 'y', NaN, 'msg', '');
+if isempty(img) || all(img(:) == img(1)), B.msg = 'empty or flat scan'; return; end
+k = ones(3) / 9;
+sm = conv2(img, k, 'same');
+bg = median(img(:));
+noise = 1.4826 * median(abs(img(:) - bg));          % (robust spread of the image)
+[pk, i0] = max(sm(:));
+[iy, ix] = ind2sub(size(sm), i0);
+if pk - bg < max(5 * noise / 3, eps)                 % (noise of a 3x3 mean = noise / 3)
+    B.msg = sprintf('nothing bright: top %.1f over background %.1f', pk, bg); return;
+end
+[XX, YY] = meshgrid(x, y);
+w = img - bg;
+near = hypot(XX - x(ix), YY - y(iy)) <= 0.5;
+w(~near | w < 0.5 * (pk - bg)) = 0;
+if sum(w(:)) <= 0, B.x = x(ix); B.y = y(iy);
+else, B.x = sum(w(:) .* XX(:)) / sum(w(:)); B.y = sum(w(:) .* YY(:)) / sum(w(:)); end
+B.ok = true;
 end
 
 function v = asymModel(p, x)

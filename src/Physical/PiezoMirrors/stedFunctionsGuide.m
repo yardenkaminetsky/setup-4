@@ -226,6 +226,8 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %% ======================= F. GREEN ON A GOLD BEAD, TWO HEIGHTS (scans) =======================
 
 %% alignGreenTwoZ - lines at z0 - dz and z0 + dz on a gold bead
+% First: an xy scan at z0 (xyHalf 1.5 um, 31 x 31) finds the bead; the lines start
+% there. No bead: scanned again, then the run stops (xyFirst false = skip it).
 % Per axis (x, then y), per round:
 %   1. green1: x lines at -dz and +dz; the peaks (asymmetric Gaussian fit)
 %      brought on top of each other: |peak(+dz) - peak(-dz)| <= tol.
@@ -244,6 +246,7 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   tol 0.05              um, peak match;  symTol 0.05  skew at +dz
 %   aimFrac 0.5           once moving, aim inside 50% of the tol
 %   matchMirror 'green1', symMirror 'green2', mirrorAxes [1 2], axes 'xy'
+%   xyFirst true, xyHalf 1.5, xyPoints 31, maxShift 1.5 (um from centre)
 %   maxRounds 4, axisPasses 8, lineHalf 2.0 um, linePoints 41, pixelTime 0.015, fastScan true
 %   probeStep 50, maxProbe 400, minStep 5, maxStep 200, gain 0.8, maxMoves 15
 %   maxTravel 1500 (steps from the start, per mirror axis), dimFrac 0.3

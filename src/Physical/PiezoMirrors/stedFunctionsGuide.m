@@ -260,6 +260,7 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %     each part, at the + edge (go - side / skip / stop), at the best (go / stay / stop).
 %     Near tol (|value| <= fineZone 3 x tol): steps of sweepFine 20 instead of 50.
 %     The side that improved in the last sweep (same mirror, same axis) goes first.
+%     Kept between runs in dirFile (greenTwoZ_lastDirs.mat in piezoMirrorCalibration).
 %     A sweep point within tol: the sweep stops and stays there.
 %     Crossed 0 without a point within tol: back in steps of crossStep 20 (crossMax 5)
 %     until within tol (then stays).

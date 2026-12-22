@@ -28,7 +28,7 @@ M = struct('L0', [0.10 -0.08], 'k11', [1.0e-3 -0.9e-3], 'k12', [2e-4 -2e-4], ...
 c0 = ctrl.getPosition(1:4);
 common = struct('centre', bead(1:2) + [0.1 -0.1], 'z0', bead(3), 'scanFcn', @fakeScan, 'settle_s', 0, ...
     'outDir', '', 'live', false, ...
-    'mode', 'estimate', 'symTol', 0.05, 'linePoints', 61, 'askMoves', false, 'dimKcps', 18, 'symProbeSteps', 3, 'probeStep', 40, 'symStep', 40, 'maxStep', 200, 'maxTravel', 1500);     % (the simulated bead changes ~10x faster per step than the real one)
+    'mode', 'estimate', 'dirFile', '', 'symTol', 0.05, 'linePoints', 61, 'askMoves', false, 'dimKcps', 18, 'symProbeSteps', 3, 'probeStep', 40, 'symStep', 40, 'maxStep', 200, 'maxTravel', 1500);     % (the simulated bead changes ~10x faster per step than the real one)
 
 % 1. both axes: aligned, the true peaks matched and +dz symmetric
 res = alignGreenTwoZ(common);
@@ -142,6 +142,15 @@ res14 = alignGreenTwoZ(o14);
 hb = res14.history(contains({res14.history.step}, 'back over 0'));
 s14 = res14.steps(contains({res14.steps.why}, 'stayed there'));
 check(~isempty(hb) && ~isempty(s14), sprintf('crossed 0: %d small steps back, %d parts stayed within tol (%s)', numel(hb), numel(s14), res14.stopReason));
+
+% the directions are kept between runs (dirFile)
+dFile = [tempname '_dirs.mat'];
+resetMirrors();
+o15 = o11; o15.dirFile = dFile; o15.maxRounds = 1; o15.axisPasses = 1;
+alignGreenTwoZ(o15);
+Ld = struct('dirs', struct()); if exist(dFile, 'file'), Ld = load(dFile); end
+check(isfield(Ld.dirs, 'sym_x') || isfield(Ld.dirs, 'match_x'), sprintf('directions saved: %s', strjoin(fieldnames(Ld.dirs)', ', ')));
+if exist(dFile, 'file'), delete(dFile); end
 
 % you: skip the - side, stay where it is
 resetMirrors();

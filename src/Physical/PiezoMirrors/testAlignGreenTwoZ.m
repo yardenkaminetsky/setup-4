@@ -34,7 +34,7 @@ common = struct('centre', bead(1:2) + [0.1 -0.1], 'z0', bead(3), 'scanFcn', @fak
 res = alignGreenTwoZ(common);
 [L, S] = truth();
 check(res.ok && contains(res.stopReason, 'aligned'), sprintf('aligned: %s (rounds %d)', res.stopReason, res.rounds));
-check(all(abs(2 * 1.5 * L) <= 0.07), sprintf('true peak difference x %+.3f, y %+.3f um', 3 * L));
+check(all(abs(1.5 * L) <= 0.07), sprintf('true peak difference x %+.3f, y %+.3f um', 1.5 * L));
 check(all(abs(S) <= 0.07), sprintf('true skew at +dz x %+.3f, y %+.3f', S));
 c1 = ctrl.getPosition(1:4);
 check(all(c1 ~= c0), sprintf('both green mirrors, both axes moved: %s -> %s', mat2str(c0), mat2str(c1)));
@@ -49,7 +49,7 @@ check(isfield(res, 'bead') && norm(res.bead - bead(1:2)) <= 0.05, sprintf('xy sc
 % 1i. the xz scan: z0 0.8 um off -> the brightest z is the bead's focus
 o13 = common; o13.z0 = bead(3) + 0.8; o13.axes = 'x'; o13.maxRounds = 1; o13.axisPasses = 1;
 res13 = alignGreenTwoZ(o13);
-check(~isempty(res13.xz) && abs(mean(res13.z) - bead(3)) <= 0.1 && abs(diff(res13.z) - 3) < 1e-9, ...
+check(~isempty(res13.xz) && abs(res13.z(1) - bead(3)) <= 0.1 && abs(diff(res13.z) - 1.5) < 1e-9, ...
     sprintf('xz scan: brightest z %.3f (true %.3f, started at %.3f); lines at %s', ifelse(isempty(res13.xz), NaN, res13.xz.zBest), ...
     bead(3), o13.z0, mat2str(res13.z, 7)));
 
@@ -127,8 +127,8 @@ res11 = alignGreenTwoZ(o11);
 sw = res11.steps(contains({res11.steps.why}, 'sweep: best'));
 h11 = res11.history(contains({res11.history.step}, 'sweep'));
 dc = diff(arrayfun(@(hh) hh.counter(1), h11(strcmp({h11.mirror}, 'green1'))));
-check(~res11.stopped && ~isempty(sw) && abs(3 * L(1)) <= 0.1 && abs(S(1)) <= 0.1 && all(contains({sw.why}, 'edges + ')), ...
-    sprintf('sweep: %s; %d sweeps, true peak difference %+.3f, skew %+.3f; e.g. %s', res11.stopReason, numel(sw), 3 * L(1), S(1), ...
+check(~res11.stopped && ~isempty(sw) && abs(1.5 * L(1)) <= 0.1 && abs(S(1)) <= 0.1 && all(contains({sw.why}, 'edges + ')), ...
+    sprintf('sweep: %s; %d sweeps, true peak difference %+.3f, skew %+.3f; e.g. %s', res11.stopReason, numel(sw), 1.5 * L(1), S(1), ...
     ifelse(isempty(sw), '-', sw(1).why)));
 check(~isempty(dc) && mean(abs(dc) == 4) >= 0.7, ...
     sprintf('sweep steps of 4: %d of %d (the others: back to the start between the sides) %s', sum(abs(dc) == 4), numel(dc), mat2str(unique(dc))));
@@ -212,9 +212,9 @@ ok = nFail == 0;
     end
 
     function S = oneFlat(c, z, oo)
-        % the first x line at -dz comes back flat twice; the rest is the bead
+        % the first x line at z0 comes back flat twice; the rest is the bead
         S = fakeScan(c, z, oo);
-        if strcmp(oo.kind, 'line') && z < bead(3) && nFlat < 2
+        if strcmp(oo.kind, 'line') && z < bead(3) + 0.5 && nFlat < 2
             nFlat = nFlat + 1; S.p = 5 + randn(size(S.p)) * 0.8;
         end
     end

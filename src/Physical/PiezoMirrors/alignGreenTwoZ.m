@@ -1,6 +1,6 @@
 function res = alignGreenTwoZ(opts)
 % alignGreenTwoZ - GREEN alignment on a gold bead with line scans at two
-% heights, z0 - dz and z0 + dz (the user, 22 Dec 2026). Green code only:
+% heights, z0 and z0 + dz (the user, 22 Dec 2026; was z0 - dz and z0 + dz). Green code only:
 % it moves only green1 and green2.
 %
 %   res = alignGreenTwoZ(struct('centre', [3324.93 734.28], 'z0', 4906.5));
@@ -15,10 +15,10 @@ function res = alignGreenTwoZ(opts)
 % bead found (or more than maxShift from centre): scanned again; still not:
 % the run stops. (xyFirst false: no xy scan, the lines start at centre.)
 % Per round, for x and then y (axes 'xy'):
-%   2. MATCH (green1, after the symmetry): an x line at z0 - dz and one at z0 + dz. Each peak is
+%   2. MATCH (green1, after the symmetry): an x line at z0 and one at z0 + dz. Each peak is
 %      found with an asymmetric Gaussian (a different width on each side, so
 %      a one-sided profile still gives its top). green1 moves until the +dz
-%      peak is above the -dz peak: |peak(+dz) - peak(-dz)| <= tol (0.05 um).
+%      peak is above the z0 peak: |peak(+dz) - peak(z0)| <= tol (0.05 um).
 %   1. SYMMETRY (green2, FIRST in each pass - the user, 22 Dec): only x lines at z0 + dz. green2 moves until that
 %      line is symmetric: |skew| <= symTol (0.05), skew = (wR - wL)/(wR + wL),
 %      wL / wR measured on the POINTS (22 Dec): from the peak (the fit gives only
@@ -141,7 +141,7 @@ if isempty(o.centre) || numel(o.centre) ~= 2, error('alignGreenTwoZ:centre', 'Gi
 if isempty(o.z0), error('alignGreenTwoZ:z0', 'Give z0 (um): the bead''s focus.'); end
 c = double(o.centre(:)');
 lastTyped = [];                  % the number you typed last in the move box
-zs = o.z0 + [-1 1] * o.dz;
+zs = o.z0 + [0 1] * o.dz;
 
 % ---------------- state ----------------
 stopped = false; lostMsg = ''; t0 = datetime('now');
@@ -162,7 +162,7 @@ fprintf('alignGreenTwoZ: start counters %s %s, %s %s (to go back: PiezoMirrors.g
 if o.xyFirst
     findBead(o.centre);
     % then an xz scan through the bead: the brightest z is the new z0, an xy
-    % scan there, and -dz / +dz around it (the user, 22 Dec: no questions here)
+    % scan there, lines at z0 and z0 + dz (the user, 22 Dec: no questions here)
     if o.focusFirst && ~stopped
         findFocus();
         if ~stopped, findBead(c); end
@@ -466,11 +466,11 @@ end
     end
 
     function [v, ok, msg] = matchValue(ax)
-        % peak(+dz) - peak(-dz) on lines along ax
+        % peak(+dz) - peak(z0) on lines along ax
         F = scanPair(ax, [1 2]);
         ok = F(1).ok && F(2).ok; msg = [F(1).msg ' ' F(2).msg];
         v = F(2).mu - F(1).mu;
-        show(ax, F, sprintf('match: peak(+dz) - peak(-dz) = %+.3f um', v));
+        show(ax, F, sprintf('match: peak(+dz) - peak(z0) = %+.3f um', v));
     end
 
     function [v, ok, msg] = symValue(ax)
@@ -482,7 +482,7 @@ end
     end
 
     function F = scanPair(ax, which)
-        % lines along ax at the z's in `which` (1 = -dz, 2 = +dz), centred on
+        % lines along ax at the z's in `which` (1 = z0, 2 = z0 + dz), centred on
         % the last peaks; F(i) the fit (empty fits for the ones not scanned)
         F = repmat(emptyFit(), 1, 2);
         prev = last.(ax);
@@ -581,7 +581,7 @@ end
         if d < 0, zb = zv(k) + 0.5 * (prof(k - 1) - prof(k + 1)) / d * (zv(2) - zv(1)); end
         atEdge = k <= 2 || k >= numel(zv) - 1;
         zOld = o.z0;
-        o.z0 = zb; zs = o.z0 + [-1 1] * o.dz;
+        o.z0 = zb; zs = o.z0 + [0 1] * o.dz;
         xzScan = struct('img', img, 'x', xv, 'z', zv, 'zBest', zb, 'zOld', zOld);
         showXZ(xzScan);
         fprintf('alignGreenTwoZ: xz scan: brightest z %.3f (was %.3f, %+.3f)%s; lines at %.3f and %.3f\n', zb, zOld, zb - zOld, ...
@@ -592,9 +592,9 @@ end
         if ~o.live || ~isgraphics(V.fig), return; end
         h = V.ax.x; clearAx(h);
         imagesc(h, X.x, X.z, X.img); axis(h, 'xy'); colormap(h, parula); hold(h, 'on');
-        yline(h, X.zBest, 'r-', 'LineWidth', 1.5); yline(h, X.zBest - o.dz, 'w--'); yline(h, X.zBest + o.dz, 'w--');
+        yline(h, X.zBest, 'r-', 'LineWidth', 1.5); yline(h, X.zBest + o.dz, 'w--');
         hold(h, 'off'); xlabel(h, 'x [\mum]'); ylabel(h, 'z [\mum]');
-        title(h, sprintf('xz: brightest z %.3f (red), -dz / +dz (white)', X.zBest), 'FontSize', 9);
+        title(h, sprintf('xz: brightest z %.3f (red) = z0, +dz (white)', X.zBest), 'FontSize', 9);
         drawnow;
     end
 
@@ -794,7 +794,7 @@ end
     function V = makeWindow()
         V = struct('fig', []);
         if ~o.live, return; end
-        V.fig = figure('Name', 'alignGreenTwoZ (green: match the peaks at -dz / +dz, then make +dz symmetric)', ...
+        V.fig = figure('Name', 'alignGreenTwoZ (green: match the peaks at z0 / +dz, then make +dz symmetric)', ...
             'NumberTitle', 'off', 'Color', 'w', 'Position', [60 60 1250 760], 'CloseRequestFcn', @onClose);
         V.banner = uicontrol(V.fig, 'Style', 'text', 'Units', 'normalized', 'Position', [0.01 0.955 0.86 0.04], ...
             'FontSize', 11, 'FontWeight', 'bold', 'HorizontalAlignment', 'left', 'BackgroundColor', [0.92 0.95 1]);
@@ -811,7 +811,7 @@ end
     function show(ax, F, ttl)
         if ~o.live || ~isgraphics(V.fig), return; end
         h = V.ax.(ax); clearAx(h); hold(h, 'on');
-        cols = {[0.2 0.4 0.9], [0.9 0.3 0.2]}; names = {'-dz', '+dz'}; hp = gobjects(0);
+        cols = {[0.2 0.4 0.9], [0.9 0.3 0.2]}; names = {'z0', '+dz'}; hp = gobjects(0);
         for i = 1:2
             if isempty(F(i).pos), continue; end
             hp(end + 1) = plot(h, F(i).pos, F(i).p, '.', 'Color', cols{i}, 'MarkerSize', 10, 'DisplayName', names{i}); %#ok<AGROW>
@@ -848,7 +848,7 @@ end
             yline(h, 0, 'k-', 'HandleVisibility', 'off');
             hold(h, 'off');
             xlabel(h, sprintf('%s counter [steps]', ifelse(pp == 1, o.matchMirror, o.symMirror)));
-            if pp == 1, ylabel(h, 'peak(+dz) - peak(-dz) [\mum]'); title(h, sprintf('match (%s), tol %.3f um', o.matchMirror, tl));
+            if pp == 1, ylabel(h, 'peak(+dz) - peak(z0) [\mum]'); title(h, sprintf('match (%s), tol %.3f um', o.matchMirror, tl));
             else, ylabel(h, 'skew at +dz'); title(h, sprintf('symmetry (%s), tol %.3f', o.symMirror, tl)); end
             if any(sel), legend(h, 'Location', 'best'); end
         end

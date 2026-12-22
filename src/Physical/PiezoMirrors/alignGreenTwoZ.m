@@ -27,7 +27,10 @@ function res = alignGreenTwoZ(opts)
 %   The lines follow the bead: an x line is centred on the last x peaks and
 %   runs at the last y peak (the y lines update it), and the other way round.
 % NO FIT on a line (no peak above the noise, peak outside the line): that
-% line is scanned once more; still no fit: the run STOPS (mirrors stay).
+% line is scanned once more; still no fit: a question: click the
+% peak on the graph yourself (the fit is then made around your click), or
+% Stop. The same for the xy scan: click the bead in the picture. (askPeak
+% false: it just stops.)
 %
 % HOW A MIRROR IS STEERED (closed loop, no step table needed): the value is
 % measured, the mirror makes a probe move (probeStep 50 steps, doubled until
@@ -49,9 +52,10 @@ function res = alignGreenTwoZ(opts)
 %   stage's z), dz 1.5, tol 0.05 (um), symTol 0.05, matchMirror 'green1',
 %   symMirror 'green2', mirrorAxes [1 2], axes 'xy' ('x', 'y', 'yx'),
 %   maxRounds 4, axisPasses 8, xyFirst true, xyHalf 1.5 (um), xyPoints 31,
-%   maxShift 1.5 (um, the bead found at most this far from centre), lineHalf 2.0 (um), linePoints 41, pixelTime 0.015,
+%   maxShift 1.5 (um, the bead found at most this far from centre), lineHalf 3.0 (um, a 6 um line), linePoints 61, pixelTime 0.015,
 %   fastScan false (slow scans), autoSave [] (= the GUI's box), probeStep 50, maxProbe 400,
 %   minStep 5, maxStep 200, gain 0.8, maxMoves 15, maxTravel 1500,
+%   askPeak true (no peak found: you click it), pickFcn [] (tests),
 %   dimFrac 0.3, aimFrac 0.5, settle_s 0.2, live true, outDir
 %   'C:\lab\piezoMirrorCalibration', json, stageName '', scanFcn [] (tests:
 %   S = scanFcn(c, z, oo), oo.kind 'line', oo.dir 'x'|'y', oo.half, oo.n;
@@ -63,10 +67,10 @@ function res = alignGreenTwoZ(opts)
 
 if nargin < 1 || isempty(opts), opts = struct(); end
 o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matchMirror', 'green1', ...
-    'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'maxShift', 1.5, 'lineHalf', 2.0, ...
-    'linePoints', 41, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 50, ...
+    'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'maxShift', 1.5, 'lineHalf', 3.0, ...
+    'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 50, ...
     'maxProbe', 400, 'minStep', 5, 'maxStep', 200, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 1500, ...
-    'dimFrac', 0.3, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
+    'askPeak', true, 'pickFcn', [], 'dimFrac', 0.3, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
 fn = fieldnames(opts);
 for k = 1:numel(fn)
@@ -307,10 +311,19 @@ end
                 S = scanLine(ax, cc, zs(i));
                 F(i) = asymGauss(S.pos, S.p);
                 if ~F(i).ok
-                    lostMsg = sprintf(['STOPPED: no fit on the %s line at z %.3f twice (%s) - the bead is lost ' ...
-                        'or the line is off it; the mirrors stay here'], ax, zs(i), F(i).msg);
-                    stopped = true;
-                    banner(lostMsg);
+                    % still no fit: YOU click the peak (or stop)
+                    why = F(i).msg;
+                    pk = pickPeak('line', struct('ax', ax, 'z', zs(i), 'pos', S.pos, 'p', S.p, 'why', why));
+                    if ~isempty(pk)
+                        F(i) = fitAt(S.pos, S.p, pk);
+                        fprintf('  %s line at z %.3f: peak chosen by hand at %.3f (fit there: skew %+.3f)\n', ax, zs(i), pk, F(i).skew);
+                    end
+                    if isempty(pk) || ~F(i).ok
+                        lostMsg = sprintf(['STOPPED: no fit on the %s line at z %.3f twice (%s), and no peak ' ...
+                            'chosen by hand; the mirrors stay here'], ax, zs(i), why);
+                        stopped = true;
+                        banner(lostMsg);
+                    end
                 end
             end
             F(i).z = zs(i); F(i).pos = S.pos; F(i).p = S.p;
@@ -385,9 +398,45 @@ end
             end
             fprintf('  xy scan: no bead (%s)\n', B.msg);
         end
-        lostMsg = sprintf('STOPPED: no bead in the xy scan at z0 %.3f twice (%s); the mirrors did not move', o.z0, B.msg);
+        pk = pickPeak('xy', struct('img', S.img, 'x', S.x, 'y', S.y, 'why', B.msg));
+        if ~isempty(pk)
+            c = pk(:)'; beadXY = c;
+            fprintf('alignGreenTwoZ: the bead chosen by hand at (%.3f, %.3f)\n', c);
+            showXY(S, struct('ok', true, 'x', c(1), 'y', c(2), 'msg', ''));
+            return;
+        end
+        lostMsg = sprintf('STOPPED: no bead in the xy scan at z0 %.3f twice (%s), none chosen by hand; the mirrors did not move', o.z0, B.msg);
         stopped = true;
         banner(lostMsg);
+    end
+
+    function pk = pickPeak(kind, D)
+        % the peak by hand: [] = stop. Tests: o.pickFcn(kind, D).
+        pk = [];
+        if ~isempty(o.pickFcn), pk = o.pickFcn(kind, D); return; end
+        if ~o.live || ~isgraphics(V.fig) || stopped || ~o.askPeak, return; end
+        if strcmp(kind, 'xy')
+            h = V.xy; S0 = struct('img', D.img, 'x', D.x, 'y', D.y);
+            showXY(S0, struct('ok', false, 'x', NaN, 'y', NaN, 'msg', D.why));
+            q = sprintf('No bead found in the xy scan (%s). Click the bead in the xy picture?', D.why);
+        else
+            h = V.ax.(D.ax); cla(h);
+            plot(h, D.pos, D.p, 'k.-'); xlabel(h, sprintf('%s [\\mum]', D.ax)); ylabel(h, 'kcps');
+            title(h, sprintf('%s line at z %.3f: NO peak found - click it', D.ax, D.z), 'FontSize', 9);
+            q = sprintf('No peak found on the %s line at z %.3f (%s). Click the peak on the graph?', D.ax, D.z, D.why);
+        end
+        banner(q);
+        a = questdlg(q, 'alignGreenTwoZ: peak by hand', 'Click it', 'Stop', 'Click it');
+        if ~strcmp(a, 'Click it') || ~isgraphics(h), return; end
+        banner('Click the peak in the marked graph (one click) ...');
+        figure(V.fig); axes(h); %#ok<LAXES>
+        try
+            [gx, gy] = ginput(1);
+        catch
+            return;            % (window closed)
+        end
+        if isempty(gx), return; end
+        if strcmp(kind, 'xy'), pk = [gx gy]; else, pk = gx; end
     end
 
     function showXY(S, B)
@@ -589,6 +638,23 @@ F.skew = (F.sR - F.sL) / (F.sR + F.sL);
 if F.mu < x(1) || F.mu > x(end), F.msg = 'peak outside the line'; return; end
 if F.A < 3 * max(noise, eps), F.msg = 'fit below the noise'; return; end
 F.ok = true;
+end
+
+function F = fitAt(x, y, mu0)
+% the asymmetric Gaussian around a peak chosen by hand (mu starts there and
+% may move at most 0.3 um)
+F = emptyFit();
+x = x(:)'; y = y(:)';
+ne = max(2, min(5, floor(numel(y) / 6)));
+b0 = median([y(1:ne) y(end - ne + 1:end)]);
+A0 = max(interp1(x, y, mu0, 'linear', 'extrap') - b0, eps);
+w0 = max(abs(x(2) - x(1)), (x(end) - x(1)) / 10);
+cost = @(p) sum((asymModel(p, x) - y).^2) + 1e12 * (any(p(4:5) <= 0) + (p(2) <= 0) + (abs(p(3) - mu0) > 0.3));
+p = fminsearch(cost, [b0 A0 mu0 w0 w0], optimset('Display', 'off', 'MaxIter', 4000, 'MaxFunEvals', 8000));
+F.b = p(1); F.A = p(2); F.mu = p(3); F.sL = abs(p(4)); F.sR = abs(p(5));
+F.skew = (F.sR - F.sL) / (F.sR + F.sL);
+F.ok = F.A > 0 && F.mu >= x(1) && F.mu <= x(end);
+F.msg = 'peak chosen by hand';
 end
 
 function B = beadSpot(img, x, y)

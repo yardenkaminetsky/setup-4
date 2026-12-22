@@ -20,7 +20,7 @@ cfg.mirrors = { ...
     struct('name', 'green2', 'group', 'green', 'controller', 'green', 'channels', [3 4], 'maxSingleMove', 2000)};
 PiezoMirrors.init(cfg);
 ctrl = PiezoMirrors.get('green1').controller;
-G = [0 0 0 0]; lastC = ctrl.getPosition(1:4); nLost = 0;
+G = [0 0 0 0]; lastC = ctrl.getPosition(1:4); nLost = 0; nPick = 0; nFlat = 0;
 
 bead = [3324.9 734.3 4906.5];
 M = struct('L0', [0.10 -0.08], 'k11', [1.0e-3 -0.9e-3], 'k12', [2e-4 -2e-4], ...
@@ -50,6 +50,13 @@ s1 = res.steps([res.steps.round] == 1);
 ix = find([s1.axis] == 'x'); iy = find([s1.axis] == 'y');
 check(~isempty(ix) && ~isempty(iy) && max(ix) < min(iy), sprintf('round 1: x passes %s, then y passes %s', ...
     mat2str(unique([s1(ix).pass])), mat2str(unique([s1(iy).pass]))));
+
+% 1d. a line with no peak: you click it (pickFcn), the run goes on
+resetMirrors();
+nPick = 0;
+o7 = common; o7.axes = 'x'; o7.maxRounds = 1; o7.axisPasses = 1; o7.scanFcn = @oneFlat; o7.pickFcn = @pickTrue;
+res7 = alignGreenTwoZ(o7);
+check(nPick == 1 && ~contains(res7.stopReason, 'STOPPED'), sprintf('no peak: chosen by hand (%d), the run went on: %s', nPick, res7.stopReason));
 
 % 1c. the bead is lost: the line is scanned again, then the run stops
 resetMirrors();
@@ -119,6 +126,20 @@ ok = nFail == 0;
         sg = s * (1 - sk) * (pos < mu) + s * (1 + sk) * (pos >= mu);
         p = 5 + 60 * exp(-(pos - mu).^2 ./ (2 * sg.^2)) + randn(size(pos)) * 0.8;
         S = struct('p', p, 'pos', pos);
+    end
+
+    function S = oneFlat(c, z, oo)
+        % the first x line at -dz comes back flat twice; the rest is the bead
+        S = fakeScan(c, z, oo);
+        if strcmp(oo.kind, 'line') && z < bead(3) && nFlat < 2
+            nFlat = nFlat + 1; S.p = 5 + randn(size(S.p)) * 0.8;
+        end
+    end
+
+    function pk = pickTrue(kind, D) %#ok<INUSL>
+        nPick = nPick + 1;
+        [~, i] = max(conv(D.p, ones(1, 5) / 5, 'same')); pk = D.pos(i);
+        if nPick == 1, pk = bead(1) - 0.1; end      % (near the true peak)
     end
 
     function S = flatScan(c, ~, oo)

@@ -250,7 +250,7 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   xyFirst true, xyHalf 1.5, xyPoints 31, maxShift 1.5 (um from centre)
 %   focusFirst false (true: after the xy scan an xz scan (x +- xzHalf 3.0, z0 +- zHalf 3.0 um; xzPoints 25 on both), the
 %     brightest z = new z0, an xy scan there; no questions)
-%   maxRounds 4, axisPasses 8, lineHalf 3.0 um, linePoints 61, pixelTime 0.015, fastScan false
+%   maxRounds 4, axisPasses 8, lineHalf 3.0 um, linePoints 121, pixelTime 0.015, fastScan false
 %   probeStep 500, probeSteps 3 (test steps; only worse = back), minStep 5, maxStep 500, gain 0.8, maxMoves 15
 %   mode 'sweep' (default): each part steps sweepStep 50 to the + side, a scan after
 %     each, until an EDGE; back to the start; the same to the - side; then to the

@@ -253,6 +253,9 @@ end
                 tt(end + 1) = tot; vv(end + 1) = v; %#ok<AGROW>
                 worse = worse && abs(v) > abs(vPrev);
                 if sign(v) ~= sign(vStart), worse = false; break; end      % (crossed 0: past the target, enough)
+                % askMoves: two points with a clear change are enough - the
+                % estimate (direction and amount) comes next, going back included
+                if o.askMoves && abs(v - vStart) >= tol, worse = false; break; end
             end
             if stopped, r.why = 'STOP'; finish(); return; end
             pf = polyfit(tt, vv, 1); rate = pf(1);
@@ -278,10 +281,16 @@ end
         while ~stopped
             if abs(v) <= o.aimFrac * tol, r.reached = true; r.why = sprintf('reached %.0f%% of tol', 100 * o.aimFrac); break; end
             if r.moves >= o.maxMoves, r.why = sprintf('maxMoves (%d)', o.maxMoves); break; end
-            n = -o.gain * v / rate;
-            n = sign(n) * min(ifelse(strcmp(which, 'sym'), o.symStep, o.maxStep), max(o.minStep, abs(n)));
-            n = round(n);
-            n = askMove(ax, label, mName, 'move', n, v, tol);
+            if o.askMoves
+                % the estimate to reach 0 (straight line through the points), not cut: you decide
+                n = -v / rate;
+                n = round(sign(n) * max(o.minStep, abs(n)));
+                n = askMove(ax, label, mName, sprintf('ESTIMATE from the scans so far: %+.3g per step, so %+d steps to reach 0', rate, n), n, v, tol);
+            else
+                n = -o.gain * v / rate;
+                n = sign(n) * min(ifelse(strcmp(which, 'sym'), o.symStep, o.maxStep), max(o.minStep, abs(n)));
+                n = round(n);
+            end
             if stopped, break; end
             if n == 0, r.why = 'you: done with this part'; break; end
             banner(sprintf('round %d, %s %s: %s %+d steps (value %+.3f, aim 0 +- %.3f)', iRound, ax, label, mName, n, v, tol));
@@ -462,7 +471,7 @@ end
             q = sprintf(['round %d, %s %s (%s): %s\nvalue now %+.3f (aim 0 +- %.3f)\n\n' ...
                 'Suggested: %+d steps. Steps to move (+ or -, 0 = done with this part, Cancel = STOP):'], ...
                 iRound, ax, label, mName, what, v, tol, n);
-            if isempty(lastTyped), def = sprintf('%d', n); else, def = sprintf('%d', lastTyped); end
+            if isempty(lastTyped) || startsWith(what, 'ESTIMATE'), def = sprintf('%d', n); else, def = sprintf('%d', lastTyped); end
             banner(sprintf('waiting for you: %s %s %s, suggested %+d', ax, label, what, n));
             cAns = inputdlg(q, 'alignGreenTwoZ: move?', [1 70], {def});
             if isempty(cAns), a = NaN; else, a = str2double(cAns{1}); end

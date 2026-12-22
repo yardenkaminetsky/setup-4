@@ -254,7 +254,7 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   probeStep 500, probeSteps 3 (test steps; only worse = back), minStep 5, maxStep 500, gain 0.8, maxMoves 15
 %   mode 'sweep' (default): each part steps sweepStep 50 to the + side, a scan after
 %     each, until an EDGE; back to the start; the same to the - side; then to the
-%     best point (smallest |value|). EDGES: 10 points in a row worse than the best
+%     best point (smallest |value|). EDGES: 6 points in a row worse than the best
 %     (sweepWorse), bead peak below dimKcps 100, no peak twice, peak within 0.5 um
 %     of a line end (edgeMargin), 2000 steps from the start (sweepMax). Boxes: before
 %     each part, at the + edge (go - side / skip / stop), at the best (go / stay / stop).

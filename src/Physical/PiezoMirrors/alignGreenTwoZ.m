@@ -69,8 +69,8 @@ function res = alignGreenTwoZ(opts)
 %   dirFile 'C:\lab\piezoMirrorCalibration\greenTwoZ_lastDirs.mat' (the side that
 %   improved last, per mirror and axis, kept between runs; '' = not kept),
 %   maxOneMove 400 (no mirror move bigger than this in one go: bigger ones in pieces),
-%   crossStep 20, crossMax 5 (a sweep crossed 0 without a point within tol: back
-%   in steps of 20, at most 5, until within tol), sweepFine 20 (the step when |value| <= fineZone (3) x tol; also the steps CLOSER
+%   crossStep 20, crossMax 5 (crossed 0 without a point within tol: back in steps of
+%   sweepStep 50, of 20 when |value| <= fineZone x tol, at most 5, until within tol), sweepFine 20 (the step when |value| <= fineZone (3) x tol; also the steps CLOSER
 %   after the move to the best point: at most fineMax 30, the other way after fineWorse 6 worse), sweepWorse 10, edgeMargin 0.5 um, bestRetries 8 (not within tol at the best
 %   point: to the start and to it again, up to 8 times); mode 'estimate' = test steps + estimate (steer()),
 %   dimKcps 100 (stop a part when the bead peak, above background, is below
@@ -310,9 +310,9 @@ end
                     % crossed 0 between the last two points but not within tol:
                     % back in small steps (crossStep 20) until within tol (the user, 22 Dec)
                     vFar = v;
-                    if crossBack(sd, vPrev), inTol = true; edges{ie} = sprintf('crossed 0, back in steps of %d: within tol (%+.3f): staying', o.crossStep, v); end
+                    if crossBack(sd, vPrev), inTol = true; edges{ie} = sprintf('crossed 0, back: within tol (%+.3f): staying', v); end
                     if inTol || stopped, break; end
-                    edges{ie} = sprintf('crossed 0 (%+.3f -> %+.3f), back in steps of %d: none within tol', vPrev, vFar, o.crossStep);
+                    edges{ie} = sprintf('crossed 0 (%+.3f -> %+.3f), back (steps of %d, %d close): none within tol', vPrev, vFar, o.sweepStep, o.crossStep);
                     break;
                 end
                 if abs(v) < best, best = abs(v); nW = 0;
@@ -387,9 +387,10 @@ end
             % steps of crossStep (20), at most crossMax (5), until within tol;
             % stops if it goes over 0 again (the user, 22 Dec)
             ok = false; vFar0 = v;
-            fprintf('  %s %s (%s): crossed 0 (%+.3f -> %+.3f) - back in steps of %d\n', ax, label, mName, vBefore, vFar0, o.crossStep);
+            fprintf('  %s %s (%s): crossed 0 (%+.3f -> %+.3f) - back (steps of %d, %d when close)\n', ax, label, mName, vBefore, vFar0, o.sweepStep, o.crossStep);
             for kB = 1:o.crossMax
-                nb = -dir * o.crossStep;
+                % far from 0: the normal sweep step; close (|value| <= fineZone x tol): crossStep (20)
+                if abs(v) <= o.fineZone * tol, nb = -dir * o.crossStep; else, nb = -dir * o.sweepStep; end
                 banner(sprintf('round %d, %s %s: crossed 0 - back %s %+d (value %+.3f)', iRound, ax, label, mName, nb, v));
                 if ~move(which, mAx, nb), break; end
                 r.moves = r.moves + 1; r.moved = r.moved + abs(nb); off = off + nb;

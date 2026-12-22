@@ -231,7 +231,9 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %      brought on top of each other: |peak(+dz) - peak(-dz)| <= tol.
 %   2. green2: x lines at +dz only; made symmetric: |skew| <= symTol,
 %      skew = (right width - left width) / (sum) of the fit.
-% Rounds repeat until one starts within tol everywhere and nothing moves.
+% x is repeated (passes, up to axisPasses 8) until nothing moves, THEN y; rounds
+% repeat until one starts within tol everywhere and nothing moves.
+% No fit on a line: scanned once more; still no fit: the run stops.
 % Closed loop: a probe move measures the change per step, then moves of 80%
 % of the predicted way, a scan after each. STOP button / closing the window = stop.
 %   % res = alignGreenTwoZ(struct('centre', [3324.93 734.28], 'z0', 4906.5));
@@ -242,7 +244,7 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   tol 0.05              um, peak match;  symTol 0.05  skew at +dz
 %   aimFrac 0.5           once moving, aim inside 50% of the tol
 %   matchMirror 'green1', symMirror 'green2', mirrorAxes [1 2], axes 'xy'
-%   maxRounds 4, lineHalf 2.0 um, linePoints 41, pixelTime 0.015, fastScan true
+%   maxRounds 4, axisPasses 8, lineHalf 2.0 um, linePoints 41, pixelTime 0.015, fastScan true
 %   probeStep 50, maxProbe 400, minStep 5, maxStep 200, gain 0.8, maxMoves 15
 %   maxTravel 1500 (steps from the start, per mirror axis), dimFrac 0.3
 %   outDir 'C:\lab\piezoMirrorCalibration' (saves greenTwoZAlign_<time>)

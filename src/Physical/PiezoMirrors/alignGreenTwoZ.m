@@ -15,9 +15,14 @@ function res = alignGreenTwoZ(opts)
 %   2. SYMMETRY (green2): only x lines at z0 + dz. green2 moves until that
 %      line is symmetric: |skew| <= symTol (0.05), skew = (wR - wL)/(wR + wL),
 %      wL / wR the fitted widths left / right of the peak (0 = symmetric).
-%   Then the same for y. Rounds repeat (step 2 moves the peaks a little, so
-%   step 1 is checked again) until a whole round starts within both
-%   tolerances and nothing moves ("aligned"), or maxRounds.
+%   Steps 1-2 are repeated on x (passes) until a pass in which nothing
+%   moved (both within tol), at most axisPasses (8); THEN the same for y.
+%   Rounds (x until done, then y until done) repeat until a whole round
+%   starts within tol and nothing moves ("aligned"), or maxRounds (4).
+%   The lines follow the bead: an x line is centred on the last x peaks and
+%   runs at the last y peak (the y lines update it), and the other way round.
+% NO FIT on a line (no peak above the noise, peak outside the line): that
+% line is scanned once more; still no fit: the run STOPS (mirrors stay).
 %
 % HOW A MIRROR IS STEERED (closed loop, no step table needed): the value is
 % measured, the mirror makes a probe move (probeStep 50 steps, doubled until
@@ -38,7 +43,7 @@ function res = alignGreenTwoZ(opts)
 % Options (struct): centre [x y] (um; [] = the stage's), z0 (um; [] = the
 %   stage's z), dz 1.5, tol 0.05 (um), symTol 0.05, matchMirror 'green1',
 %   symMirror 'green2', mirrorAxes [1 2], axes 'xy' ('x', 'y', 'yx'),
-%   maxRounds 4, lineHalf 2.0 (um), linePoints 41, pixelTime 0.015,
+%   maxRounds 4, axisPasses 8, lineHalf 2.0 (um), linePoints 41, pixelTime 0.015,
 %   fastScan true, autoSave [] (= the GUI's box), probeStep 50, maxProbe 400,
 %   minStep 5, maxStep 200, gain 0.8, maxMoves 15, maxTravel 1500,
 %   dimFrac 0.3, aimFrac 0.5, settle_s 0.2, live true, outDir
@@ -52,7 +57,7 @@ function res = alignGreenTwoZ(opts)
 
 if nargin < 1 || isempty(opts), opts = struct(); end
 o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matchMirror', 'green1', ...
-    'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'lineHalf', 2.0, ...
+    'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'lineHalf', 2.0, ...
     'linePoints', 41, 'pixelTime', 0.015, 'fastScan', true, 'autoSave', [], 'probeStep', 50, ...
     'maxProbe', 400, 'minStep', 5, 'maxStep', 200, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 1500, ...
     'dimFrac', 0.3, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
@@ -116,11 +121,11 @@ c = double(o.centre(:)');
 zs = o.z0 + [-1 1] * o.dz;
 
 % ---------------- state ----------------
-stopped = false; t0 = datetime('now');
+stopped = false; lostMsg = ''; t0 = datetime('now');
 rates = containers.Map();      % 'match_x' etc. -> value change per step
 amp0 = containers.Map();       % the bead's height at the start, per line kind
 hist = struct('n', {}, 'round', {}, 'axis', {}, 'step', {}, 'mirror', {}, 'counter', {}, 'value', {}, 'note', {});
-steps = struct('round', {}, 'axis', {}, 'step', {}, 'mirror', {}, 'v0', {}, 'v1', {}, 'moves', {}, 'moved', {}, ...
+steps = struct('round', {}, 'pass', {}, 'axis', {}, 'step', {}, 'mirror', {}, 'v0', {}, 'v1', {}, 'moves', {}, 'moved', {}, ...
     'reached', {}, 'why', {});
 nScans = 0; last = struct('x', [], 'y', []);
 V = makeWindow();
@@ -131,26 +136,41 @@ fprintf('alignGreenTwoZ: start counters %s %s, %s %s (to go back: PiezoMirrors.g
 
 % ---------------- the rounds ----------------
 stopReason = sprintf('maxRounds (%d) reached', o.maxRounds);
-aligned = false; iRound = 0;
+aligned = false; iRound = 0; iPass = 0;
 while iRound < o.maxRounds && ~stopped
     iRound = iRound + 1;
     movedRound = 0;
     for ax = o.axes
+        % this axis again and again until a pass in which nothing moved
+        axisDone = false;
+        for iPass = 1:o.axisPasses
+            if stopped, break; end
+            movedPass = 0;
+            r = steer('match', ax, @() matchValue(ax), o.tol, 'match');           % 1. green1: peaks
+            movedPass = movedPass + r.moved;
+            if stopped, break; end
+            r = steer('sym', ax, @() symValue(ax), o.symTol, 'symmetry');        % 2. green2: symmetric
+            movedPass = movedPass + r.moved;
+            movedRound = movedRound + movedPass;
+            if stopped, break; end
+            if movedPass == 0, axisDone = true; break; end
+        end
         if stopped, break; end
-        % 1. MATCH with the match mirror
-        r = steer('match', ax, @() matchValue(ax), o.tol, 'match');
-        movedRound = movedRound + r.moved;
-        if stopped, break; end
-        % 2. SYMMETRY with the sym mirror
-        r = steer('sym', ax, @() symValue(ax), o.symTol, 'symmetry');
-        movedRound = movedRound + r.moved;
+        if axisDone
+            fprintf('  round %d: %s within tol (pass %d)\n', iRound, ax, iPass);
+        else
+            fprintf('  round %d: %s NOT within tol after %d passes (axisPasses): on to the next\n', iRound, ax, o.axisPasses);
+        end
     end
-    if stopped, stopReason = 'STOP'; break; end
+    if stopped, break; end
     if movedRound == 0
         aligned = true;
         stopReason = sprintf('aligned: round %d started within tol on every axis, nothing moved', iRound);
         break;
     end
+end
+if stopped
+    if ~isempty(lostMsg), stopReason = lostMsg; else, stopReason = 'STOP'; end
 end
 
 % ---------------- the result ----------------
@@ -174,7 +194,7 @@ end
         mAx = o.mirrorAxes(1 + (ax == 'y'));
         key = sprintf('%s_%s', which, ax);
         mName = mir.(which).name;
-        r = struct('round', iRound, 'axis', ax, 'step', label, 'mirror', mName, 'v0', NaN, 'v1', NaN, ...
+        r = struct('round', iRound, 'pass', iPass, 'axis', ax, 'step', label, 'mirror', mName, 'v0', NaN, 'v1', NaN, ...
             'moves', 0, 'moved', 0, 'reached', false, 'why', '');
         [v, okv, msg] = valueFcn();
         record(which, ax, label, v, msg);
@@ -231,7 +251,7 @@ end
         function finish()
             r.v1 = v;
             steps(end + 1) = r;
-            fprintf('  round %d %s %s (%s): %+.3f -> %+.3f, %d moves, %d steps: %s\n', iRound, ax, label, ...
+            fprintf('  round %d pass %d %s %s (%s): %+.3f -> %+.3f, %d moves, %d steps: %s\n', iRound, iPass, ax, label, ...
                 mName, r.v0, r.v1, r.moves, r.moved, r.why);
         end
     end
@@ -272,6 +292,18 @@ end
             if ~isempty(prev) && isfinite(prev(i).mu), cc(1 + (ax == 'y')) = prev(i).mu; end
             S = scanLine(ax, cc, zs(i));
             F(i) = asymGauss(S.pos, S.p);
+            if ~F(i).ok && ~stopped
+                % no fit: the same line once more
+                fprintf('  %s line at z %.3f: no fit (%s) - scanning it again\n', ax, zs(i), F(i).msg);
+                S = scanLine(ax, cc, zs(i));
+                F(i) = asymGauss(S.pos, S.p);
+                if ~F(i).ok
+                    lostMsg = sprintf(['STOPPED: no fit on the %s line at z %.3f twice (%s) - the bead is lost ' ...
+                        'or the line is off it; the mirrors stay here'], ax, zs(i), F(i).msg);
+                    stopped = true;
+                    banner(lostMsg);
+                end
+            end
             F(i).z = zs(i); F(i).pos = S.pos; F(i).p = S.p;
             k = sprintf('%s%d', ax, i);
             if F(i).ok && ~isKey(amp0, k), amp0(k) = F(i).A; end
@@ -425,7 +457,7 @@ end
             o.symMirror, mat2str(start.sym), mat2str(endPos.sym))};
         for ii = 1:numel(steps)
             s = steps(ii);
-            txt{end + 1} = sprintf('round %d %s %-8s %s: %+.3f -> %+.3f, %d moves: %s', s.round, s.axis, ...
+            txt{end + 1} = sprintf('round %d pass %d %s %-8s %s: %+.3f -> %+.3f, %d moves: %s', s.round, s.pass, s.axis, ...
                 s.step, s.mirror, s.v0, s.v1, s.moves, s.why); %#ok<AGROW>
         end
     end

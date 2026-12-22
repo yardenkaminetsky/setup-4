@@ -20,7 +20,7 @@ cfg.mirrors = { ...
     struct('name', 'green2', 'group', 'green', 'controller', 'green', 'channels', [3 4], 'maxSingleMove', 2000)};
 PiezoMirrors.init(cfg);
 ctrl = PiezoMirrors.get('green1').controller;
-G = [0 0 0 0]; lastC = ctrl.getPosition(1:4);
+G = [0 0 0 0]; lastC = ctrl.getPosition(1:4); nLost = 0;
 
 bead = [3324.9 734.3 4906.5];
 M = struct('L0', [0.10 -0.08], 'k11', [1.0e-3 -0.9e-3], 'k12', [2e-4 -2e-4], ...
@@ -40,6 +40,20 @@ check(all(c1 ~= c0), sprintf('both green mirrors, both axes moved: %s -> %s', ma
 check(any(strcmp({res.steps.step}, 'match')) && all(strcmp({res.steps(strcmp({res.steps.step}, 'match')).mirror}, 'green1')) ...
     && all(strcmp({res.steps(strcmp({res.steps.step}, 'symmetry')).mirror}, 'green2')), ...
     'match by green1, symmetry by green2');
+
+% 1b. round 1: all x steps come before any y step
+s1 = res.steps([res.steps.round] == 1);
+ix = find([s1.axis] == 'x'); iy = find([s1.axis] == 'y');
+check(~isempty(ix) && ~isempty(iy) && max(ix) < min(iy), sprintf('round 1: x passes %s, then y passes %s', ...
+    mat2str(unique([s1(ix).pass])), mat2str(unique([s1(iy).pass]))));
+
+% 1c. the bead is lost: the line is scanned again, then the run stops
+resetMirrors();
+nLost = 0;
+o6 = common; o6.axes = 'x'; o6.scanFcn = @flatScan;
+res6 = alignGreenTwoZ(o6);
+check(res6.stopped && contains(res6.stopReason, 'no fit') && nLost == 2, sprintf('bead lost: %d scans, then %s', ...
+    nLost, res6.stopReason));
 
 % 2. x only: the y channels do not move
 resetMirrors();
@@ -93,6 +107,13 @@ ok = nFail == 0;
         sg = s * (1 - sk) * (pos < mu) + s * (1 + sk) * (pos >= mu);
         p = 5 + 60 * exp(-(pos - mu).^2 ./ (2 * sg.^2)) + randn(size(pos)) * 0.8;
         S = struct('p', p, 'pos', pos);
+    end
+
+    function S = flatScan(c, ~, oo)
+        nLost = nLost + 1;
+        a = 1 + strcmp(oo.dir, 'y');
+        pos = c(a) + linspace(-oo.half, oo.half, oo.n);
+        S = struct('p', 5 + randn(size(pos)) * 0.8, 'pos', pos);
     end
 
     function upd()

@@ -124,20 +124,24 @@ c0 = ctrl.getPosition(1:4);
 o11 = common; o11.mode = 'sweep'; o11.axes = 'x'; o11.sweepStep = 4; o11.sweepMax = 160; o11.maxRounds = 4;
 res11 = alignGreenTwoZ(o11);
 [L, S] = truth();
-sw = res11.steps(contains({res11.steps.why}, 'sweep: best'));
+sw = res11.steps(startsWith({res11.steps.why}, 'sweep:'));
+stay = sum(contains({sw.why}, 'stayed there'));
+swB = sw(contains({sw.why}, 'sweep: best'));
 h11 = res11.history(contains({res11.history.step}, 'sweep'));
 dc = diff(arrayfun(@(hh) hh.counter(1), h11(strcmp({h11.mirror}, 'green1'))));
-check(~res11.stopped && ~isempty(sw) && abs(1.5 * L(1)) <= 0.1 && abs(S(1)) <= 0.1 && all(contains({sw.why}, 'edges + ')), ...
-    sprintf('sweep: %s; %d sweeps, true peak difference %+.3f, skew %+.3f; e.g. %s', res11.stopReason, numel(sw), 1.5 * L(1), S(1), ...
-    ifelse(isempty(sw), '-', sw(1).why)));
-check(~isempty(dc) && mean(abs(dc) == 4) >= 0.7, ...
+eg = '-'; if ~isempty(sw), eg = sw(1).why; end
+check(~res11.stopped && ~isempty(sw) && stay > 0 && abs(1.5 * L(1)) <= 0.1 && abs(S(1)) <= 0.1 && all(contains({swB.why}, 'edges + ')), ...
+    sprintf('sweep: %s; %d sweeps (%d stayed at a point within tol), true peak difference %+.3f, skew %+.3f; e.g. %s', ...
+    res11.stopReason, numel(sw), stay, 1.5 * L(1), S(1), eg));
+check(~isempty(dc) && mean(abs(dc) == 4) >= 0.6, ...
     sprintf('sweep steps of 4: %d of %d (the others: back to the start between the sides) %s', sum(abs(dc) == 4), numel(dc), mat2str(unique(dc))));
 % you: skip the - side, stay where it is
 resetMirrors();
-o12 = o11; o12.askMoves = true; o12.askFcn = @sweepAnswers; o12.maxRounds = 1; o12.axisPasses = 1; nAsk = 0; asked = {};
+o12 = o11; o12.tol = 1e-4; o12.symTol = 1e-4; o12.askMoves = true; o12.askFcn = @sweepAnswers; o12.maxRounds = 1; o12.axisPasses = 1; nAsk = 0; asked = {};
 res12 = alignGreenTwoZ(o12);
 sw12 = res12.steps(contains({res12.steps.why}, 'sweep: best'));
-check(~isempty(sw12) && contains(sw12(1).why, '- skipped (you)'), sprintf('sweep: you skipped the - side: %s', ifelse(isempty(sw12), res12.stopReason, sw12(1).why)));
+e12 = res12.stopReason; if ~isempty(sw12), e12 = sw12(1).why; end
+check(~isempty(sw12) && contains(sw12(1).why, '- skipped (you)'), sprintf('sweep: you skipped the - side: %s', e12));
 
 resetMirrors();
 c0 = ctrl.getPosition(1:4);

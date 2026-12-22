@@ -256,7 +256,7 @@ end
         r.v0 = v; r.v1 = v;
         if ~okv, r.why = ['no good fit: ' msg]; fin(); return; end
         if abs(v) <= tol, r.reached = true; r.why = 'within tol, nothing moved'; fin(); return; end
-        inSweep = true;
+        inSweep = true; inTol = false;
         off = 0;                                  % steps from the start
         P = struct('off', 0, 'v', v, 'good', ~isDim());
         edges = {'', ''}; sides = [1 -1]; sideNames = {'+', '-'};
@@ -281,6 +281,7 @@ end
                 if ~okv, edges{kS} = ['bead lost: no peak twice (' strtrim(msg) ')']; break; end
                 if dimNow, edges{kS} = sprintf('too dim: bead peak below %g kcps', o.dimKcps); break; end
                 if peakNearEnd(ax), edges{kS} = sprintf('peak within %.1f um of a line end', o.edgeMargin); break; end
+                if abs(v) <= tol, inTol = true; edges{kS} = sprintf('within tol here (%+.3f): staying', v); break; end
                 if abs(v) < best, best = abs(v); nW = 0;
                 else
                     nW = nW + 1;
@@ -288,6 +289,10 @@ end
                 end
             end
             if stopped, break; end
+            if inTol
+                fprintf('  %s %s sweep (%s): within tol at %+d (%+.3f) - staying here\n', ax, label, mName, off, v);
+                break;
+            end
             fprintf('  %s %s sweep (%s), %s side: EDGE at %+d: %s\n', ax, label, mName, sideNames{kS}, off, edges{kS});
             if kS == 1
                 a = askChoice(sprintf('%s %s sweep (%s): the + side ended at %+d steps.\nEDGE: %s\n\nNow the - side?', ...
@@ -299,6 +304,12 @@ end
         inSweep = false;
         if stopped
             r.why = 'STOP'; r.v1 = v; fin(); return;
+        end
+        if inTol
+            % a point within tol: stay there (the user, 22 Dec)
+            r.reached = true;
+            r.why = sprintf('sweep: within tol at %+d (%+.3f) - stayed there', off, v);
+            fin(); return;
         end
         G = P([P.good]);
         if isempty(G), r.why = sprintf('no good point (edges: + %s, - %s)', edges{1}, edges{2}); fin(); return; end

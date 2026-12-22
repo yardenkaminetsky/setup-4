@@ -606,21 +606,18 @@ end
     function show(ax, F, ttl)
         if ~o.live || ~isgraphics(V.fig), return; end
         h = V.ax.(ax); cla(h); hold(h, 'on');
-        cols = {[0.2 0.4 0.9], [0.9 0.3 0.2]}; names = {'-dz', '+dz'}; leg = {};
+        cols = {[0.2 0.4 0.9], [0.9 0.3 0.2]}; names = {'-dz', '+dz'}; hp = gobjects(0);
         for i = 1:2
             if isempty(F(i).pos), continue; end
-            plot(h, F(i).pos, F(i).p, '.', 'Color', cols{i}, 'MarkerSize', 10);
-            leg{end + 1} = sprintf('%s (z %.2f)', names{i}, F(i).z); %#ok<AGROW>
+            hp(end + 1) = plot(h, F(i).pos, F(i).p, '.', 'Color', cols{i}, 'MarkerSize', 10, 'DisplayName', names{i}); %#ok<AGROW>
             if F(i).ok
                 xx = linspace(F(i).pos(1), F(i).pos(end), 300);
-                plot(h, xx, asymModel([F(i).b F(i).A F(i).mu F(i).sL F(i).sR], xx), '-', 'Color', cols{i}, 'LineWidth', 1.5);
-                xline(h, F(i).mu, '--', 'Color', cols{i}, 'LineWidth', 1.2);
-                leg{end + 1} = sprintf('fit: peak %.3f, skew %+.2f', F(i).mu, F(i).skew); %#ok<AGROW>
-                leg{end + 1} = ''; %#ok<AGROW>
+                plot(h, xx, asymModel([F(i).b F(i).A F(i).mu F(i).sL F(i).sR], xx), '-', 'Color', cols{i}, 'LineWidth', 1.5, 'HandleVisibility', 'off');
+                xline(h, F(i).mu, '--', 'Color', cols{i}, 'LineWidth', 1.2, 'HandleVisibility', 'off');
             end
         end
         hold(h, 'off');
-        if ~isempty(leg), legend(h, leg(~cellfun(@isempty, leg)), 'Location', 'northeast', 'FontSize', 8); end
+        if ~isempty(hp), legend(h, hp, 'Location', 'northeast', 'FontSize', 7, 'Box', 'off'); end
         xlabel(h, sprintf('%s [\\mum]', ax)); ylabel(h, 'kcps');
         title(h, sprintf('%s lines, round %d - %s', ax, iRound, ttl), 'FontSize', 9);
         drawnow;

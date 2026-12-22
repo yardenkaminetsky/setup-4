@@ -247,7 +247,7 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   aimFrac 0.5           once moving, aim inside 50% of the tol
 %   matchMirror 'green1', symMirror 'green2', mirrorAxes [1 2], axes 'xy'
 %   xyFirst true, xyHalf 1.5, xyPoints 31, maxShift 1.5 (um from centre)
-%   maxRounds 4, axisPasses 8, lineHalf 2.0 um, linePoints 41, pixelTime 0.015, fastScan true
+%   maxRounds 4, axisPasses 8, lineHalf 2.0 um, linePoints 41, pixelTime 0.015, fastScan false
 %   probeStep 50, maxProbe 400, minStep 5, maxStep 200, gain 0.8, maxMoves 15
 %   maxTravel 1500 (steps from the start, per mirror axis), dimFrac 0.3
 %   outDir 'C:\lab\piezoMirrorCalibration' (saves greenTwoZAlign_<time>)

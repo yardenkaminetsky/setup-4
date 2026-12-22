@@ -248,7 +248,7 @@ res = alignStedTilt(struct('centre', [3324.93 734.28], 'z', 4906.5));
 %   aimFrac 0.5           once moving, aim inside 50% of the tol
 %   matchMirror 'green1', symMirror 'green2', mirrorAxes [1 2], axes 'xy'
 %   xyFirst true, xyHalf 1.5, xyPoints 31, maxShift 1.5 (um from centre)
-%   focusFirst true: after the xy scan an xz scan (z0 +- zHalf 3.0 um, zPoints 41), the
+%   focusFirst true: after the xy scan an xz scan (x +- xzHalf 3.0, 61 points; z0 +- zHalf 3.0 um, 41), the
 %     brightest z = new z0, an xy scan there, lines at z0 -/+ dz; no questions
 %   maxRounds 4, axisPasses 8, lineHalf 3.0 um, linePoints 61, pixelTime 0.015, fastScan false
 %   probeStep 500, probeSteps 3 (test steps; only worse = back), minStep 5, maxStep 500, gain 0.8, maxMoves 15

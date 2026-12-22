@@ -179,6 +179,7 @@ while iRound < o.maxRounds && ~stopped
     iRound = iRound + 1;
     movedRound = 0;
     if o.live && isgraphics(V.fig)            % a new round: clear the last round's line graphs
+        clearAx(V.hm); clearAx(V.hs);
         for axC = 'xy', clearAx(V.ax.(axC)); legend(V.ax.(axC), 'off'); title(V.ax.(axC), sprintf('%s lines, round %d', axC, iRound), 'FontSize', 9); end
     end
     for ax = o.axes
@@ -901,7 +902,7 @@ end
         isM = startsWith({hist.step}, 'match');
         for pp = 1:2
             h = ifelse(pp == 1, V.hm, V.hs); clearAx(h); hold(h, 'on');
-            sel = ifelse(pp == 1, isM, ~isM);
+            sel = ifelse(pp == 1, isM, ~isM) & [hist.round] == iRound;      % this round only
             tl = ifelse(pp == 1, o.tol, o.symTol);
             for a = 'xy'
                 k = find(sel & [hist.axis] == a);
@@ -916,8 +917,8 @@ end
             yline(h, 0, 'k-', 'HandleVisibility', 'off');
             hold(h, 'off');
             xlabel(h, sprintf('%s counter [steps]', ifelse(pp == 1, o.matchMirror, o.symMirror)));
-            if pp == 1, ylabel(h, 'peak(+dz) - peak(z0) [\mum]'); title(h, sprintf('match (%s), tol %.3f um', o.matchMirror, tl));
-            else, ylabel(h, 'skew at +dz'); title(h, sprintf('symmetry (%s), tol %.3f', o.symMirror, tl)); end
+            if pp == 1, ylabel(h, 'peak(+dz) - peak(z0) [\mum]'); title(h, sprintf('round %d: match (%s), tol %.3f um', iRound, o.matchMirror, tl));
+            else, ylabel(h, 'skew at +dz'); title(h, sprintf('round %d: symmetry (%s), tol %.3f', iRound, o.symMirror, tl)); end
             if any(sel), legend(h, 'Location', 'best'); end
         end
         drawnow;

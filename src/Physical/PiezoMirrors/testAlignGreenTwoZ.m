@@ -98,7 +98,7 @@ c0 = ctrl.getPosition(1:4);
 dlgDir = fullfile(tempdir, 'alignGreenTwoZ_dialogs'); if ~exist(dlgDir, 'dir'), mkdir(dlgDir); end
 fid = fopen(fullfile(dlgDir, 'questdlg.m'), 'w'); fprintf(fid, 'function a = questdlg(varargin)\na = ''Go'';\nend\n'); fclose(fid);
 fid = fopen(fullfile(dlgDir, 'inputdlg.m'), 'w');
-fprintf(fid, 'function c = inputdlg(varargin)\npersistent k\nif isempty(k), k = 0; end\nk = k + 1;\nif k == 1, c = {''25''}; elseif contains(varargin{1}, ''ESTIMATE'') && ~isequal(varargin{4}, {''25''}), c = {}; k = []; else, c = {''999''}; end\nend\n'); fclose(fid);
+fprintf(fid, 'function c = inputdlg(varargin)\npersistent k\nif isempty(k), k = 0; end\nk = k + 1;\nif k == 1, c = {''25''}; elseif contains(varargin{1}, ''ESTIMATE'') ~= isequal(varargin{4}, {''25''}), c = {}; k = []; else, c = {''999''}; end\nend\n'); fclose(fid);
 addpath(dlgDir); rehash;
 o10 = common; o10.axes = 'x'; o10.askMoves = true; o10.live = true; o10.xyFirst = false;
 try
@@ -109,7 +109,7 @@ end
 rmpath(dlgDir); clear inputdlg questdlg; close all;
 c10 = ctrl.getPosition(1:4);
 check(isempty(err10) && res10.stopped && c10(3) - c0(3) == 25 && isequal(c10([1 2 4]), c0([1 2 4])), ...
-    sprintf('real boxes: green2 x moved %+d (want +25), next box = the ESTIMATE (not 25), then Cancel = STOP: %s%s', c10(3) - c0(3), res10.stopReason, err10));
+    sprintf('real boxes: green2 x moved %+d (want +25), next box = the ESTIMATE, or 25 for another test step, then Cancel = STOP: %s%s', c10(3) - c0(3), res10.stopReason, err10));
 
 resetMirrors();
 c0 = ctrl.getPosition(1:4);

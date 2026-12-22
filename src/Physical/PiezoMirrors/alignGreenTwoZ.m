@@ -33,8 +33,8 @@ function res = alignGreenTwoZ(opts)
 % false: it just stops.)
 %
 % HOW A MIRROR IS STEERED (closed loop, no step table needed): the value is
-% measured, the mirror makes a probe move (probeStep 50 steps, doubled until
-% the value clearly changes, at most maxProbe 400), that gives the change per
+% measured, the mirror makes a probe move (probeStep 500 steps, doubled until
+% the value clearly changes, at most maxProbe 2000), that gives the change per
 % step; then moves of gain (80%) of the predicted way, minStep..maxStep
 % (5..200) steps, a new measurement after every move (the rate is updated
 % from each move: + and - steps differ). The rate is remembered for the next
@@ -42,7 +42,7 @@ function res = alignGreenTwoZ(opts)
 % A mirror starts moving only when the value is outside tol, and once it
 % moves it aims inside aimFrac (50%) of tol, so noise near the edge does not
 % keep the rounds going.
-% (1500) steps from the run's start on that mirror axis, when the bead is
+% (5000) steps from the run's start on that mirror axis, when the bead is
 % dimmer than dimFrac (30%) of its start, or STOP. The lines follow the
 % bead: every line is centred on the peaks seen last.
 % The mirror axis for x lines is mirrorAxes(1) (1 = the json's x channel),
@@ -53,8 +53,8 @@ function res = alignGreenTwoZ(opts)
 %   symMirror 'green2', mirrorAxes [1 2], axes 'xy' ('x', 'y', 'yx'),
 %   maxRounds 4, axisPasses 8, xyFirst true, xyHalf 1.5 (um), xyPoints 31,
 %   maxShift 1.5 (um, the bead found at most this far from centre), lineHalf 3.0 (um, a 6 um line), linePoints 61, pixelTime 0.015,
-%   fastScan false (slow scans), autoSave [] (= the GUI's box), probeStep 50, maxProbe 400,
-%   minStep 5, maxStep 200, gain 0.8, maxMoves 15, maxTravel 1500,
+%   fastScan false (slow scans), autoSave [] (= the GUI's box), probeStep 500, maxProbe 2000,
+%   minStep 5, maxStep 500, gain 0.8, maxMoves 15, maxTravel 5000,
 %   askPeak true (no peak found: you click it), pickFcn [] (tests),
 %   dimFrac 0.3, aimFrac 0.5, settle_s 0.2, live true, outDir
 %   'C:\lab\piezoMirrorCalibration', json, stageName '', scanFcn [] (tests:
@@ -68,8 +68,8 @@ function res = alignGreenTwoZ(opts)
 if nargin < 1 || isempty(opts), opts = struct(); end
 o = struct('centre', [], 'z0', [], 'dz', 1.5, 'tol', 0.05, 'symTol', 0.05, 'matchMirror', 'green1', ...
     'symMirror', 'green2', 'mirrorAxes', [1 2], 'axes', 'xy', 'maxRounds', 4, 'axisPasses', 8, 'xyFirst', true, 'xyHalf', 1.5, 'xyPoints', 31, 'maxShift', 1.5, 'lineHalf', 3.0, ...
-    'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 50, ...
-    'maxProbe', 400, 'minStep', 5, 'maxStep', 200, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 1500, ...
+    'linePoints', 61, 'pixelTime', 0.015, 'fastScan', false, 'autoSave', [], 'probeStep', 500, ...
+    'maxProbe', 2000, 'minStep', 5, 'maxStep', 500, 'gain', 0.8, 'maxMoves', 15, 'maxTravel', 5000, ...
     'askPeak', true, 'pickFcn', [], 'dimFrac', 0.3, 'aimFrac', 0.5, 'settle_s', 0.2, 'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', []);
 fn = fieldnames(opts);

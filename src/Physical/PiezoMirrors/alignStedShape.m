@@ -49,6 +49,7 @@ function res = alignStedShape(opts)
 
 if nargin < 1, opts = struct(); end
 o = defaults(opts);
+V = [];                      % the window (made below; say() may run before it)
 res = struct('stopReason', '', 'rounds', 0, 'moves', [], 'effects', struct(), 'lastScan', [], 'runDir', '', 'log', {{}});
 names = {o.tiltMirror, o.leanMirror};
 
@@ -115,7 +116,6 @@ res.runDir = runDir;
 moves = struct('round', {}, 'axis', {}, 'move', {}, 'fix', {}, 'mirror', {}, 'mAxis', {}, 'steps', {}, ...
     'tiltBefore', {}, 'tiltAfter', {}, 'leanBefore', {}, 'leanAfter', {}, 'why', {}, 'result', {});
 hist = zeros(0, 4);          % [n tilt lean axis(1 x, 2 y)]
-V = [];
 if o.live, V = makeView(); end
 userStop = false;
 

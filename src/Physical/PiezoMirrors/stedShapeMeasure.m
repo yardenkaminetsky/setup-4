@@ -1,0 +1,169 @@
+function M = stedShapeMeasure(img, a, b)
+%STEDSHAPEMEASURE  The shape of a gold bead in one yz / xz scan, the way the
+% user reads it by eye (worked out with the user on 23 Dec 2026, from 65 hand
+% scans): tilt of the column, lean (which side is darker next to the column,
+% from the core up), split (two bright spots inside the core; reported only).
+%
+%   M = stedShapeMeasure(img, a, b)
+%     img  rows = z (b), columns = the lateral axis (a: y for yz, x for xz)
+%     a, b the axes (um)
+%
+% Brightness is never part of a result: only where things are.
+%   M.ok         false if there is no bead (M.why says why)
+%   M.tilt       um sideways per um of z, fitted through the brightest point
+%                of every row (core + the whole tail, a detached tail too)
+%   M.lean       per row (left dip - right dip) / (left + right), above the
+%                background, averaged over the rows: -1..1, 0 = both sides alike
+%                (+ = the right side, larger a, is darker next to the column)
+%   M.nR, M.nL   rows where the right / left dip is deeper
+%   M.curveL/R   how far each side's dip line bends from straight (um)
+%   M.split      true = two bright spots inside the core
+%   M.core       [a z] of the core;  M.peak = the raw peak (for the laser power)
+%   M.zTop, M.zBottom   the core's distance to the top / bottom of the scan (um)
+%   M.trace, M.keep, M.dipL, M.dipR, M.dipZ, M.band, M.gapRows, M.splitAt
+%                for drawing (see stedShapeDraw in alignStedShape)
+%
+% See also alignStedShape.
+
+a = double(a(:)'); b = double(b(:)'); A = double(img);
+if size(A, 1) ~= numel(b) && size(A, 2) == numel(b), A = A'; end
+if b(1) > b(end), b = fliplr(b); A = flipud(A); end
+if a(1) > a(end), a = fliplr(a); A = fliplr(A); end
+M = struct('ok', false, 'why', '', 'tilt', NaN, 'lean', NaN, 'nR', 0, 'nL', 0, 'curveL', NaN, 'curveR', NaN, ...
+    'split', false, 'core', [NaN NaN], 'peak', max(A(:)), 'zTop', NaN, 'zBottom', NaN, 'nRows', 0, 'nDropped', 0, ...
+    'trace', nan(size(b)), 'keep', false(size(b)), 'dipL', [], 'dipR', [], 'dipZ', [], 'band', false(size(b)), ...
+    'gapRows', false(size(b)), 'splitAt', [], 'fit', [NaN NaN], 'a', a, 'b', b);
+if numel(a) < 5 || numel(b) < 5 || ~any(A(:) > 0), M.why = 'empty scan'; return; end
+dx = abs(a(2) - a(1)); dzr = abs(b(2) - b(1));
+pos = A(A > 0);
+bg = prctile(pos, 10); B = max(A - bg, 0);
+
+% bands: rows flat and bright across the width (haze / scan artefacts, not the bead)
+rowMed = median(A, 2)'; base = prctile(rowMed, 30);
+flat = mean(A > 0.5 * max(A, [], 2), 2)' > 0.6;
+step = [false, rowMed(2:end) > 2.5 * max(rowMed(1:end-1), base * 0.5 + 1)];
+band = (rowMed > base + 0.25 * (prctile(A(:), 99) - base) & flat);
+for i = find(step), if flat(i), band(i:end) = band(i:end) | (rowMed(i:end) > 0.6 * rowMed(i) & flat(i:end)); end, end
+M.band = band;
+Bb = B; Bb(band, :) = 0;
+Bs = conv2(Bb, ones(3) / 9, 'same');
+[cmax, im] = max(Bs(:)); [iz, il] = ind2sub(size(B), im); zc = b(iz);
+dark = A(~band, :); dark = dark(dark > 0 & dark < prctile(dark(:), 50));
+if isempty(dark), noise = 1; else, noise = 1.4826 * median(abs(dark - median(dark))); end
+thr = 3 * max(noise, 1);
+if cmax < 2 * thr, M.why = 'no bead (nothing above the noise)'; return; end
+M.core = [a(il) zc]; M.zTop = max(b) - zc; M.zBottom = zc - min(b);
+
+% TILT: the brightest point on every row, traced from the core down and up;
+% crosses dark gaps of up to 1 um (a detached tail is tail)
+Ps = nan(size(b)); maxGap = round(1.0 / dzr);
+for dirz = [-1 1]
+    jprev = il; gap = 0;
+    if dirz < 0, last = 1; else, last = numel(b); end
+    for i = iz:dirz:last
+        if band(i), break; end
+        win = round((1.0 + 0.3 * gap) / dx);
+        p = movmean(Bb(i, :), 3); lo = max(1, jprev - win); hi = min(numel(a), jprev + win);
+        [m, j] = max(p(lo:hi)); j = j + lo - 1;
+        if m < thr, gap = gap + 1; if gap > maxGap, break; end, continue; end
+        gap = 0; Ps(i) = a(j); jprev = j;
+    end
+end
+% dark gap rows (far dimmer than the column on both sides) get no point
+prof = zeros(size(b));
+for i = find(isfinite(Ps)), [~, j] = min(abs(a - Ps(i))); prof(i) = max(Bb(i, max(1, j - 1):min(end, j + 1))); end
+gapRow = false(size(b));
+for i = find(isfinite(Ps))
+    up = max(prof(i + 1:end)); dn = max(prof(1:i - 1));
+    if isempty(up) || isempty(dn), continue; end
+    if prof(i) < 0.3 * min(up, dn) && min(up, dn) > thr * 2, gapRow(i) = true; end
+end
+Ps(gapRow) = NaN; M.gapRows = gapRow;
+ok = isfinite(Ps); keep = ok;
+if nnz(ok) < 4, M.why = 'too few rows of the column'; M.trace = Ps; return; end
+for it = 1:5          % drop points that pull the fit (residual > 3 x robust spread, at least 0.25 um); never the core rows
+    c = polyfit(b(keep), Ps(keep), 1); res = abs(Ps - polyval(c, b));
+    lim = max(0.25, 3 * 1.4826 * median(res(keep)));
+    nk = ok & (res <= lim | abs(b - zc) <= 1.0);
+    if isequal(nk, keep), break; end
+    keep = nk;
+end
+c = polyfit(b(keep), Ps(keep), 1);
+M.tilt = c(1); M.fit = c; M.trace = Ps; M.keep = keep; M.nRows = nnz(keep); M.nDropped = nnz(ok & ~keep);
+
+% LEAN: every row from the core up to the top (or a band); on each side the
+% first dip outward from the bright edge (a side that only falls: its lowest
+% point within 1.5 um); a dip far (> 0.5 um) from its neighbours' = no dip
+topRow = find(~band, 1, 'last'); fb = find(band & b > zc, 1); if ~isempty(fb), topRow = fb - 1; end
+rows = iz:topRow;
+DL = nan(size(rows)); DR = DL; sgn = zeros(size(rows)); VL = DL; VR = DL;
+w = round(1.5 / dx);
+for q = 1:numel(rows)
+    i = rows(q); p = movmean(A(i, :), 2);
+    bright = p > bg + 0.5 * (max(p) - bg); if ~any(bright), continue; end
+    % the bright stretch AROUND THE COLUMN only (a separate bright patch beside it is not the column)
+    if isfinite(Ps(i)), [~, j0] = min(abs(a - Ps(i))); else, [~, j0] = max(p); end
+    if ~bright(j0), [~, k0] = min(abs(find(bright) - j0)); fb0 = find(bright); j0 = fb0(k0); end
+    jL = j0; while jL > 1 && bright(jL - 1), jL = jL - 1; end
+    jR = j0; while jR < numel(p) && bright(jR + 1), jR = jR + 1; end
+    pv = p; pv(A(i, :) <= 0) = NaN;                     % exactly 0 is not a dip
+    [mL, jmL] = firstDip(pv, jL, -1, w); [mR, jmR] = firstDip(pv, jR, +1, w);
+    if ~isempty(jmL), DL(q) = a(jmL); VL(q) = mL; end
+    if ~isempty(jmR), DR(q) = a(jmR); VR(q) = mR; end
+    if isfinite(mL) && isfinite(mR), sgn(q) = sign(mL - mR); end      % +1: right deeper
+end
+DL = continuity(DL); DR = continuity(DR);
+sgn(~(isfinite(DL) & isfinite(DR))) = 0;
+zr = b(rows);
+M.dipL = DL; M.dipR = DR; M.dipZ = zr;
+M.nR = nnz(sgn > 0); M.nL = nnz(sgn < 0);
+both = isfinite(DL) & isfinite(DR);
+if any(both)          % how much deeper one dip is than the other, row by row, averaged (+ = right deeper)
+    dl = max(VL(both) - bg, 0); dr = max(VR(both) - bg, 0);
+    M.lean = mean((dl - dr) ./ (dl + dr + max(noise, 1)));
+end
+M.curveL = bend(zr, DL); M.curveR = bend(zr, DR);
+
+% SPLIT: two bright spots inside the core (column above 30 % of its peak),
+% 0.4 um+ apart, the column between them below 85 % of the weaker one
+pr = zeros(size(b));
+for i = find(ok), [~, j] = min(abs(a - Ps(i))); pr(i) = max(Bb(i, max(1, j - 1):min(end, j + 1))); end
+inCore = pr > 0.3 * max(pr);
+if nnz(inCore) >= 3
+    [pk, loc] = findpeaks(pr .* inCore, 'MinPeakDistance', max(1, round(0.4 / dzr)));
+    sel = loc(pk > 0.3 * max(pr));
+    for q = 1:numel(sel) - 1
+        lo = sel(q); hi = sel(q + 1);
+        if all(inCore(lo:hi)) && min(pr(lo:hi)) < 0.85 * min(pr(lo), pr(hi)), M.split = true; M.splitAt = [lo hi]; break; end
+    end
+end
+M.ok = true;
+end
+
+function [m, jm] = firstDip(p, j0, sd, w)
+% from the bright edge outward: the first local minimum; none: the lowest point within w
+n = numel(p); m = NaN; jm = [];
+idx = j0:sd:max(1, min(n, j0 + sd * w)); idx = idx(idx >= 1 & idx <= n);
+v = p(idx); if numel(v) < 3 || all(isnan(v)), return; end
+v(isnan(v)) = max(v, [], 'omitnan');
+for q = 2:numel(v) - 1
+    if v(q) <= v(q - 1) && v(q) < v(q + 1), jm = idx(q); m = v(q); return; end
+end
+[m, q] = min(v); jm = idx(q);
+end
+
+function Dk = continuity(D)
+Dk = D;
+for q = find(isfinite(D))
+    nb = D(max(1, q - 2):min(end, q + 2));
+    nb(min(3, q)) = NaN; nb = nb(isfinite(nb));
+    if isempty(nb) || abs(D(q) - median(nb)) > 0.5, Dk(q) = NaN; end
+end
+end
+
+function c = bend(z, d)
+c = NaN; g = isfinite(d);
+if nnz(g) >= 4
+    cl = polyfit(z(g), d(g), 1); c = max(abs(d(g) - polyval(cl, z(g))));
+end
+end

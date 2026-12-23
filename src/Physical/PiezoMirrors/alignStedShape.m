@@ -1,0 +1,474 @@
+function res = alignStedShape(opts)
+%ALIGNSTEDSHAPE  STED (red) alignment on a gold bead by its SHAPE in yz / xz,
+% the way the user aligns green by hand (23 Dec 2026): never by brightness.
+%
+%   res = alignStedShape();                                    % bead where the stage is
+%   res = alignStedShape(struct('centre', [3322.1 731.9], 'z', 4918.6));
+%   res = alignStedShape(struct('axes', 'y'));                 % yz only
+%
+% One round, per axis (y first, then x):
+%   1. xy scan at the core's z -> centre on the bead.
+%   2. yz (xz) scan: 5 um of z, the core 1.5 um below the top (1.5 um above
+%      it for the lean, 3.5 um below for the tail). The span never grows.
+%      Peak near 5000 kcps -> the red power goes down; too dim -> up
+%      (red power only between 0.01 and 0.3).
+%   3. stedShapeMeasure: TILT (the column's slope, core + whole tail),
+%      LEAN (which side is darker next to the column, core and up),
+%      SPLIT (two bright spots in the core; reported only).
+%   4. One move of 500 steps, fixing tilt OR lean, taking turns:
+%        tilt -> sted2 (far mirror), lean -> sted1 (near mirror).
+%      Directions are learned: the first move of a mirror is its test; after
+%      it the code knows which way that mirror pushes tilt / lean. If a move
+%      makes its measure worse twice in a row, the direction is reversed -
+%      and the code says why. Every move asks first (Move / Done - next part
+%      / STOP), with what it saw and why it wants that move.
+%   5. Tilt and lean both close to 0 -> on to the next axis at once;
+%      else after 8 moves -> the next axis.
+%   The core drifting near the top (< 1 um) or > 1 um in z: the z window
+%   moves back (same 5 um span); comparisons restart, directions are kept.
+%   Rounds until a round needs no move, or maxRounds, or STOP.
+%
+% Options (defaults): centre [], z [] (stage position), axes 'yx',
+%   tiltMirror 'sted2', leanMirror 'sted1', mirrorAxes [1 2] (mirror axis for
+%   x lines, for y lines), step 500, maxOneMove 400, movesPerAxis 8,
+%   maxRounds 4, tiltDone 0.03 (um per um), leanDone 0.15 (|lean|; a tie = 0), minLeanRows 3,
+%   worseToReverse 2, zSpan 5, zAbove 1.5, zMinTop 1.0, zDrift 1.0,
+%   latSpan 5, latPoints 25, zPoints 25, xyWindow 2.5, xyPoints 25,
+%   pixelTime 0.005, fastScan false, autoSave [], powerMin 0.01,
+%   powerMax 0.3, peakHigh 5000, peakLow 300 (kcps), powerDown 0.7, powerUp 1.4,
+%   setLasers true (green off, STED on at the start), maxTravel 10000 (per
+%   mirror axis, from the start), settle_s 0.2, ask true, live true,
+%   outDir 'C:\lab\piezoMirrorCalibration', dirFile (learned directions;
+%   '' = none), forget false (true = start without the saved directions),
+%   json, stageName; tests: scanFcn, powerFcn, askFcn.
+%
+% res: stopReason, rounds, moves (a table of every move and why), effects
+% (the directions learned), lastScan, runDir.
+%
+% See also stedShapeMeasure, alignStedTilt, greenMoveBox.
+
+if nargin < 1, opts = struct(); end
+o = defaults(opts);
+res = struct('stopReason', '', 'rounds', 0, 'moves', [], 'effects', struct(), 'lastScan', [], 'runDir', '', 'log', {{}});
+names = {o.tiltMirror, o.leanMirror};
+
+% ---------------- mirrors ----------------
+inst = PiezoMirrors.getInstanceIfExists();
+if isempty(inst)
+    PiezoMirrors.init(o.json, {'sted1', 'sted2'});
+else
+    have = cellfun(@(mm) mm.name, inst.mirrors, 'UniformOutput', false);
+    if ~all(ismember(lower(names), lower(have)))
+        want = unique([have(:)', {'sted1', 'sted2'}], 'stable');
+        fprintf('The open mirror connection has %s: reconnecting with %s (nothing moves).\n', strjoin(have, ', '), strjoin(want, ', '));
+        PiezoMirrors.close(); PiezoMirrors.init(o.json, want);
+    end
+end
+mir = struct('tilt', PiezoMirrors.get(o.tiltMirror), 'lean', PiezoMirrors.get(o.leanMirror));
+start = struct('tilt', mir.tilt.getPosition(), 'lean', mir.lean.getPosition());
+
+% ---------------- scanner, stage, lasers ----------------
+scanner = []; stageName = ''; red = [];
+if isempty(o.scanFcn)
+    scanner = getObjByName(StageScanner.NAME);
+    if isempty(scanner), error('alignStedShape:scanner', 'No stage scanner: start the lab setup (the GUI) in this MATLAB first.'); end
+    stageName = o.stageName;
+    if isempty(stageName), stageName = scanner.mStageName; end
+    if (isempty(stageName) || (isnumeric(stageName) && isnan(stageName))) && ~isempty(getObjByName(ClassMCS2.NAME))
+        stageName = ClassMCS2.NAME;
+    end
+    stage = getObjByName(stageName);
+    if isempty(o.centre), o.centre = [stage.Pos('x') stage.Pos('y')]; end
+    if isempty(o.z), o.z = stage.Pos('z'); end
+    if isempty(o.autoSave)
+        try, o.autoSave = logical(stage.scanParams.autoSave); catch, o.autoSave = false; end
+    end
+end
+if isempty(o.autoSave), o.autoSave = false; end
+if isempty(o.powerFcn)
+    red = getObjByName('STED Laser');
+    if isempty(red), error('alignStedShape:laser', 'No ''STED Laser'' object: start the lab setup first.'); end
+    if o.setLasers
+        L = stedLasers(); L.set('green', false); L.set('sted', true);
+        say('Lasers: green OFF, STED ON.');
+    end
+end
+if numel(o.centre) ~= 2 || numel(o.z) ~= 1, error('alignStedShape:centre', 'Give centre = [x y] and z (um).'); end
+c = [double(o.centre(:)') double(o.z)];      % [x y z]: x, y follow the bead; z = the CORE's z
+zRef = c(3);                                 % the core's z when the window was last placed
+
+% ---------------- learned directions ----------------
+% E.(key) = the sign a + move gives the measure (+1 / -1), 0 = not known yet
+E = struct();
+if ~o.forget && ~isempty(o.dirFile) && isfile(o.dirFile)
+    try, L0 = load(o.dirFile); E = L0.E; say(sprintf('Directions learned before: %s (forget = true to start without them).', effWords())); catch, end
+end
+worse = struct();
+
+% ---------------- output, window ----------------
+runDir = '';
+if ~isempty(o.outDir)
+    runDir = fullfile(o.outDir, ['stedShape_' datestr(now, 'yyyymmdd_HHMMSS')]);
+    mkdir(runDir);
+end
+res.runDir = runDir;
+moves = struct('round', {}, 'axis', {}, 'move', {}, 'fix', {}, 'mirror', {}, 'mAxis', {}, 'steps', {}, ...
+    'tiltBefore', {}, 'tiltAfter', {}, 'leanBefore', {}, 'leanAfter', {}, 'why', {}, 'result', {});
+hist = zeros(0, 4);          % [n tilt lean axis(1 x, 2 y)]
+V = [];
+if o.live, V = makeView(); end
+userStop = false;
+
+% ================= the run =================
+say(sprintf('<strong>alignStedShape</strong>: bead at (%.2f, %.2f), z %.2f; tilt -> %s, lean -> %s; steps of %d.', ...
+    c(1), c(2), c(3), o.tiltMirror, o.leanMirror, o.step));
+for iRound = 1:o.maxRounds
+    res.rounds = iRound; movedRound = false;
+    for ax = o.axes
+        if userStop, break; end
+        kind = [ax 'z']; lat = 1 + (ax == 'y'); mAx = o.mirrorAxes(lat);
+        say(sprintf('\n<strong>== round %d, %s: %s scans ==</strong>', iRound, upper(ax), kind));
+        if ~xyCentre(), finish('STOPPED: no bead in the xy scan (twice).'); return; end
+        [M, ~] = shapeScan(kind, lat);
+        if ~M.ok, finish(['STOPPED: ' M.why]); return; end
+        last = '';                       % 'tilt' / 'lean': the measure fixed by the last move
+        for mv = 1:o.movesPerAxis
+            if userStop, finish('STOPPED by you (STOP button / window closed).'); return; end
+            [tOk, lOk] = closeEnough(M);
+            if tOk && lOk
+                say(sprintf('%s: tilt %+.3f and lean %+.2f are both close to 0 -> on to the next step.', upper(ax), M.tilt, M.lean));
+                break
+            end
+            % take turns: the other measure than last time, unless it is already close to 0
+            if tOk, fix = 'lean'; elseif lOk, fix = 'tilt';
+            elseif strcmp(last, 'tilt'), fix = 'lean'; else, fix = 'tilt'; end
+            mName = names{1 + strcmp(fix, 'lean')};
+            key = sprintf('%s_%s_%s', mName, ax, fix);          % e.g. sted2_y_tilt
+            v = M.(fix); e = getE(key);
+            if e == 0
+                n = o.step;
+                why = sprintf(['%s is %s. First move of %s %s for the %s: I do not know its direction yet, so this ' ...
+                    'move is the test (+%d); the next scan tells which way it pushes the %s.'], fix, valWords(fix, M, ax), mName, ax, fix, o.step, fix);
+            else
+                n = -sign(v) * e * o.step;
+                why = sprintf('%s is %s. %s %s + makes the %s go %s, so %s %s %+d brings it toward 0.', ...
+                    fix, valWords(fix, M, ax), mName, ax, fix, upDown(e), mName, ax, n);
+            end
+            [kindAns, n] = askMove(sprintf('Round %d, %s, move %d of %d: %s', iRound, upper(ax), mv, o.movesPerAxis, why), n);
+            if strcmp(kindAns, 'stop'), finish('STOPPED by you.'); return; end
+            if strcmp(kindAns, 'next'), say('You: done with this axis - next step.'); break; end
+            if n == 0, continue; end
+            if ~move(fix, mAx, n), finish(sprintf('STOPPED: %s would go more than %d steps from its start.', mName, o.maxTravel)); return; end
+            movedRound = true;
+            [M2, reset] = shapeScan(kind, lat);
+            if ~M2.ok
+                [M2, reset2] = shapeScan(kind, lat); reset = reset || reset2;
+                if ~M2.ok, finish(['STOPPED after the move: ' M2.why]); return; end
+            end
+            rec = struct('round', iRound, 'axis', ax, 'move', mv, 'fix', fix, 'mirror', mName, 'mAxis', mAx, 'steps', n, ...
+                'tiltBefore', M.tilt, 'tiltAfter', M2.tilt, 'leanBefore', M.lean, 'leanAfter', M2.lean, 'why', why, 'result', '');
+            v2 = M2.(fix);
+            if reset
+                rec.result = 'z window moved: no comparison for this move (directions kept)';
+                say(['  ' rec.result]);
+            elseif ~isfinite(v) || ~isfinite(v2)
+                rec.result = sprintf('%s could not be measured before and after: nothing learned', fix);
+                say(['  ' rec.result]);
+            else
+                dv = v2 - v;
+                if e == 0 && dv ~= 0
+                    E.(key) = sign(dv) * sign(n); saveE();
+                    rec.result = sprintf('LEARNED: %s %s %+d moved the %s %s -> %s, so %s %s + makes the %s go %s.', ...
+                        mName, ax, n, fix, num(fix, v), num(fix, v2), mName, ax, fix, upDown(E.(key)));
+                elseif abs(v2) < abs(v)
+                    worse.(key) = 0;
+                    rec.result = sprintf('better: %s %s -> %s', fix, num(fix, v), num(fix, v2));
+                else
+                    nw = getW(key) + 1; worse.(key) = nw;
+                    rec.result = sprintf('worse (%d in a row): %s %s -> %s', nw, fix, num(fix, v), num(fix, v2));
+                    if nw >= o.worseToReverse && e ~= 0
+                        E.(key) = -E.(key); worse.(key) = 0; saveE();
+                        rec.result = sprintf(['%s. REVERSING %s %s for the %s: it got worse %d times in a row, so the ' ...
+                            'direction I had was wrong here; from now on %s %s + makes the %s go %s.'], rec.result, ...
+                            mName, ax, fix, nw, mName, ax, fix, upDown(E.(key)));
+                    end
+                end
+                other = setdiff({'tilt', 'lean'}, fix); other = other{1};
+                rec.result = sprintf('%s  (%s, not aimed at: %s -> %s)', rec.result, other, num(other, M.(other)), num(other, M2.(other)));
+                say(['  ' rec.result]);
+            end
+            moves(end + 1) = rec; %#ok<AGROW>
+            hist(end + 1, :) = [size(hist, 1) + 1, M2.tilt, M2.lean, lat]; %#ok<AGROW>
+            showHist();
+            M = M2; last = fix;
+        end
+    end
+    if userStop, break; end
+    if ~movedRound
+        finish(sprintf('ALIGNED: round %d needed no move on any axis.', iRound)); return;
+    end
+end
+finish(sprintf('maxRounds (%d) reached.', o.maxRounds));
+
+% ================= nested =================
+    function ok = xyCentre()
+        ok = false;
+        for tr = 1:2
+            S = doScan('xy', c, [o.xyWindow o.xyWindow], [o.xyPoints o.xyPoints]);
+            Bs = conv2(max(S.img - prctile(S.img(:), 10), 0), ones(3) / 9, 'same');
+            [mx, im] = max(Bs(:));
+            if mx > 0
+                [i2, i1] = ind2sub(size(Bs), im);
+                c(1:2) = [S.a(i1) S.b(i2)];
+                say(sprintf('xy scan: bead at (%.3f, %.3f).', c(1), c(2)));
+                showScan(S, []); ok = true; return
+            end
+        end
+    end
+
+    function [M, reset] = shapeScan(kind, lat)
+        % one yz / xz scan: window from the core's z, red power kept in range, measured
+        reset = false;
+        for tries = 1:4
+            cc = c; cc(3) = c(3) + o.zAbove - o.zSpan / 2;           % the core 1.5 um below the top
+            S = doScan(kind, cc, [o.latSpan o.zSpan], [o.latPoints o.zPoints]);
+            M = stedShapeMeasure(S.img, S.a, S.b);
+            p = getPower();
+            if M.peak > o.peakHigh && p > o.powerMin
+                np = max(o.powerMin, p * o.powerDown);
+                say(sprintf('Peak %.0f kcps is above %d: red power %.3f -> %.3f, scanning again.', M.peak, o.peakHigh, p, np));
+                setPower(np); continue
+            end
+            if (~M.ok || M.peak < o.peakLow) && p < o.powerMax
+                np = min(o.powerMax, p * o.powerUp);
+                say(sprintf('Peak %.0f kcps is too dim to read the shape (< %d): red power %.3f -> %.3f, scanning again.', ...
+                    M.peak, o.peakLow, p, np));
+                setPower(np); continue
+            end
+            if ~M.ok, break; end
+            c(lat) = M.core(1);                                        % follow the bead sideways
+            drift = M.core(2) - zRef;
+            if M.zTop < o.zMinTop || abs(drift) > o.zDrift
+                say(sprintf(['z window moved: the core is %.2f um from the top and %.2f um from where the window ' ...
+                    'was set (limits %.1f / %.1f). Same 5 um span; comparisons restart, directions are kept.'], ...
+                    M.zTop, drift, o.zMinTop, o.zDrift));
+                c(3) = M.core(2); zRef = c(3); reset = true;
+                continue
+            end
+            c(3) = M.core(2);
+            break
+        end
+        res.lastScan = struct('S', S, 'M', M);
+        showScan(S, M);
+        say(sprintf('  %s: tilt %+.3f (%d rows) | lean %+.2f (darker R in %d rows, L in %d) | curve L %.2f R %.2f um | split %s | peak %.0f', ...
+            kind, M.tilt, M.nRows, M.lean, M.nR, M.nL, M.curveL, M.curveR, ifelse(M.split, 'YES', 'no'), M.peak));
+    end
+
+    function S = doScan(kind, cc, win, pts)
+        if ~isempty(o.scanFcn)
+            S = o.scanFcn(kind, cc, struct('window', win, 'points', pts));
+        else
+            S = labScan(kind, cc, win, pts);
+        end
+        S.img = double(S.img(:, :, 1)); S.a = double(S.a(:)'); S.b = double(S.b(:)'); S.kind = kind; S.c = cc;
+    end
+
+    function S = labScan(kind, cc, win, pts)
+        sp = StageScanParams(); hw = win / 2;
+        switch kind
+            case 'xy'
+                sp.from = [cc(1) - hw(1), cc(2) - hw(2), cc(3)]; sp.to = [cc(1) + hw(1), cc(2) + hw(2), cc(3)];
+                sp.numPoints = [pts(1) pts(2) 1]; sp.isFixed = [false false true];
+            case 'xz'
+                sp.from = [cc(1) - hw(1), cc(2), cc(3) - hw(2)]; sp.to = [cc(1) + hw(1), cc(2), cc(3) + hw(2)];
+                sp.numPoints = [pts(1) 1 pts(2)]; sp.isFixed = [false true false];
+            case 'yz'
+                sp.from = [cc(1), cc(2) - hw(1), cc(3) - hw(2)]; sp.to = [cc(1), cc(2) + hw(1), cc(3) + hw(2)];
+                sp.numPoints = [1 pts(1) pts(2)]; sp.isFixed = [true false false];
+        end
+        sp.fixedPos = cc; sp.pixelTime = o.pixelTime; sp.continuous = false; sp.fastScan = o.fastScan;
+        sp.autoSave = o.autoSave; sp.isMWContrastScan = false;
+        if ~isequal(scanner.mStageName, stageName), scanner.switchTo(stageName); end
+        scanner.startScan(sp);
+        img = scanner.mScan;
+        a = sp.getFirstScanAxisVector(); b = sp.getSecondScanAxisVector();
+        if isempty(img) || ~isnumeric(img) || ~isequal(size(img(:, :, 1)), [numel(b) numel(a)]), img = zeros(numel(b), numel(a)); end
+        S = struct('img', double(img(:, :, 1)), 'a', a, 'b', b);
+    end
+
+    function p = getPower()
+        if ~isempty(o.powerFcn), p = o.powerFcn(); else, p = red.source.value; end
+    end
+
+    function setPower(v)
+        v = min(o.powerMax, max(o.powerMin, v));
+        if ~isempty(o.powerFcn), o.powerFcn(v); else, red.source.value = v; end
+    end
+
+    function ok = move(fix, mAx, n)
+        m = mir.(fix); p = m.getPosition(); s0 = start.(fix);
+        if abs(p(mAx) + n - s0(mAx)) > o.maxTravel, ok = false; return; end
+        left = n;
+        while left ~= 0
+            piece = sign(left) * min(abs(left), o.maxOneMove);
+            d = [0 0]; d(mAx) = piece; m.moveBy(d); left = left - piece;
+            if o.settle_s > 0, pause(o.settle_s); end
+        end
+        axL = 'xy'; pNow = m.getPosition();
+        say(sprintf('  moved %s %s %+d (now %d).', m.name, axL(mAx), n, pNow(mAx)));
+        ok = true;
+    end
+
+    function [kind, n] = askMove(q, n0)
+        say(q);
+        if ~o.ask, kind = 'move'; n = n0; return; end
+        if ~isempty(o.askFcn)
+            [kind, n] = o.askFcn(struct('text', q, 'steps', n0));
+        else
+            [kind, n] = greenMoveBox(sprintf('%s\n\nMove: %+d steps (change it if you want).', q, n0), sprintf('%d', n0));
+        end
+        if strcmp(kind, 'move') && n ~= n0, say(sprintf('You changed the move to %+d.', n)); end
+    end
+
+    function [tOk, lOk] = closeEnough(M)
+        tOk = isfinite(M.tilt) && abs(M.tilt) <= o.tiltDone;
+        lOk = (M.nR + M.nL) < o.minLeanRows || (isfinite(M.lean) && abs(M.lean) <= o.leanDone);
+    end
+
+    function e = getE(key)
+        if isfield(E, key), e = E.(key); else, e = 0; end
+    end
+
+    function w = getW(key)
+        if isfield(worse, key), w = worse.(key); else, w = 0; end
+    end
+
+    function saveE()
+        if isempty(o.dirFile), return; end
+        try, save(o.dirFile, 'E'); catch, end
+    end
+
+    function s = effWords()
+        f = fieldnames(E); s = '';
+        for i = 1:numel(f), s = sprintf('%s %s:%s', s, f{i}, upDown(E.(f{i}))); end
+        if isempty(s), s = ' none'; end
+    end
+
+    function s = valWords(fix, M, ax)
+        if strcmp(fix, 'tilt')
+            s = sprintf('%+.3f um/um (the column leans %s going down)', M.tilt, ifelse(M.tilt > 0, ['to smaller ' ax], ['to larger ' ax]));
+        else
+            s = sprintf('%+.2f (darker on the %s: R in %d rows, L in %d)', M.lean, ifelse(M.lean > 0, 'RIGHT', 'LEFT'), M.nR, M.nL);
+        end
+    end
+
+    function say(s)
+        fprintf('%s\n', s);
+        res.log{end + 1} = regexprep(s, '</?strong>', '');
+        if ~isempty(V) && isgraphics(V.txt), V.txt.String = res.log(max(1, end - 7):end); drawnow limitrate; end
+    end
+
+    function finish(why)
+        res.stopReason = why; res.moves = moves; res.effects = E;
+        say(sprintf('\n<strong>alignStedShape: %s</strong>', why));
+        say(sprintf('Directions learned:%s', effWords()));
+        if ~isempty(runDir)
+            fid = fopen(fullfile(runDir, 'log.txt'), 'w');
+            if fid >= 0, fprintf(fid, '%s\n', res.log{:}); fclose(fid); end
+            r = res; save(fullfile(runDir, 'result.mat'), 'r');
+            if ~isempty(V) && isgraphics(V.f), try, exportgraphics(V.f, fullfile(runDir, 'window.png')); catch, end, end
+        end
+    end
+
+    % ---------------- the window ----------------
+    function W = makeView()
+        W.f = figure('Name', 'alignStedShape', 'NumberTitle', 'off', 'Color', 'w', 'Position', [80 80 1300 720], ...
+            'CloseRequestFcn', @(src, ~) onClose(src));
+        W.img = axes(W.f, 'Position', [0.05 0.36 0.42 0.58]);
+        W.hist = axes(W.f, 'Position', [0.55 0.58 0.42 0.36]);
+        W.txt = uicontrol(W.f, 'Style', 'text', 'Units', 'normalized', 'Position', [0.52 0.03 0.46 0.48], ...
+            'HorizontalAlignment', 'left', 'FontSize', 9, 'BackgroundColor', 'w', 'String', '');
+        uicontrol(W.f, 'Style', 'pushbutton', 'Units', 'normalized', 'Position', [0.05 0.05 0.12 0.07], 'String', 'STOP', ...
+            'FontWeight', 'bold', 'Callback', @(~, ~) pressStop());
+    end
+
+    function onClose(src)
+        userStop = true; delete(src);
+    end
+
+    function pressStop()
+        userStop = true; say('STOP pressed: the run ends after this step.');
+    end
+
+    function showScan(S, M)
+        if isempty(V) || ~isgraphics(V.f), return; end
+        h = V.img; cla(h, 'reset'); imagesc(h, S.a, S.b, S.img); axis(h, 'xy'); axis(h, 'tight'); hold(h, 'on'); colorbar(h);
+        if ~isempty(M) && M.ok, stedShapeDraw(h, M); end
+        if strcmp(S.kind, 'xy'), xlabel(h, 'x [\mum]'); ylabel(h, 'y [\mum]'); title(h, 'xy');
+        else, xlabel(h, [S.kind(1) ' [\mum]']); ylabel(h, 'z [\mum]');
+            if ~isempty(M), title(h, sprintf('%s  tilt %+.3f  lean %+.2f (R %d / L %d)  split %s', S.kind, M.tilt, M.lean, M.nR, M.nL, ifelse(M.split, 'YES', 'no'))); end
+        end
+        drawnow limitrate;
+    end
+
+    function showHist()
+        if isempty(V) || ~isgraphics(V.f), return; end
+        h = V.hist; cla(h); hold(h, 'on');
+        plot(h, hist(:, 1), hist(:, 2), 'o-', 'DisplayName', 'tilt (um/um)');
+        plot(h, hist(:, 1), hist(:, 3), 's-', 'DisplayName', 'lean (-1..1)');
+        yline(h, 0, 'k:', 'HandleVisibility', 'off'); xlabel(h, 'move'); legend(h, 'Location', 'best'); grid(h, 'on');
+        axL = 'xy'; ch = [1; find(diff(hist(:, 4)) ~= 0) + 1];
+        for q = ch', xline(h, hist(q, 1) - 0.5, '-', upper(axL(hist(q, 4))), 'HandleVisibility', 'off', 'LabelVerticalAlignment', 'top'); end
+        drawnow limitrate;
+    end
+end
+
+% ================= local functions =================
+function stedShapeDraw(h, M)
+% the marks of the measures on a yz / xz picture
+for i = find(M.band), plot(h, [min(M.a) max(M.a)], [M.b(i) M.b(i)], '-', 'Color', [1 .5 0], 'LineWidth', 1.5); end
+for i = find(M.gapRows), plot(h, [min(M.a) max(M.a)], [M.b(i) M.b(i)], 'w:'); end
+up = M.keep & M.b >= M.core(2); dn = M.keep & M.b < M.core(2);
+plot(h, M.trace(up), M.b(up), 'r.', 'MarkerSize', 12); plot(h, M.trace(dn), M.b(dn), 'm.', 'MarkerSize', 12);
+drop = isfinite(M.trace) & ~M.keep; plot(h, M.trace(drop), M.b(drop), 'wx', 'MarkerSize', 9, 'LineWidth', 2);
+zk = M.b(M.keep); plot(h, polyval(M.fit, zk), zk, 'w-', 'LineWidth', 2);
+plot(h, M.core(1), M.core(2), 'wp', 'MarkerSize', 14, 'MarkerFaceColor', 'w');
+plot(h, M.dipL, M.dipZ, 'cv-', 'MarkerFaceColor', 'c', 'MarkerSize', 5);
+plot(h, M.dipR, M.dipZ, 'cv-', 'MarkerFaceColor', 'c', 'MarkerSize', 5);
+if ~isempty(M.splitAt), plot(h, M.trace(M.splitAt), M.b(M.splitAt), 'go', 'MarkerSize', 13, 'LineWidth', 2); end
+end
+
+function s = upDown(e)
+if e > 0, s = 'UP'; else, s = 'DOWN'; end
+end
+
+function s = num(fix, v)
+if strcmp(fix, 'tilt'), s = sprintf('%+.3f', v); else, s = sprintf('%+.2f', v); end
+end
+
+function v = ifelse(c, a, b)
+if c, v = a; else, v = b; end
+end
+
+function o = defaults(opts)
+o = struct('centre', [], 'z', [], 'axes', 'yx', 'tiltMirror', 'sted2', 'leanMirror', 'sted1', 'mirrorAxes', [1 2], ...
+    'step', 500, 'maxOneMove', 400, 'movesPerAxis', 8, 'maxRounds', 4, 'tiltDone', 0.03, 'leanDone', 0.15, ...
+    'minLeanRows', 3, 'worseToReverse', 2, 'zSpan', 5, 'zAbove', 1.5, 'zMinTop', 1.0, 'zDrift', 1.0, ...
+    'latSpan', 5, 'latPoints', 25, 'zPoints', 25, 'xyWindow', 2.5, 'xyPoints', 25, 'pixelTime', 0.005, ...
+    'fastScan', false, 'autoSave', [], 'powerMin', 0.01, 'powerMax', 0.3, 'peakHigh', 5000, 'peakLow', 300, ...
+    'powerDown', 0.7, 'powerUp', 1.4, 'setLasers', true, 'maxTravel', 10000, 'settle_s', 0.2, 'ask', true, ...
+    'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
+    'dirFile', 'C:\lab\piezoMirrorCalibration\stedShape_directions.mat', 'forget', false, ...
+    'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', [], 'powerFcn', [], 'askFcn', []);
+fn = fieldnames(opts);
+for k = 1:numel(fn)
+    if ~isfield(o, fn{k}), error('alignStedShape:opts', 'Unknown option "%s".', fn{k}); end
+    o.(fn{k}) = opts.(fn{k});
+end
+o.axes = lower(char(o.axes));
+if isempty(o.axes) || ~all(ismember(o.axes, 'xy')), error('alignStedShape:opts', 'axes: ''yx'', ''xy'', ''x'' or ''y''.'); end
+if o.powerMin < 0.01 || o.powerMax > 0.3 || o.powerMin > o.powerMax
+    error('alignStedShape:opts', 'Red power limits must stay within 0.01 .. 0.3.');
+end
+if o.step > 500, error('alignStedShape:opts', 'step: at most 500.'); end
+end

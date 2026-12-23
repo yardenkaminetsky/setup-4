@@ -15,7 +15,7 @@ function res = alignStedShape(opts)
 %   3. stedShapeMeasure: TILT (the column's slope, core + whole tail),
 %      LEAN (which side is darker next to the column, core and up),
 %      SPLIT (two bright spots in the core; reported only).
-%   4. One move of 500 steps, fixing tilt OR lean, taking turns:
+%   4. One move of 500 steps (in one go), fixing tilt OR lean, taking turns:
 %        tilt -> sted2 (far mirror), lean -> sted1 (near mirror).
 %      Directions are learned: the first move of a mirror is its test; after
 %      it the code knows which way that mirror pushes tilt / lean. If a move
@@ -30,7 +30,7 @@ function res = alignStedShape(opts)
 %
 % Options (defaults): centre [], z [] (stage position), axes 'yx',
 %   tiltMirror 'sted2', leanMirror 'sted1', mirrorAxes [1 2] (mirror axis for
-%   x lines, for y lines), step 500, maxOneMove 400, movesPerAxis 8,
+%   x lines, for y lines), step 500, maxOneMove 500, movesPerAxis 8,
 %   maxRounds 4, tiltDone 0.03 (um per um), leanDone 0.15 (|lean|; a tie = 0), minLeanRows 3,
 %   worseToReverse 2, zSpan 5, zAbove 1.5, zMinTop 1.0, zDrift 1.0,
 %   latSpan 5, latPoints 25, zPoints 25, xyWindow 2.5, xyPoints 25,
@@ -452,7 +452,7 @@ end
 
 function o = defaults(opts)
 o = struct('centre', [], 'z', [], 'axes', 'yx', 'tiltMirror', 'sted2', 'leanMirror', 'sted1', 'mirrorAxes', [1 2], ...
-    'step', 500, 'maxOneMove', 400, 'movesPerAxis', 8, 'maxRounds', 4, 'tiltDone', 0.03, 'leanDone', 0.15, ...
+    'step', 500, 'maxOneMove', 500, 'movesPerAxis', 8, 'maxRounds', 4, 'tiltDone', 0.03, 'leanDone', 0.15, ...
     'minLeanRows', 3, 'worseToReverse', 2, 'zSpan', 5, 'zAbove', 1.5, 'zMinTop', 1.0, 'zDrift', 1.0, ...
     'latSpan', 5, 'latPoints', 25, 'zPoints', 25, 'xyWindow', 2.5, 'xyPoints', 25, 'pixelTime', 0.005, ...
     'fastScan', false, 'autoSave', [], 'powerMin', 0.01, 'powerMax', 0.3, 'peakHigh', 5000, 'peakLow', 300, ...

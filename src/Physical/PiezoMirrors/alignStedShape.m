@@ -28,6 +28,18 @@ function res = alignStedShape(opts)
 %   moves back (same 5 um span); comparisons restart, directions are kept.
 %   Rounds until a round needs no move, or maxRounds, or STOP.
 %
+% CLOSE-UP (user, 24 Dec; limits are for 80 nm gold beads): once the bead looks wide (half-height width
+%   >= closeWidth 0.57 um) and tilt and lean are already small (|tilt| <=
+%   closeTilt 0.15, |lean| <= closeLean 0.7), and the bead is clean (core
+%   length at half peak <= closeMaxLength 1.3 um, one bright spot, light
+%   within 1 um even above/below |zSym| <= closeZSym 0.15, scan top < closeTopMax
+%   20% of the peak: not joined to a bright surface), the axis switches to a close-up:
+%   2 x 2 um window (closeLatSpan, closeZSpan), the core 0.75 um below the top,
+%   TILT read from the middle between the bead's edges (M.edgeTilt, peak row
+%   up), moves of closeStep 100, done when |tilt| <= closeTiltDone 0.03 and
+%   |lean| < closeLeanDone 0.1. Each axis starts at 5 um again. closeUp false
+%   = never switch.
+%
 % Options (defaults): centre [], z [] (stage position), axes 'yx',
 %   tiltMirror 'sted2', leanMirror 'sted1', mirrorAxes [1 2] (mirror axis for
 %   x lines, for y lines), step 500, maxOneMove 500, movesPerAxis 8,
@@ -40,6 +52,11 @@ function res = alignStedShape(opts)
 %   mirror axis, from the start), settle_s 0.2, ask true, live true,
 %   outDir 'C:\lab\piezoMirrorCalibration', dirFile (learned directions;
 %   '' = none), forget false (true = start without the saved directions),
+%   closeUp true, closeWidth 0.57, closeTilt 0.15, closeLean 0.7, closeLatSpan 2,
+%   closeZSpan 2, closeZAbove 0.75, closeZMinTop 0.3, closeZDrift 0.4,
+%   closeStep 100, closeTiltDone 0.03, closeLeanDone 0.1, closeMaxLength 1.3,
+%   closeZSym 0.15, closeTopMax 0.2, jumpFix true (a sideways jump of the scan from
+%   one line on is found on the lit pixels and moved back: stedRowJump),
 %   json, stageName; tests: scanFcn, powerFcn, askFcn.
 %
 % res: stopReason, rounds, moves (a table of every move and why), effects
@@ -118,6 +135,7 @@ moves = struct('round', {}, 'axis', {}, 'move', {}, 'fix', {}, 'mirror', {}, 'mA
 hist = zeros(0, 4);          % [n tilt lean axis(1 x, 2 y)]
 if o.live, V = makeView(); end
 userStop = false;
+zoom = false;                % true = close-up window (2 x 2 um, edge tilt, small steps)
 
 % ================= the run =================
 say(sprintf('<strong>alignStedShape</strong>: bead at (%.2f, %.2f), z %.2f; tilt -> %s, lean -> %s; steps of %d.', ...
@@ -128,15 +146,30 @@ for iRound = 1:o.maxRounds
         if userStop, break; end
         kind = [ax 'z']; lat = 1 + (ax == 'y'); mAx = o.mirrorAxes(lat);
         say(sprintf('\n<strong>== round %d, %s: %s scans ==</strong>', iRound, upper(ax), kind));
+        zoom = false;
         if ~xyCentre(), finish('STOPPED: no bead in the xy scan (twice).'); return; end
         [M, ~] = shapeScan(kind, lat);
         if ~M.ok, finish(['STOPPED: ' M.why]); return; end
         last = '';                       % 'tilt' / 'lean': the measure fixed by the last move
         for mv = 1:o.movesPerAxis
             if userStop, finish('STOPPED by you (STOP button / window closed).'); return; end
+            if ~zoom && o.closeUp && isfinite(M.width) && M.width >= o.closeWidth && ...
+                    abs(M.tilt) <= o.closeTilt && (~isfinite(M.lean) || abs(M.lean) <= o.closeLean) && ...
+                    M.length50 <= o.closeMaxLength && abs(M.zSym) <= o.closeZSym && M.topLevel < o.closeTopMax && ~M.split
+                say(sprintf(['<strong>CLOSE-UP</strong>: the bead is wide (%.2f um >= %.2f), short (%.2f um <= %.1f), one bright spot, ' ...
+                    'light even above/below (%+.2f, limit %.2f), scan top dark (%.0f%% < %.0f%%); tilt %+.3f / lean %+.2f are small ' ...
+                    '(<= %.2f / %.1f) -> %g x %g um window, tilt from the bead edges, moves of %d, done at |tilt| <= %.2f and |lean| < %.1f.'], ...
+                    M.width, o.closeWidth, M.length50, o.closeMaxLength, M.zSym, o.closeZSym, 100 * M.topLevel, 100 * o.closeTopMax, ...
+                    M.tilt, M.lean, o.closeTilt, o.closeLean, o.closeLatSpan, o.closeZSpan, ...
+                    o.closeStep, o.closeTiltDone, o.closeLeanDone));
+                zoom = true; zRef = c(3); last = '';
+                [M, ~] = shapeScan(kind, lat);
+                if ~M.ok, finish(['STOPPED in the close-up: ' M.why]); return; end
+            end
             [tOk, lOk] = closeEnough(M);
             if tOk && lOk
-                say(sprintf('%s: tilt %+.3f and lean %+.2f are both close to 0 -> on to the next step.', upper(ax), M.tilt, M.lean));
+                say(sprintf('%s: tilt %+.3f and lean %+.2f are both close to 0%s -> on to the next step.', upper(ax), M.tilt, M.lean, ...
+                    ifelse(zoom, ' (close-up)', '')));
                 break
             end
             % take turns: the other measure than last time, unless it is already close to 0
@@ -145,17 +178,18 @@ for iRound = 1:o.maxRounds
             mName = names{1 + strcmp(fix, 'lean')};
             key = sprintf('%s_%s_%s', mName, ax, fix);          % e.g. sted2_y_tilt
             v = M.(fix); e = getE(key);
+            stp = ifelse(zoom, o.closeStep, o.step);
             if e == 0
-                n = o.step;
+                n = stp;
                 why = sprintf(['%s is %s. First move of %s %s for the %s: I do not know its direction yet, so this ' ...
-                    'move is the test (+%d); the next scan tells which way it pushes the %s.'], fix, valWords(fix, M, ax), mName, ax, fix, o.step, fix);
+                    'move is the test (+%d); the next scan tells which way it pushes the %s.'], fix, valWords(fix, M, ax), mName, ax, fix, stp, fix);
             else
-                n = -sign(v) * e * o.step;
+                n = -sign(v) * e * stp;
                 why = sprintf(['%s is %s.\nKnown direction for %s %s:  %s + -> move %s %s %s,   %s - -> move %s %s %s.\n' ...
                     'Suggestion: %s %s %+d.'], fix, valWords(fix, M, ax), mName, ax, fix, mName, ax, pm(-e), ...
                     fix, mName, ax, pm(e), mName, ax, n);
             end
-            [kindAns, n] = askMove(sprintf('Round %d, %s, move %d of %d: %s', iRound, upper(ax), mv, o.movesPerAxis, why), n);
+            [kindAns, n] = askMove(sprintf('Round %d, %s%s, move %d of %d: %s', iRound, upper(ax), ifelse(zoom, ' CLOSE-UP', ''), mv, o.movesPerAxis, why), n);
             if strcmp(kindAns, 'stop'), finish('STOPPED by you.'); return; end
             if strcmp(kindAns, 'next'), say('You: done with this axis - next step.'); break; end
             if n == 0, continue; end
@@ -233,9 +267,21 @@ finish(sprintf('maxRounds (%d) reached.', o.maxRounds));
         % one yz / xz scan: window from the core's z, red power kept in range, measured
         reset = false;
         for tries = 1:4
-            cc = c; cc(3) = c(3) + o.zAbove - o.zSpan / 2;           % the core 1.5 um below the top
-            S = doScan(kind, cc, [o.latSpan o.zSpan], [o.latPoints o.zPoints]);
+            if zoom, w = [o.closeLatSpan o.closeZSpan o.closeZAbove o.closeZMinTop o.closeZDrift];
+            else, w = [o.latSpan o.zSpan o.zAbove o.zMinTop o.zDrift]; end
+            cc = c; cc(3) = c(3) + w(3) - w(2) / 2;                   % the core w(3) um below the top
+            S = doScan(kind, cc, w(1:2), [o.latPoints o.zPoints]);
+            if o.jumpFix
+                J = stedRowJump(S.img, S.a, S.b);
+                if J.found
+                    S.img = J.img;
+                    say(sprintf(['  *** IMAGE FIXED: the scan jumped %+.2f um sideways between z %.2f and %.2f (the stage, ' ...
+                        'not the bead); the lines after it were moved back and the fixed picture is measured. ***'], J.shift, J.b(1), J.b(2)));
+                end
+            end
             M = stedShapeMeasure(S.img, S.a, S.b);
+            M.tiltBright = M.tilt;
+            if zoom, M.tilt = M.edgeTilt; end                          % close-up: tilt from the bead edges
             p = getPower();
             if M.peak > o.peakHigh && p > o.powerMin
                 np = max(o.powerMin, p * o.powerDown);
@@ -251,10 +297,10 @@ finish(sprintf('maxRounds (%d) reached.', o.maxRounds));
             if ~M.ok, break; end
             c(lat) = M.core(1);                                        % follow the bead sideways
             drift = M.core(2) - zRef;
-            if M.zTop < o.zMinTop || abs(drift) > o.zDrift
+            if M.zTop < w(4) || abs(drift) > w(5)
                 say(sprintf(['z window moved: the core is %.2f um from the top and %.2f um from where the window ' ...
-                    'was set (limits %.1f / %.1f). Same 5 um span; comparisons restart, directions are kept.'], ...
-                    M.zTop, drift, o.zMinTop, o.zDrift));
+                    'was set (limits %.1f / %.1f). Same %g um span; comparisons restart, directions are kept.'], ...
+                    M.zTop, drift, w(4), w(5), w(2)));
                 c(3) = M.core(2); zRef = c(3); reset = true;
                 continue
             end
@@ -263,8 +309,8 @@ finish(sprintf('maxRounds (%d) reached.', o.maxRounds));
         end
         res.lastScan = struct('S', S, 'M', M);
         showScan(S, M);
-        say(sprintf('  %s: tilt %+.3f (%d rows) | lean %+.2f (darker R in %d rows, L in %d) | curve L %.2f R %.2f um | split %s | peak %.0f', ...
-            kind, M.tilt, M.nRows, M.lean, M.nR, M.nL, M.curveL, M.curveR, ifelse(M.split, 'YES', 'no'), M.peak));
+        say(sprintf('  %s%s: tilt %+.3f (%d rows) | width %.2f um | lean %+.2f (darker R in %d rows, L in %d) | curve L %.2f R %.2f um | split %s | peak %.0f', ...
+            kind, ifelse(zoom, ' close-up (tilt from the edges)', ''), M.tilt, M.nRows, M.width, M.lean, M.nR, M.nL, M.curveL, M.curveR, ifelse(M.split, 'YES', 'no'), M.peak));
     end
 
     function S = doScan(kind, cc, win, pts)
@@ -343,8 +389,13 @@ finish(sprintf('maxRounds (%d) reached.', o.maxRounds));
     end
 
     function [tOk, lOk] = closeEnough(M)
-        tOk = isfinite(M.tilt) && abs(M.tilt) <= o.tiltDone;
-        lOk = (M.nR + M.nL) < o.minLeanRows || (isfinite(M.lean) && abs(M.lean) <= o.leanDone);
+        if zoom
+            tOk = isfinite(M.tilt) && abs(M.tilt) <= o.closeTiltDone;
+            lOk = isfinite(M.lean) && abs(M.lean) < o.closeLeanDone;      % no dips seen = not known, not done
+        else
+            tOk = isfinite(M.tilt) && abs(M.tilt) <= o.tiltDone;
+            lOk = (M.nR + M.nL) < o.minLeanRows || (isfinite(M.lean) && abs(M.lean) <= o.leanDone);
+        end
     end
 
     function e = getE(key)
@@ -447,6 +498,7 @@ zk = M.b(M.keep); plot(h, polyval(M.fit, zk), zk, 'w-', 'LineWidth', 2);
 plot(h, M.core(1), M.core(2), 'wp', 'MarkerSize', 14, 'MarkerFaceColor', 'w');
 plot(h, M.dipL, M.dipZ, 'cv-', 'MarkerFaceColor', 'c', 'MarkerSize', 5);
 plot(h, M.dipR, M.dipZ, 'cv-', 'MarkerFaceColor', 'c', 'MarkerSize', 5);
+if isfield(M, 'edgeMid') && numel(M.edgeMid) >= 2, plot(h, M.edgeMid, M.edgeZ, 'g-', 'LineWidth', 2); end
 if ~isempty(M.splitAt), plot(h, M.trace(M.splitAt), M.b(M.splitAt), 'go', 'MarkerSize', 13, 'LineWidth', 2); end
 end
 
@@ -475,6 +527,9 @@ o = struct('centre', [], 'z', [], 'axes', 'yx', 'tiltMirror', 'sted2', 'leanMirr
     'powerDown', 0.7, 'powerUp', 1.4, 'setLasers', true, 'maxTravel', 10000, 'settle_s', 0.2, 'ask', true, ...
     'live', true, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
     'dirFile', 'C:\lab\piezoMirrorCalibration\stedShape_directions.mat', 'forget', false, ...
+    'closeUp', true, 'closeWidth', 0.57, 'closeTilt', 0.15, 'closeLean', 0.7, 'closeLatSpan', 2, ...
+    'closeZSpan', 2, 'closeZAbove', 0.75, 'closeZMinTop', 0.3, 'closeZDrift', 0.4, 'closeStep', 100, ...
+    'jumpFix', true, 'closeTiltDone', 0.03, 'closeLeanDone', 0.1, 'closeMaxLength', 1.3, 'closeZSym', 0.15, 'closeTopMax', 0.2, ...
     'json', PiezoMirrorGui.DEFAULT_JSON, 'stageName', '', 'scanFcn', [], 'powerFcn', [], 'askFcn', []);
 fn = fieldnames(opts);
 for k = 1:numel(fn)

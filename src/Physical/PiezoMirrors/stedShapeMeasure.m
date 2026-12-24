@@ -12,10 +12,19 @@ function M = stedShapeMeasure(img, a, b)
 %   M.ok         false if there is no bead (M.why says why)
 %   M.tilt       um sideways per um of z, fitted through the brightest point
 %                of every row (core + the whole tail, a detached tail too)
-%   M.lean       (rows right deeper - rows left deeper) / rows with both dips,
+%   M.lean       (rows right deeper - rows left deeper) / rows with a dip (a side
+%                with no dip = zero darkness, so a one-sided row votes for its dip),
 %                -1..1; a row whose dips are within 10 kcps (the noise) is a tie; a tie = 0
 %                (+ = the right side, larger a, is darker next to the column)
 %   M.nR, M.nL   rows where the right / left dip is deeper
+%   M.edgeTilt   um sideways per um of z of the MIDDLE between the bead's two
+%                half-height edges, from the peak row up and down until the
+%                row drops below 30% of the peak, never more than the bead's
+%                height (0.65 um above, 0.85 um below the peak; the close-up tilt)
+%   M.width      the bead's half-height width in the peak row (um)
+%   M.length50   the bright core's length in z down to half the peak (um)
+%   M.zSym       light within 1 um of the peak: (above - below) / total
+%   M.topLevel   the scan's top row over the peak (0 dark .. 1 as bright)
 %   M.curveL/R   how far each side's dip line bends from straight (um)
 %   M.split      true = two bright spots inside the core
 %   M.core       [a z] of the core;  M.peak = the raw peak (for the laser power)
@@ -32,7 +41,8 @@ if a(1) > a(end), a = fliplr(a); A = fliplr(A); end
 M = struct('ok', false, 'why', '', 'tilt', NaN, 'lean', NaN, 'nR', 0, 'nL', 0, 'curveL', NaN, 'curveR', NaN, ...
     'split', false, 'core', [NaN NaN], 'peak', max(A(:)), 'zTop', NaN, 'zBottom', NaN, 'nRows', 0, 'nDropped', 0, ...
     'trace', nan(size(b)), 'keep', false(size(b)), 'dipL', [], 'dipR', [], 'dipZ', [], 'band', false(size(b)), ...
-    'gapRows', false(size(b)), 'splitAt', [], 'fit', [NaN NaN], 'a', a, 'b', b);
+    'gapRows', false(size(b)), 'splitAt', [], 'fit', [NaN NaN], 'a', a, 'b', b, ...
+    'edgeTilt', NaN, 'width', NaN, 'edgeZ', [], 'edgeMid', [], 'length50', NaN, 'zSym', NaN, 'topLevel', NaN, 'nTie0', 0, 'bgLevel', NaN);
 if numel(a) < 5 || numel(b) < 5 || ~any(A(:) > 0), M.why = 'empty scan'; return; end
 dx = abs(a(2) - a(1)); dzr = abs(b(2) - b(1));
 pos = A(A > 0);
@@ -51,6 +61,7 @@ Bs = conv2(Bb, ones(3) / 9, 'same');
 dark = A(~band, :); dark = dark(dark > 0 & dark < prctile(dark(:), 50));
 if isempty(dark), noise = 1; else, noise = 1.4826 * median(abs(dark - median(dark))); end
 thr = 3 * max(noise, 1);
+M.bgLevel = bg + thr;          % below this a pixel is background (no information)
 if cmax < 2 * thr, M.why = 'no bead (nothing above the noise)'; return; end
 M.core = [a(il) zc]; M.zTop = max(b) - zc; M.zBottom = zc - min(b);
 
@@ -99,6 +110,7 @@ M.tilt = c(1); M.fit = c; M.trace = Ps; M.keep = keep; M.nRows = nnz(keep); M.nD
 leanTie = 10;                  % kcps: dips within the noise (10 kcps) of each other = a tie
 rows = iz:numel(b);
 DL = nan(size(rows)); DR = DL; sgn = zeros(size(rows)); VL = DL; VR = DL;
+roomL = false(size(rows)); roomR = roomL;     % the scan reaches 1.2 um past the column on that side
 w = round(1.5 / dx);
 for q = 1:numel(rows)
     i = rows(q); p = A(i, :);                          % raw pixels (smoothing widens the column and hides 1-pixel dips)
@@ -108,6 +120,7 @@ for q = 1:numel(rows)
     if isfinite(Ps(i)), xc = Ps(i); else, xc = polyval(c, b(i)); end   % no trace here: the tilt line
     [~, j0] = min(abs(a - xc));
     if ~bright(j0), [~, k0] = min(abs(find(bright) - j0)); fb0 = find(bright); j0 = fb0(k0); end
+    roomL(q) = a(j0) - a(1) >= 1.2; roomR(q) = a(end) - a(j0) >= 1.2;
     jL = j0; while jL > 1 && bright(jL - 1), jL = jL - 1; end
     jR = j0; while jR < numel(p) && bright(jR + 1), jR = jR + 1; end
     pv = A(i, :); pv(pv <= 0) = NaN;                    % dips on the RAW pixels (smoothing hides 1-pixel dips); exactly 0 is not a dip
@@ -131,6 +144,10 @@ for q = 1:numel(rows)
     % a dip must be clearly darker than the column edge next to it
     if ~isempty(jmL) && mL > base + 0.7 * (p(jL) - base), jmL = []; mL = NaN; end
     if ~isempty(jmR) && mR > base + 0.7 * (p(jR) - base), jmR = []; mR = NaN; end
+    % a dip must rise again on its outer side inside the scan (user, 24 Dec):
+    % the scan's edge, or a slope still falling into it, is not a dip
+    if ~isempty(jmL) && ~any(A(i, 1:jmL - 1) > mL + leanTie), jmL = []; mL = NaN; end
+    if ~isempty(jmR) && ~any(A(i, jmR + 1:end) > mR + leanTie), jmR = []; mR = NaN; end
     if ~isempty(jmL), DL(q) = a(jmL); VL(q) = mL; end
     if ~isempty(jmR), DR(q) = a(jmR); VR(q) = mR; end
     if isfinite(mL) && isfinite(mR)
@@ -139,13 +156,23 @@ for q = 1:numel(rows)
     end
 end
 DL = continuity(DL); DR = continuity(DR);
+% a side with no dip counts as zero darkness (user, 24 Dec): a row with a dip
+% on one side only votes for that side
 sgn(~(isfinite(DL) & isfinite(DR))) = 0;
+% ... but only when that side was SEEN (the scan reaches 1.2 um past the column):
+% a side cut off by the scan's edge is unknown, not zero
+sgn(isfinite(DR) & ~isfinite(DL) & roomL) = 1; sgn(isfinite(DL) & ~isfinite(DR) & roomR) = -1;
 zr = b(rows);
 M.dipL = DL; M.dipR = DR; M.dipZ = zr;
 M.nR = nnz(sgn > 0); M.nL = nnz(sgn < 0);
-both = isfinite(DL) & isfinite(DR);
-if any(both)          % votes: (rows right deeper - rows left deeper) / rows with both dips; a tie = 0
-    M.lean = (M.nR - M.nL) / nnz(both);
+anyDip = (isfinite(DL) & isfinite(DR)) | (isfinite(DR) & roomL) | (isfinite(DL) & roomR);
+% both sides seen and no dip on either = 0 against 0 = a tie (user, 24 Dec);
+% counted only within the bead's height above the core (0.65 um), not in the
+% dark rows above it
+tieRows = ~isfinite(DL) & ~isfinite(DR) & roomL & roomR & (zr - zc <= 0.65);   % (rows skipped as background have no room set)
+anyDip = anyDip | tieRows; M.nTie0 = nnz(tieRows);
+if any(anyDip)        % votes: (rows right darker - rows left darker) / rows with a dip; a tie = 0
+    M.lean = (M.nR - M.nL) / nnz(anyDip);
 end
 M.curveL = bend(zr, DL); M.curveR = bend(zr, DR);
 
@@ -162,7 +189,55 @@ if nnz(inCore) >= 3
         if all(inCore(lo:hi)) && min(pr(lo:hi)) < 0.85 * min(pr(lo), pr(hi)), M.split = true; M.splitAt = [lo hi]; break; end
     end
 end
+
+% EDGE TILT (for close-ups, the user's reading 24 Dec): from the peak row up and down,
+% the middle between the bead's two half-height edges in each row (sub-pixel),
+% up to where the row drops below 30% of the peak or the middle jumps > 0.3 um.
+% WIDTH: the bead's half-height width in the peak row.
+Ab = A; Ab(band, :) = 0; [pk, ip] = max(Ab(:)); [ipz, ~] = ind2sub(size(A), ip);
+% the bead's height FOR 80 nm GOLD BEADS, from the good scans of 23 Dec (17:04-17:14, 13 scans):
+% 1.38-1.70 um at 30% of the peak, median 1.48; the peak 0.6 um below its
+% top and 0.85 um above its bottom -> the line stays within 1.5 um
+beadUp = 0.65; beadDown = 0.85;
+ze = []; me = [];
+for sd = [1 -1]                                % up from the peak row, then down (the beam goes on below the core)
+    prev = NaN;
+    for k = ipz:sd:max(1, min(numel(b), ipz + sd * numel(b)))
+        if sd < 0 && k == ipz, prev = me(1); continue; end
+        p = A(k, :); [pm, j] = max(p);
+        if band(k) || pm - bg < 0.3 * (pk - bg), break; end
+        if b(k) - b(ipz) > beadUp || b(ipz) - b(k) > beadDown, break; end   % not longer than the bead
+        [xl, xr] = halfEdges(p, j, bg + 0.5 * (pm - bg), a);
+        if k == ipz, M.width = xr - xl; end
+        m = (xl + xr) / 2;
+        if isfinite(prev) && abs(m - prev) > 0.3, break; end
+        ze(end + 1) = b(k); me(end + 1) = m; prev = m; %#ok<AGROW>
+    end
+end
+[ze, io] = sort(ze); me = me(io);
+M.edgeZ = ze; M.edgeMid = me;
+% SHAPE CHECKS for the close-up switch (user, 24 Dec): bead length, light
+% symmetric above / below, scan top dark (not joined to a bright surface)
+pkA = max(A(:)); rm = max(A, [], 2)'; [~, ir] = max(rm); h50 = 0.5 * (pkA - bg);
+k1 = ir; while k1 > 1 && rm(k1 - 1) - bg > h50, k1 = k1 - 1; end
+k2 = ir; while k2 < numel(b) && rm(k2 + 1) - bg > h50, k2 = k2 + 1; end
+M.length50 = b(k2) - b(k1);
+[~, ipk] = max(B(:)); [iz0, ia0] = ind2sub(size(B), ipk); [AA, BB] = meshgrid(a, b);
+inW = abs(AA - a(ia0)) <= 1 & abs(BB - b(iz0)) <= 1;
+up = sum(B(inW & BB > b(iz0))); dn = sum(B(inW & BB < b(iz0)));
+M.zSym = (up - dn) / max(up + dn, eps);
+M.topLevel = (median(A(end, :)) - bg) / max(pkA - bg, eps);
+if numel(ze) >= 3, ce = polyfit(ze, me, 1); M.edgeTilt = ce(1); end
 M.ok = true;
+end
+
+function [xl, xr] = halfEdges(p, j, h, a)
+% the two crossings of height h on each side of the peak j (linear between pixels)
+n = numel(p); jl = j; while jl > 1 && p(jl) > h, jl = jl - 1; end
+jr = j; while jr < n && p(jr) > h, jr = jr + 1; end
+xl = a(jl); xr = a(jr);
+if jl < j && p(jl + 1) ~= p(jl), xl = a(jl) + (h - p(jl)) / (p(jl + 1) - p(jl)) * (a(jl + 1) - a(jl)); end
+if jr > j && p(jr - 1) ~= p(jr), xr = a(jr - 1) + (p(jr - 1) - h) / (p(jr - 1) - p(jr)) * (a(jr) - a(jr - 1)); end
 end
 
 function [m, jm] = firstDip(p, j0, sd, w, tol)

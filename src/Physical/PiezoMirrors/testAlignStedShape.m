@@ -58,7 +58,7 @@ check(isempty(r.moves) && contains(r.stopReason, 'ALIGNED'), sprintf('already al
 
 % ---- 4. a known direction that is wrong: reversed after 2 worse, with a reason ----
 ctrl.setPositionAs(1:4, [0 0 0 0]);
-o = common; o.axes = 'y'; o.maxRounds = 2; o.dirFile = fullfile(tempdir, 'stedShape_testDirs.mat');
+o = common; o.axes = 'y'; o.maxRounds = 2; o.worseToReverse = 2; o.dirFile = fullfile(tempdir, 'stedShape_testDirs.mat');
 E = struct('sted2_y_tilt', -sign(P.gT(2))); save(o.dirFile, 'E');            % the wrong way round
 r = alignStedShape(o);
 rev = contains({r.moves.result}, 'REVERSING');

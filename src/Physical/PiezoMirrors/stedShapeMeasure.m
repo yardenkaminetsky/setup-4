@@ -12,8 +12,8 @@ function M = stedShapeMeasure(img, a, b)
 %   M.ok         false if there is no bead (M.why says why)
 %   M.tilt       um sideways per um of z, fitted through the brightest point
 %                of every row (core + the whole tail, a detached tail too)
-%   M.lean       per row (left dip - right dip) / (left + right), above the
-%                background, averaged over the rows: -1..1, 0 = both sides alike
+%   M.lean       (rows right deeper - rows left deeper) / rows with both dips,
+%                -1..1; a row whose dips are within 10 kcps (the noise) is a tie; a tie = 0
 %                (+ = the right side, larger a, is darker next to the column)
 %   M.nR, M.nL   rows where the right / left dip is deeper
 %   M.curveL/R   how far each side's dip line bends from straight (um)
@@ -91,26 +91,52 @@ end
 c = polyfit(b(keep), Ps(keep), 1);
 M.tilt = c(1); M.fit = c; M.trace = Ps; M.keep = keep; M.nRows = nnz(keep); M.nDropped = nnz(ok & ~keep);
 
-% LEAN: every row from the core up to the top (or a band); on each side the
-% first dip outward from the bright edge (a side that only falls: its lowest
-% point within 1.5 um); a dip far (> 0.5 um) from its neighbours' = no dip
-topRow = find(~band, 1, 'last'); fb = find(band & b > zc, 1); if ~isempty(fb), topRow = fb - 1; end
-rows = iz:topRow;
+% LEAN: every row from the core up to the TOP of the picture (through bright
+% bands too: they can show the dips); on each side the first dip outward from
+% the column's bright edge (a side that only falls: its lowest point within
+% 1.5 um); a dip far (> 0.5 um) from its neighbours' = no dip. Each row is one
+% vote for the darker side; a near tie (< leanTie apart) is no vote.
+leanTie = 10;                  % kcps: dips within the noise (10 kcps) of each other = a tie
+rows = iz:numel(b);
 DL = nan(size(rows)); DR = DL; sgn = zeros(size(rows)); VL = DL; VR = DL;
 w = round(1.5 / dx);
 for q = 1:numel(rows)
-    i = rows(q); p = movmean(A(i, :), 2);
-    bright = p > bg + 0.5 * (max(p) - bg); if ~any(bright), continue; end
+    i = rows(q); p = A(i, :);                          % raw pixels (smoothing widens the column and hides 1-pixel dips)
+    base = bg; if band(i), base = median(p); end      % in a band the row's own level is the floor
+    bright = p > base + 0.5 * (max(p) - base); if ~any(bright), continue; end
     % the bright stretch AROUND THE COLUMN only (a separate bright patch beside it is not the column)
-    if isfinite(Ps(i)), [~, j0] = min(abs(a - Ps(i))); else, [~, j0] = max(p); end
+    if isfinite(Ps(i)), xc = Ps(i); else, xc = polyval(c, b(i)); end   % no trace here: the tilt line
+    [~, j0] = min(abs(a - xc));
     if ~bright(j0), [~, k0] = min(abs(find(bright) - j0)); fb0 = find(bright); j0 = fb0(k0); end
     jL = j0; while jL > 1 && bright(jL - 1), jL = jL - 1; end
     jR = j0; while jR < numel(p) && bright(jR + 1), jR = jR + 1; end
-    pv = p; pv(A(i, :) <= 0) = NaN;                     % exactly 0 is not a dip
-    [mL, jmL] = firstDip(pv, jL, -1, w); [mR, jmR] = firstDip(pv, jR, +1, w);
+    pv = A(i, :); pv(pv <= 0) = NaN;                    % dips on the RAW pixels (smoothing hides 1-pixel dips); exactly 0 is not a dip
+    if band(i)
+        % in a bright band the column does not stand out: the darkest point on
+        % each side within 0.15..1.0 um of the column line
+        rL = find(a >= xc - 1.0 & a <= xc - 0.15); rR = find(a >= xc + 0.15 & a <= xc + 1.0);
+        jmL = []; jmR = []; mL = NaN; mR = NaN;
+        if numel(rL) >= 2, [~, k] = min(pv(rL)); jmL = rL(k); end
+        if numel(rR) >= 2, [~, k] = min(pv(rR)); jmR = rR(k); end
+        jL = j0; jR = j0; p(j0) = max(p);                % the edge test below: against the row's top
+    else
+        [~, jmL] = firstDip(pv, jL, -1, w, leanTie); [~, jmR] = firstDip(pv, jR, +1, w, leanTie);
+        % snap to the darkest RAW pixel within 1 of it (not into the bright stretch)
+        r = A(i, :); r(r <= 0) = NaN;
+        if ~isempty(jmL), c3 = max(1, jmL - 1):min(jL - 1, jmL + 1); [~, k] = min(r(c3)); jmL = c3(k); end
+        if ~isempty(jmR), c3 = max(jR + 1, jmR - 1):min(numel(r), jmR + 1); [~, k] = min(r(c3)); jmR = c3(k); end
+    end
+    if ~isempty(jmL), mL = A(i, jmL); else, mL = NaN; end      % the dip's RAW value (what you see)
+    if ~isempty(jmR), mR = A(i, jmR); else, mR = NaN; end
+    % a dip must be clearly darker than the column edge next to it
+    if ~isempty(jmL) && mL > base + 0.7 * (p(jL) - base), jmL = []; mL = NaN; end
+    if ~isempty(jmR) && mR > base + 0.7 * (p(jR) - base), jmR = []; mR = NaN; end
     if ~isempty(jmL), DL(q) = a(jmL); VL(q) = mL; end
     if ~isempty(jmR), DR(q) = a(jmR); VR(q) = mR; end
-    if isfinite(mL) && isfinite(mR), sgn(q) = sign(mL - mR); end      % +1: right deeper
+    if isfinite(mL) && isfinite(mR)
+        dl = max(mL - bg, 0); dr = max(mR - bg, 0);           % above the background (also in a band)
+        if abs(mL - mR) > leanTie, sgn(q) = sign(dl - dr); end   % +1: right deeper
+    end
 end
 DL = continuity(DL); DR = continuity(DR);
 sgn(~(isfinite(DL) & isfinite(DR))) = 0;
@@ -118,9 +144,8 @@ zr = b(rows);
 M.dipL = DL; M.dipR = DR; M.dipZ = zr;
 M.nR = nnz(sgn > 0); M.nL = nnz(sgn < 0);
 both = isfinite(DL) & isfinite(DR);
-if any(both)          % how much deeper one dip is than the other, row by row, averaged (+ = right deeper)
-    dl = max(VL(both) - bg, 0); dr = max(VR(both) - bg, 0);
-    M.lean = mean((dl - dr) ./ (dl + dr + max(noise, 1)));
+if any(both)          % votes: (rows right deeper - rows left deeper) / rows with both dips; a tie = 0
+    M.lean = (M.nR - M.nL) / nnz(both);
 end
 M.curveL = bend(zr, DL); M.curveR = bend(zr, DR);
 
@@ -140,14 +165,15 @@ end
 M.ok = true;
 end
 
-function [m, jm] = firstDip(p, j0, sd, w)
-% from the bright edge outward: the first local minimum; none: the lowest point within w
+function [m, jm] = firstDip(p, j0, sd, w, tol)
+% from the bright edge outward: the first local minimum that the next pixels
+% rise above by more than tol (the noise); none: the lowest point within w
 n = numel(p); m = NaN; jm = [];
 idx = j0:sd:max(1, min(n, j0 + sd * w)); idx = idx(idx >= 1 & idx <= n);
 v = p(idx); if numel(v) < 3 || all(isnan(v)), return; end
 v(isnan(v)) = max(v, [], 'omitnan');
 for q = 2:numel(v) - 1
-    if v(q) <= v(q - 1) && v(q) < v(q + 1), jm = idx(q); m = v(q); return; end
+    if v(q) <= v(q - 1) && v(q) + tol < max(v(q + 1:min(end, q + 2))), jm = idx(q); m = v(q); return; end
 end
 [m, q] = min(v); jm = idx(q);
 end

@@ -31,8 +31,8 @@ function res = alignStedShape(opts)
 % Options (defaults): centre [], z [] (stage position), axes 'yx',
 %   tiltMirror 'sted2', leanMirror 'sted1', mirrorAxes [1 2] (mirror axis for
 %   x lines, for y lines), step 500, maxOneMove 500, movesPerAxis 8,
-%   maxRounds 4, tiltDone 0.03 (um per um), leanDone 0.15 (|lean|; a tie = 0), minLeanRows 3,
-%   worseToReverse 2, zSpan 5, zAbove 1.5, zMinTop 1.0, zDrift 1.0,
+%   maxRounds 4, tiltDone 0.03 (um per um), leanDone 0.3 (|lean|; a tie = 0), minLeanRows 1,
+%   worseToReverse Inf (no automatic reversing; 2 = reverse after 2 worse moves), zSpan 5, zAbove 1.5, zMinTop 1.0, zDrift 1.0,
 %   latSpan 5, latPoints 25, zPoints 25, xyWindow 2.5, xyPoints 25,
 %   pixelTime 0.005, fastScan false, autoSave [], powerMin 0.01,
 %   powerMax 0.3, peakHigh 5000, peakLow 300 (kcps), powerDown 0.7, powerUp 1.4,
@@ -151,8 +151,9 @@ for iRound = 1:o.maxRounds
                     'move is the test (+%d); the next scan tells which way it pushes the %s.'], fix, valWords(fix, M, ax), mName, ax, fix, o.step, fix);
             else
                 n = -sign(v) * e * o.step;
-                why = sprintf('%s is %s. %s %s + makes the %s go %s, so %s %s %+d brings it toward 0.', ...
-                    fix, valWords(fix, M, ax), mName, ax, fix, upDown(e), mName, ax, n);
+                why = sprintf(['%s is %s.\nKnown direction for %s %s:  %s + -> move %s %s %s,   %s - -> move %s %s %s.\n' ...
+                    'Suggestion: %s %s %+d.'], fix, valWords(fix, M, ax), mName, ax, fix, mName, ax, pm(-e), ...
+                    fix, mName, ax, pm(e), mName, ax, n);
             end
             [kindAns, n] = askMove(sprintf('Round %d, %s, move %d of %d: %s', iRound, upper(ax), mv, o.movesPerAxis, why), n);
             if strcmp(kindAns, 'stop'), finish('STOPPED by you.'); return; end
@@ -180,6 +181,8 @@ for iRound = 1:o.maxRounds
                     E.(key) = sign(dv) * sign(n); saveE();
                     rec.result = sprintf('LEARNED: %s %s %+d moved the %s %s -> %s, so %s %s + makes the %s go %s.', ...
                         mName, ax, n, fix, num(fix, v), num(fix, v2), mName, ax, fix, upDown(E.(key)));
+                elseif ~isfinite(o.worseToReverse)
+                    rec.result = sprintf('%s %s -> %s', fix, num(fix, v), num(fix, v2));
                 elseif abs(v2) < abs(v)
                     worse.(key) = 0;
                     rec.result = sprintf('better: %s %s -> %s', fix, num(fix, v), num(fix, v2));
@@ -289,8 +292,17 @@ finish(sprintf('maxRounds (%d) reached.', o.maxRounds));
         sp.fixedPos = cc; sp.pixelTime = o.pixelTime; sp.continuous = false; sp.fastScan = o.fastScan;
         sp.autoSave = o.autoSave; sp.isMWContrastScan = false;
         if ~isequal(scanner.mStageName, stageName), scanner.switchTo(stageName); end
-        scanner.startScan(sp);
-        img = scanner.mScan;
+        img = [];
+        for tryN = 1:3
+            try
+                scanner.startScan(sp); img = scanner.mScan; break
+            catch err
+                % the lab scanner returns nothing when the scan is stopped
+                % before it starts (Stop pressed, or another scan running)
+                say(sprintf('  scan %d did not run (%s) - trying again.', tryN, err.message));
+                pause(1);
+            end
+        end
         a = sp.getFirstScanAxisVector(); b = sp.getSecondScanAxisVector();
         if isempty(img) || ~isnumeric(img) || ~isequal(size(img(:, :, 1)), [numel(b) numel(a)]), img = zeros(numel(b), numel(a)); end
         S = struct('img', double(img(:, :, 1)), 'a', a, 'b', b);
@@ -438,6 +450,10 @@ plot(h, M.dipR, M.dipZ, 'cv-', 'MarkerFaceColor', 'c', 'MarkerSize', 5);
 if ~isempty(M.splitAt), plot(h, M.trace(M.splitAt), M.b(M.splitAt), 'go', 'MarkerSize', 13, 'LineWidth', 2); end
 end
 
+function s = pm(e)
+if e > 0, s = '+'; else, s = '-'; end
+end
+
 function s = upDown(e)
 if e > 0, s = 'UP'; else, s = 'DOWN'; end
 end
@@ -452,8 +468,8 @@ end
 
 function o = defaults(opts)
 o = struct('centre', [], 'z', [], 'axes', 'yx', 'tiltMirror', 'sted2', 'leanMirror', 'sted1', 'mirrorAxes', [1 2], ...
-    'step', 500, 'maxOneMove', 500, 'movesPerAxis', 8, 'maxRounds', 4, 'tiltDone', 0.03, 'leanDone', 0.15, ...
-    'minLeanRows', 3, 'worseToReverse', 2, 'zSpan', 5, 'zAbove', 1.5, 'zMinTop', 1.0, 'zDrift', 1.0, ...
+    'step', 500, 'maxOneMove', 500, 'movesPerAxis', 8, 'maxRounds', 4, 'tiltDone', 0.03, 'leanDone', 0.3, ...
+    'minLeanRows', 1, 'worseToReverse', Inf, 'zSpan', 5, 'zAbove', 1.5, 'zMinTop', 1.0, 'zDrift', 1.0, ...
     'latSpan', 5, 'latPoints', 25, 'zPoints', 25, 'xyWindow', 2.5, 'xyPoints', 25, 'pixelTime', 0.005, ...
     'fastScan', false, 'autoSave', [], 'powerMin', 0.01, 'powerMax', 0.3, 'peakHigh', 5000, 'peakLow', 300, ...
     'powerDown', 0.7, 'powerUp', 1.4, 'setLasers', true, 'maxTravel', 10000, 'settle_s', 0.2, 'ask', true, ...

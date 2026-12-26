@@ -272,6 +272,8 @@ function openNewScanWindow()
     fig.CloseRequestFcn = @(~,~) closeWindow();
     wasScanning = false;
     tickCount = 0;
+    lastBanner = [];
+    lastGoBusy = [];
     anyMoving = false;          % from the last live read
     motionActive = false;       % a GO was sent and the axes are not yet still
     lastPos = nan(1, 3);        % um, from the last live read
@@ -315,43 +317,44 @@ function openNewScanWindow()
         end
         anyFail = false;
         movingNow = false;
+        io = struct('Position',@(ch) readI64(id,ch,K.POSITION), ...
+            'Target',@(ch) readI64(id,ch,K.TARGET_POSITION), ...
+            'State',@(ch) readI32(id,ch,K.CHANNEL_STATE), ...
+            'Device',@() readI32(id,0,K.DEVICE_STATE));
+        live = newStripScanMonitorRead(io,getappdata(groot,'NV_LAB_newStripScanTelemetry'), ...
+            getappdata(groot,'NV_LAB_newStripScanLease'),id,now);
         for a = 1:3
-            ch = CHANNELS(a);
-            [pos, ok1] = readI64(id, ch, K.POSITION);
-            [tgt, ok2] = readI64(id, ch, K.TARGET_POSITION);
-            [st,  ok3] = readI32(id, ch, K.CHANNEL_STATE);
-            lblPos(a).Text = numOrNa(pos * PM2UM, ok1, '%.4f');
-            lblTgt(a).Text = numOrNa(tgt * PM2UM, ok2, '%.4f');
-            lblPos(a).FontColor = C_TEXT;
-            lblTgt(a).FontColor = [0.35 0.35 0.35];
+            ok1 = live.PositionOK(a); ok2 = live.TargetOK(a); ok3 = live.StateOK(a);
+            updateProperty(lblPos(a),'Text',numOrNa(live.Position(a),ok1,'%.4f'));
+            updateProperty(lblTgt(a),'Text',numOrNa(live.Target(a),ok2,'%.4f'));
             anyFail = anyFail || ~(ok1 && ok2 && ok3);
             if ok1
-                lastPos(a) = pos * PM2UM;
+                lastPos(a) = live.Position(a);
             else
                 lastPos(a) = NaN;
             end
             if ok3
-                st = uint32(typecast(int32(st), 'uint32'));
+                st = live.State(a);
                 movingNow = movingNow || bitand(st, BIT_MOVING) ~= 0;
                 for b = 1:numel(LAMP_BITS)
                     on = bitand(st, uint32(LAMP_BITS(b))) ~= 0;
                     if on
-                        lamps(a, b).Color = ternary(b == 1, C_MOVE, C_ON);
+                        updateProperty(lamps(a,b),'Color',ternary(b == 1,C_MOVE,C_ON));
                     else
-                        lamps(a, b).Color = C_OFF;
+                        updateProperty(lamps(a,b),'Color',C_OFF);
                     end
                 end
                 faults = FAULT_NAMES(arrayfun(@(x) bitand(st, uint32(x)) ~= 0, FAULT_BITS));
                 busy = BUSY_NAMES(arrayfun(@(x) bitand(st, uint32(x)) ~= 0, BUSY_BITS));
                 if ~isempty(faults)
-                    lblWarn(a).Text = strjoin([faults, busy], ', ');
-                    lblWarn(a).FontColor = C_RED;
+                    updateProperty(lblWarn(a),'Text',strjoin([faults,busy],', '));
+                    updateProperty(lblWarn(a),'FontColor',C_RED);
                 elseif ~isempty(busy)
-                    lblWarn(a).Text = strjoin(busy, ', ');
-                    lblWarn(a).FontColor = C_AMBER;
+                    updateProperty(lblWarn(a),'Text',strjoin(busy,', '));
+                    updateProperty(lblWarn(a),'FontColor',C_AMBER);
                 else
-                    lblWarn(a).Text = 'ok';
-                    lblWarn(a).FontColor = C_GREY;
+                    updateProperty(lblWarn(a),'Text','ok');
+                    updateProperty(lblWarn(a),'FontColor',C_GREY);
                 end
             else
                 set(lamps(a, :), 'Color', C_OFF);
@@ -359,16 +362,15 @@ function openNewScanWindow()
                 lblWarn(a).FontColor = C_RED;
             end
         end
-        [dst, okd] = readI32(id, 0, K.DEVICE_STATE);
+        dst = live.DeviceState; okd = live.DeviceOK;
         if okd
-            dst = uint32(typecast(int32(dst), 'uint32'));
             flags = DEV_NAMES(arrayfun(@(x) bitand(dst, uint32(x)) ~= 0, DEV_BITS));
             if isempty(flags)
-                lblDevState.Text = 'Device: ok';
-                lblDevState.FontColor = C_GREY;
+                updateProperty(lblDevState,'Text','Device: ok');
+                updateProperty(lblDevState,'FontColor',C_GREY);
             else
-                lblDevState.Text = ['Device: ' strjoin(flags, ', ')];
-                lblDevState.FontColor = C_RED;
+                updateProperty(lblDevState,'Text',['Device: ' strjoin(flags,', ')]);
+                updateProperty(lblDevState,'FontColor',C_RED);
             end
         else
             lblDevState.Text = 'Device: state n/a';
@@ -379,8 +381,8 @@ function openNewScanWindow()
         else
             setConn(C_ON, 'connected');
         end
-        lblUpdated.Text = ['updated ' char(datetime('now', 'Format', 'HH:mm:ss'))];
-        publishPos();
+        updateProperty(lblUpdated,'Text',['updated ' char(datetime('now','Format','HH:mm:ss'))]);
+        publishPos(live.PositionTime);
 
         % motion bookkeeping
         anyMoving = movingNow;
@@ -403,6 +405,12 @@ function openNewScanWindow()
     end
 
     function showScanBanner(on, readLive)
+        if isequal(lastBanner,[on readLive]); return; end
+        lastBanner = [on readLive];
+        if readLive
+            set(lblPos,'FontColor',C_TEXT);
+            set(lblTgt,'FontColor',[0.35 0.35 0.35]);
+        end
         if on
             root.RowHeight{2} = 30;
             if readLive
@@ -417,21 +425,28 @@ function openNewScanWindow()
         end
     end
 
-    function publishPos()
+    function publishPos(stamp)
         % The last read position for the strip scan window's "Get current
         % centre" (it reads this instead of calling the controller).
         setappdata(fig, 'lastPos', lastPos);
-        setappdata(fig, 'lastPosTime', datetime('now'));
+        if nargin < 1; stamp = now; end
+        setappdata(fig, 'lastPosTime', datetime(stamp,'ConvertFrom','datenum'));
     end
 
     function setConn(color, txt)
-        lampConn.Color = color;
-        lblConn.Text = txt;
+        updateProperty(lampConn,'Color',color);
+        updateProperty(lblConn,'Text',txt);
+    end
+
+    function updateProperty(control, property, value)
+        if ~isequal(control.(property),value); control.(property) = value; end
     end
 
     % =================== motion ===================
     function updateGoEnable()
         busy = isScanning() || anyMoving || motionActive;
+        if isequal(lastGoBusy,busy); return; end
+        lastGoBusy = busy;
         if busy
             set([btnGo btnMinus btnPlus], 'Enable', 'off');
             btnGo.BackgroundColor = C_OFF;

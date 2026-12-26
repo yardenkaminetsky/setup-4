@@ -38,13 +38,17 @@ classdef NewStripScanResult < handle
         LastMeasured = 0
         Constructed = false
         ChannelControl
-        RenderTime = []
+        LastStatus = ''
+        DataRange
+        LastMap = []
+        LastCrosshair = []
     end
     methods
         function obj = NewStripScanResult(plan, applyRegion, visibility)
             if nargin < 3; visibility = 'on'; end
             obj.Plan = plan;
             obj.Data = nan([plan.Shape plan.ChannelCount]);
+            obj.DataRange = repmat([Inf -Inf],plan.ChannelCount + double(plan.ChannelCount == 2),1);
             obj.ApplyRegion = applyRegion;
             windowName = ['new - Strip scan result ' datestr(now, 'HH:MM:SS.FFF') ' - ' plan.IntensityLabel];
             obj.Figure = figure('Name', windowName, ...
@@ -101,7 +105,8 @@ classdef NewStripScanResult < handle
             info = uipanel('Parent', header, 'Title', 'Scan', 'Position', [0.66 0.06 0.33 0.91]);
             obj.StopButton = uicontrol(stopStyle{:}, 'Parent', info, ...
                 'Units', 'normalized', 'Position', [0.04 0.69 0.92 0.23], 'String', 'Stop Scan', ...
-                'Callback', @(~,~) obj.stop());
+                'TooltipString','Stop acquisition and return to the measured scan-start position; HALT cancels motion', ...
+                'Callback', @(~,~) obj.stop(true));
             choices = plan.ChannelNames;
             if plan.ChannelCount == 2; choices{end+1} = 'Sum'; end
             obj.ChannelControl = uicontrol(popupStyle{:}, 'Parent', info, ...
@@ -175,7 +180,7 @@ classdef NewStripScanResult < handle
             obj.setStyle();
             obj.render();
             obj.PositionTimer = timer('Name', 'NV_LAB_newStripScanCrosshair', 'ExecutionMode', 'fixedSpacing', ...
-                'Period', 0.5, 'BusyMode', 'drop', 'TimerFcn', @(~,~) obj.crosshair());
+                'Period', 0.5, 'BusyMode', 'drop', 'TimerFcn', @(~,~) obj.positionTick());
             start(obj.PositionTimer);
             obj.Constructed = true;
         end
@@ -186,30 +191,31 @@ classdef NewStripScanResult < handle
             obj.sync(run);
         end
 
-        function sync(obj, run, throttle)
-            if nargin < 3; throttle = false; end
+        function sync(obj, run, stripOnly)
+            if nargin < 3; stripOnly = false; end
             if ~isgraphics(obj.Figure); return; end
-            if throttle && run.Running && run.Measured < run.Plan.TotalPoints && ...
-                    ~isempty(obj.RenderTime) && toc(obj.RenderTime) < 0.1
+            if stripOnly && ~newStripScanShouldRefresh(run,obj.LastMeasured,obj.LastStatus)
                 return
             end
-            obj.RenderTime = tic;
             obj.Data = run.Data;
+            obj.DataRange = run.IntensityRange;
             setappdata(obj.Figure, 'ScanData', struct('Plan', obj.Plan, 'Intensity', obj.Data, ...
                 'Counts', run.Counts, 'IntegrationMs', run.IntegrationMs, 'Windows', run.Windows, ...
                 'ChannelNames', {obj.Plan.ChannelNames}, ...
                 'Measured', run.Measured, 'Status', run.Status, 'Message', run.Message, ...
-                'ErrorReport', run.ErrorReport, 'Timing',run.Timing));
+                'ErrorReport', run.ErrorReport, 'Timing',run.Timing,'StartPosition',run.StartPosition));
             if obj.Follow.Value && run.Measured > obj.LastMeasured
                 [~, sub] = NewStripScanPlan.point(obj.Plan, run.Measured);
                 obj.Layer = sub(3);
                 obj.LayerSlider.Value = obj.Layer;
             end
+            newData = obj.LastMeasured ~= run.Measured;
             obj.LastMeasured = run.Measured;
+            obj.LastStatus = run.Status;
             obj.StatusLabel.String = sprintf('%s | %d / %d | %s | %s', ...
                 run.Status, run.Measured, obj.Plan.TotalPoints, obj.Plan.IntensityLabel, run.Message);
             obj.StopButton.Enable = BooleanHelper.boolToOnOff(run.Running);
-            obj.render();
+            if newData; obj.render(); else; obj.crosshair(); end
         end
 
         function selectLayer(obj)
@@ -220,9 +226,8 @@ classdef NewStripScanResult < handle
         end
 
         function [text, xyz, value] = inspectPoint(obj, xy)
-            [xyz, ~, index] = NewStripScanPlan.nearest(obj.Plan, xy, obj.Layer);
-            data = obj.displayData();
-            value = data(index);
+            [xyz, sub] = NewStripScanPlan.nearest(obj.Plan, xy, obj.Layer);
+            value = obj.pointValue(sub);
             text = obj.pointText(xyz, value);
             obj.HoverLabel.String = ['Hover: ' text];
         end
@@ -246,8 +251,9 @@ classdef NewStripScanResult < handle
             obj.StatusLabel.String = 'Selected region applied to NEXT scan setup. Active scan parameters are unchanged.';
         end
 
-        function stop(obj)
-            if ~isempty(obj.Run) && isvalid(obj.Run); obj.Run.stop(); end
+        function stop(obj, returnToStart)
+            if nargin < 2; returnToStart = false; end
+            if ~isempty(obj.Run) && isvalid(obj.Run); obj.Run.stop(returnToStart); end
             if ~isempty(obj.MoveRun) && isvalid(obj.MoveRun); obj.MoveRun.stop(); end
         end
 
@@ -275,11 +281,11 @@ classdef NewStripScanResult < handle
         end
 
         function render(obj)
-            displayed = obj.displayData();
+            displayed = obj.displayData(obj.Layer);
             if numel(obj.Plan.Axes) == 1
                 obj.PlotHandle.YData = displayed(1,:,1);
             else
-                data = displayed(:,:,obj.Layer);
+                data = displayed;
                 obj.PlotHandle.CData = data;
                 obj.PlotHandle.AlphaData = double(isfinite(data)); % unmeasured is transparent, never zero
             end
@@ -295,20 +301,23 @@ classdef NewStripScanResult < handle
 
         function colorScale(obj)
             maps = ImageScanResult.COLORMAP_OPTIONS;
-            colormap(obj.Axes, lower(maps{obj.Map.Value}));
+            if ~isequal(obj.LastMap,obj.Map.Value)
+                colormap(obj.Axes, lower(maps{obj.Map.Value}));
+                obj.LastMap = obj.Map.Value;
+            end
             if obj.Auto.Value
-                displayed = obj.displayData();
-                values = displayed(isfinite(displayed));
-                limits = [0 1];
-                if ~isempty(values)
-                    limits = [min(values) max(values)];
-                    if limits(1) == limits(2)
-                        delta = max(1, abs(limits(1)) * 0.01);
-                        limits = limits + [-delta delta];
-                    end
+                limits = obj.DataRange(obj.Channel,:);
+                if ~isempty(obj.Run) && isvalid(obj.Run) && obj.Run.Running
+                    limits = obj.Run.IntensityRange(obj.Channel,:);
                 end
-                obj.Min.String = sprintf('%.8g', limits(1));
-                obj.Max.String = sprintf('%.8g', limits(2));
+                if any(~isfinite(limits)); limits = [0 1]; end
+                if limits(1) == limits(2)
+                    delta = max(1, abs(limits(1))*0.01);
+                    limits = limits + [-delta delta];
+                end
+                minimum = sprintf('%.8g',limits(1)); maximum = sprintf('%.8g',limits(2));
+                if ~strcmp(obj.Min.String,minimum); obj.Min.String = minimum; end
+                if ~strcmp(obj.Max.String,maximum); obj.Max.String = maximum; end
             else
                 limits = [str2double(obj.Min.String) str2double(obj.Max.String)];
                 if any(~isfinite(limits)) || limits(1) >= limits(2)
@@ -316,7 +325,7 @@ classdef NewStripScanResult < handle
                     return
                 end
             end
-            caxis(obj.Axes, limits);
+            if ~isequal(obj.Axes.CLim,limits); caxis(obj.Axes,limits); end
         end
 
         function manualScale(obj)
@@ -369,8 +378,7 @@ classdef NewStripScanResult < handle
             for k = 1:numel(obj.Plan.Axes)
                 a = obj.Plan.Axes(k); xyz(a) = obj.Plan.Vectors{a}(indices(k));
             end
-            data = obj.displayData();
-            value = data(sub(1), sub(2), sub(3));
+            value = obj.pointValue(sub);
             obj.PinLabel.String = ['Pinned: ' obj.pointText(xyz, value)];
             obj.Pin.XData = xyz(obj.Plan.Axes(1));
             if numel(obj.Plan.Axes) == 1
@@ -393,15 +401,27 @@ classdef NewStripScanResult < handle
             text = sprintf('X %.4f | Y %.4f | Z %.4f um | %s', xyz, intensity);
         end
 
-        function data = displayData(obj)
+        function data = displayData(obj, layer)
             source = obj.Data;
             if ~isempty(obj.Run) && isvalid(obj.Run) && obj.Run.Running
                 source = obj.Run.Data; % Hover/pins use the newest data between renders.
             end
+            if nargin > 1; source = source(:,:,layer,:); end
             if obj.Channel > obj.Plan.ChannelCount
                 data = sum(source, 4); % NaNs stay blank, including Sum.
             else
                 data = source(:,:,:,obj.Channel);
+            end
+        end
+
+        function value = pointValue(obj, sub)
+            source = obj.Data;
+            if ~isempty(obj.Run) && isvalid(obj.Run) && obj.Run.Running; source = obj.Run.Data; end
+            index = sub2ind(obj.Plan.Shape,sub(1),sub(2),sub(3));
+            if obj.Channel > obj.Plan.ChannelCount
+                value = source(index) + source(index+obj.Plan.TotalPoints);
+            else
+                value = source(index+(obj.Channel-1)*obj.Plan.TotalPoints);
             end
         end
 
@@ -463,10 +483,22 @@ classdef NewStripScanResult < handle
             obj.crosshair();
         end
 
+        function positionTick(obj)
+            % The active plot updates its measured-position line with each strip.
+            % Previous result windows must not repaint during another scan/move.
+            % Keep the separate SmarAct monitor live; this cache-only timer resumes
+            % when motion ownership is released, without touching hardware.
+            if isappdata(groot,'NV_LAB_newStripScanLease') || ...
+                    (~isempty(obj.Run) && isvalid(obj.Run) && obj.Run.Running)
+                return
+            end
+            obj.crosshair();
+        end
+
         function crosshair(obj)
             if ~isgraphics(obj.Figure); return; end
             pos = [NaN NaN NaN]; stamp = -Inf;
-            sm = findall(groot, 'Type', 'figure', 'Tag', 'NV_LAB_newScanWindow');
+            sm = findall(groot, '-depth', 1, 'Type', 'figure', 'Tag', 'NV_LAB_newScanWindow');
             if ~isempty(sm)
                 candidate = getappdata(sm(1), 'lastPos');
                 time = getappdata(sm(1), 'lastPosTime');
@@ -480,17 +512,20 @@ classdef NewStripScanResult < handle
             end
             stale = (now - stamp) * 86400 > 2;
             suffix = ''; if stale; suffix = ' (last read; stale)'; end
-            obj.PositionLabel.String = sprintf('Stage: X %.4f | Y %.4f | Z %.4f um%s', pos, suffix);
             x = pos(obj.Plan.Axes(1));
-            obj.CrossX.XData = [x x]; obj.CrossX.YData = obj.Axes.YLim;
-            if numel(obj.Plan.Axes) >= 2
-                y = pos(obj.Plan.Axes(2));
-                obj.CrossY.XData = obj.Axes.XLim; obj.CrossY.YData = [y y];
-            end
             visible = all(isfinite(pos)) && ~stale;
             if numel(obj.Plan.Axes) == 3
                 a = obj.Plan.Axes(3);
                 visible = visible && abs(pos(a)-obj.Plan.Vectors{a}(obj.Layer)) <= obj.Plan.PositionToleranceUm;
+            end
+            signature = {pos,stale,visible,obj.Axes.XLim,obj.Axes.YLim};
+            if isequaln(obj.LastCrosshair,signature); return; end
+            obj.LastCrosshair = signature;
+            obj.PositionLabel.String = sprintf('Stage: X %.4f | Y %.4f | Z %.4f um%s',pos,suffix);
+            obj.CrossX.XData = [x x]; obj.CrossX.YData = obj.Axes.YLim;
+            if numel(obj.Plan.Axes) >= 2
+                y = pos(obj.Plan.Axes(2));
+                obj.CrossY.XData = obj.Axes.XLim; obj.CrossY.YData = [y y];
             end
             obj.CrossX.Visible = BooleanHelper.boolToOnOff(visible);
             obj.CrossY.Visible = BooleanHelper.boolToOnOff(visible && numel(obj.Plan.Axes) >= 2);

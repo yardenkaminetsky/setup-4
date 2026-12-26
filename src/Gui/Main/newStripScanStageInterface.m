@@ -13,16 +13,42 @@ function motion = newStripScanStageInterface(parent)
     graphCallbacks = {};
     haltButton = [];
     active = false;
+    emergencyHalted = false;
+    controlledStop = false;
+    startPosition = nan(1,3);
     allowHaltRecovery = false;
     lastTarget = nan(1, 3);
     lastPosition = nan(1,3);
     positionTime = [];
+    monitorPositionTime = -Inf;
     pendingState = [];
     pendingTime = [];
+    recent = NewStripScanSnapshotCache();
+    timing = struct('StateReads',0,'PositionReads',0,'PropertyRpcMs',0, ...
+        'CommandGapMs',0,'NativeMoves',0,'NativeMoveMs',0,'NativeMovesByAxis',zeros(1,3), ...
+        'Checks',0,'CheckMs',0,'ReusedStateReads',0);
     LIB = 'MCS2';
     KEY = 'NV_LAB_newStripScanLease';
     motion = struct('Begin', @begin, 'Move', @move, 'Read', @read, 'State', @stateOnly, ...
-        'Check', @check, 'Stop', @halt, 'End', @release);
+        'Check', @check, 'Stop', @halt, 'End', @release, ...
+        'StartPosition',@getStartPosition,'StopForReturn',@stopForReturn,'PrepareReturn',@prepareReturn, ...
+        'Statistics',@statisticsSnapshot,'ReadyState',@recentState,'Yield',@yielded);
+
+    function yielded()
+        recent.invalidate();
+        pendingState = [];
+        pendingTime = [];
+    end
+
+    function value = statisticsSnapshot()
+        value = timing; % Nested getter: never freeze the initial all-zero counters.
+    end
+
+    function position = getStartPosition()
+        % A nested getter reads the shared value set by Begin. An anonymous
+        % @() startPosition captures the initial NaNs when the adapter is built.
+        position = startPosition;
+    end
 
     function started = begin(plan)
         started = false;
@@ -62,7 +88,8 @@ function motion = newStripScanStageInterface(parent)
             label = plan.IntensityLabel;
             if strcmp(plan.Mode, 'move'); label = 'Move only; no acquisition'; end
             text = sprintf(['REAL stage movement; %s.\n\n%s\n\n' ...
-                '%d points. Integration time: %g ms. Settle: %g ms.\nReturn to centre: %s.'], ...
+                '%d points. Integration time: %g ms. Settle: %g ms.\nReturn to centre: %s.\n' ...
+                'Stop Scan returns to the measured position at scan start; HALT cancels all motion.'], ...
                 label, strjoin(lines, newline), plan.TotalPoints, plan.IntegrationMs, plan.SettleMs, ...
                 BooleanHelper.boolToOnOff(plan.ReturnToCentre));
             if strcmp(parent.Tag, 'NV_LAB_stripScanWindow')
@@ -81,10 +108,13 @@ function motion = newStripScanStageInterface(parent)
         validateBounds(plan);
         initial = read();
         assert(~initial.Moving, 'NewStripScan:Busy', 'The stage moved while confirmation was open.');
+        startPosition = initial.Position;
         lease = tempname;
         setappdata(groot, KEY, lease);
         active = true;
         stopped = false;
+        emergencyHalted = false;
+        controlledStop = false;
         lastTarget(:) = NaN;
         try
             % Reserve the scan interlock. The SmarAct window refuses GO/steps
@@ -128,6 +158,7 @@ function motion = newStripScanStageInterface(parent)
     end
 
     function check()
+        phase = tic;
         assert(active && ~stopped && isappdata(groot, KEY) && isequal(getappdata(groot, KEY), lease), ...
             'NewStripScan:Stopped', 'Motion was stopped.');
         assert(isvalid(scanner) && scanner.mCurrentlyScanning, ...
@@ -141,6 +172,8 @@ function motion = newStripScanStageInterface(parent)
             'NewStripScan:Busy', 'Another stage operation changed the controller.');
         assert(~props.tiltCorrectionEnable, 'NewStripScan:Tilt', 'Tilt correction changed during the scan.');
         checkOtherActivity();
+        timing.Checks = timing.Checks+1;
+        timing.CheckMs = timing.CheckMs+toc(phase)*1000;
     end
 
     function move(target)
@@ -154,16 +187,29 @@ function motion = newStripScanStageInterface(parent)
         % cancellation is checked between axes, so a HALT cannot start axis 2/3.
         names = 'xyz';
         pendingState = [];
-        state = readSnapshot(false);
+        state = recentState();
         assert(~state.Moving, 'NewStripScan:Busy', 'Unexpected stage movement.');
         for a = 1:3
             check();
             % Compare requested commands, not noisy encoder readings. The first
             % point commands all axes; subsequent points only change targets.
             if target(a) ~= lastTarget(a) || ~state.InPosition(a) || allowHaltRecovery
+                % Native Move pumps GUI events. Until a new snapshot is read,
+                % the live monitor must query actual motion instead of reusing
+                % a pre-move position or stationary state.
+                monitorPositionTime = -Inf;
+                recent.invalidate();
+                if isappdata(groot,'NV_LAB_newStripScanTelemetry')
+                    rmappdata(groot,'NV_LAB_newStripScanTelemetry');
+                end
                 % Move is the same validated driver implementation used by
                 % move(), without emitting a legacy GUI refresh at every pixel.
+                timing.NativeMoves = timing.NativeMoves+1;
+                timing.NativeMovesByAxis(a) = timing.NativeMovesByAxis(a)+1;
+                phase = tic;
                 stage.Move(names(a), target(a));
+                timing.NativeMoveMs = timing.NativeMoveMs+toc(phase)*1000;
+                if stopped && controlledStop; return; end % Expected normal cancellation; no next scan axis.
                 allowHaltRecovery = false; % the existing driver asks to recover from a previous HALT
                 check();
                 state = readSnapshot(false);
@@ -195,16 +241,44 @@ function motion = newStripScanStageInterface(parent)
         end
     end
 
+    function state = recentState()
+        % A move/trigger can share a freshly validated snapshot in this callback.
+        % Post-acquisition State and all full Read calls remain fresh hardware reads.
+        [state,reused] = recent.take();
+        if reused; timing.ReusedStateReads = timing.ReusedStateReads+1;
+        else; state = readSnapshot(false); end
+    end
+
     function state = readSnapshot(withPosition)
         withPosition = withPosition || isempty(positionTime) || toc(positionTime) >= 0.25;
         pos = lastPosition;
         moving = false;
         inPosition = false(1, 3);
+        channelState = zeros(1,3,'uint32');
+        if withPosition
+            % Read XYZ positions first, then all readiness flags together. The
+            % trigger snapshot must not age while further positions are queried.
+            for a = 1:3
+                commDelay();
+                phase = tic;
+                [rc, p] = calllib(LIB,'SA_CTL_GetProperty_i64',deviceId,a-1,hex2dec('0305001D'),0,1);
+                timing.PositionReads = timing.PositionReads+1;
+                timing.PropertyRpcMs = timing.PropertyRpcMs+toc(phase)*1000;
+                assert(rc == 0,'NewStripScan:Read','Could not read the stage position.');
+                pos(a) = double(p)*1e-6;
+            end
+            poseTime = now;
+            poseClock = tic;
+        end
         for a = 1:3
             commDelay();
+            phase = tic;
             [rc, bits] = calllib(LIB, 'SA_CTL_GetProperty_i32', deviceId, a-1, hex2dec('0305000F'), 0, 1);
+            timing.StateReads = timing.StateReads+1;
+            timing.PropertyRpcMs = timing.PropertyRpcMs+toc(phase)*1000;
             assert(rc == 0, 'NewStripScan:Read', 'Could not read the stage state.');
             bits = typecast(int32(bits), 'uint32');
+            channelState(a) = bits;
             assert(bitand(bits, uint32(hex2dec('80'))) ~= 0, ...
                 'NewStripScan:Reference', 'All stage axes must be referenced.');
             faults = uint32(hex2dec('26F00')); % same fault flags as the SmarAct monitor
@@ -214,29 +288,48 @@ function motion = newStripScanStageInterface(parent)
             moving = moving || bitand(bits, uint32(1)) ~= 0;
             % Same controller "In position" indication as the SmarAct window.
             inPosition(a) = bitand(bits, uint32(hex2dec('80000'))) ~= 0;
-            if withPosition
-                commDelay();
-                [rc, p] = calllib(LIB, 'SA_CTL_GetProperty_i64', deviceId, a-1, hex2dec('0305001D'), 0, 1);
-                assert(rc == 0, 'NewStripScan:Read', 'Could not read the stage position.');
-                pos(a) = double(p) * 1e-6; % pm -> um, identical to both existing paths
-            end
         end
         state = struct('Position', pos, 'Moving', moving, 'InPosition', inPosition);
         if withPosition
             lastPosition = pos;
-            positionTime = tic;
-            setappdata(groot, 'NV_LAB_newStripScanPosition', struct('Position', pos, 'Time', now));
+            positionTime = poseClock;
+            monitorPositionTime = poseTime;
+            setappdata(groot, 'NV_LAB_newStripScanPosition', struct('Position', pos, 'Time', poseTime));
         end
+        if active
+            % Display-only telemetry. Scan readiness never uses this cache.
+            setappdata(groot,'NV_LAB_newStripScanTelemetry',struct( ...
+                'Lease',lease,'DeviceId',deviceId,'Position',pos, ...
+                'PositionTime',monitorPositionTime,'ChannelState',channelState,'StateTime',now));
+        end
+        recent.store(state);
     end
 
     function latchHalt()
+        recent.invalidate();
+        emergencyHalted = true;
+        controlledStop = false;
         stopped = true;
         stage.Halt(); % latch in the existing driver too; existing button sends immediate STOP
     end
 
+    function stopForReturn()
+        % A regular controller stop, retaining the configured motion profile.
+        % Never invoke the HALT button or set the driver's emergency latch.
+        % The runner waits for Moving=false before issuing the validated return.
+        if ~active; return; end
+        recent.invalidate();
+        controlledStop = ~emergencyHalted;
+        stopped = true;
+        sendStopCommands('NewStripScan:StopFailed','Normal stage stop failed; return is not allowed.');
+    end
+
     function halt()
         if ~active; return; end
+        recent.invalidate();
         stopped = true;
+        emergencyHalted = true;
+        controlledStop = false;
         stage.Halt();
         if ~isempty(haltButton) && isgraphics(haltButton(1))
             callback = haltButton(1).ButtonPushedFcn;
@@ -247,18 +340,35 @@ function motion = newStripScanStageInterface(parent)
         else
             % The monitor may have been closed during a scan. Keep the same
             % emergency stop available, without issuing a new movement.
-            failures = [];
-            for ch = 0:2
-                commDelay();
-                try
-                    rc = calllib(LIB, 'SA_CTL_Stop', deviceId, ch, 0);
-                catch
-                    rc = -1;
-                end
-                failures(end+1) = rc; %#ok<AGROW>
-            end
-            assert(all(failures == 0), 'NewStripScan:HaltFailed', 'STOP failed; use the controller emergency stop.');
+            sendStopCommands('NewStripScan:HaltFailed','STOP failed; use the controller emergency stop.');
         end
+    end
+
+    function sendStopCommands(identifier, message)
+        failures = [];
+        for ch = 0:2
+            commDelay();
+            try
+                rc = calllib(LIB,'SA_CTL_Stop',deviceId,ch,0);
+            catch
+                rc = -1;
+            end
+            failures(end+1) = rc; %#ok<AGROW>
+        end
+        assert(all(failures == 0),identifier,message);
+    end
+
+    function prepareReturn()
+        recent.invalidate();
+        assert(controlledStop && ~emergencyHalted, 'NewStripScan:Stopped', ...
+            'Return cancelled by HALT or another stop.');
+        props = stageProperties();
+        assert(~props.forceStop, 'NewStripScan:Stopped', 'Return cancelled: the stage was halted.');
+        controlledStop = false;
+        stopped = false;
+        allowHaltRecovery = false; % Never recover an emergency HALT automatically.
+        lastTarget(:) = NaN; % An interrupted move may not have reached its previous target.
+        check(); % Same ownership, connection and activity checks as every move.
     end
 
     function props = stageProperties()
@@ -312,6 +422,9 @@ function motion = newStripScanStageInterface(parent)
         if active && isappdata(groot, KEY) && isequal(getappdata(groot, KEY), lease)
             if ~isempty(scanner) && isvalid(scanner); scanner.mCurrentlyScanning = false; end
             rmappdata(groot, KEY);
+            if isappdata(groot,'NV_LAB_newStripScanTelemetry')
+                rmappdata(groot,'NV_LAB_newStripScanTelemetry');
+            end
         end
         active = false;
     end
@@ -320,5 +433,6 @@ function motion = newStripScanStageInterface(parent)
         % Same inter-command gap as the original movement/monitor code.
         clock = tic;
         while toc(clock) < ClassMCS2.COMM_DELAY; end
+        timing.CommandGapMs = timing.CommandGapMs+toc(clock)*1000;
     end
 end

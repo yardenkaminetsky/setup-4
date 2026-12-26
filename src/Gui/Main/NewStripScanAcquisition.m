@@ -13,6 +13,7 @@ classdef NewStripScanAcquisition < handle
         BatchActive = false
         LastTiming = []
         Prepared = []
+        PointHardwareStart = []
     end
     methods
         function obj = NewStripScanAcquisition(io)
@@ -32,6 +33,7 @@ classdef NewStripScanAcquisition < handle
             obj.Stopped = false;
             obj.PositionTime = [];
             obj.Prepared = [];
+            obj.PointHardwareStart = [];
             obj.IO.Begin(plan);
             obj.IO.Off();
             obj.IO.Overflows(); % Baseline only; no scan data exist yet.
@@ -43,6 +45,7 @@ classdef NewStripScanAcquisition < handle
             % software pulse trigger remains exclusively inside measure().
             assert(ms == context.Plan.IntegrationMs && isempty(obj.Prepared), ...
                 'NewStripScan:Integration', 'Unexpected prepared counting batch.');
+            if isfield(obj.IO,'Statistics'); obj.PointHardwareStart = obj.IO.Statistics(); end
             [total, window, gap] = NewStripScanAcquisition.timing(context.Plan);
             n = min(obj.MaxWindows, ceil(total/window));
             widths = repmat(window,n,1);
@@ -51,6 +54,9 @@ classdef NewStripScanAcquisition < handle
         end
         function result = measure(obj, ms, ~, context)
             plan = context.Plan;
+            if isempty(obj.PointHardwareStart) && isfield(obj.IO,'Statistics')
+                obj.PointHardwareStart = obj.IO.Statistics();
+            end
             assert(ms == plan.IntegrationMs, 'NewStripScan:Integration', 'Integration snapshot changed.');
             [remaining, window, gap] = NewStripScanAcquisition.timing(plan);
             counts = zeros(1, plan.ChannelCount);
@@ -77,32 +83,34 @@ classdef NewStripScanAcquisition < handle
                 timing.ArmFenceMs = timing.ArmFenceMs + toc(deadline)*1000;
                 obj.check(context);
                 positionRead = tic;
-                context.CheckPosition(); % Final hardware readiness check after all preparation.
+                if isfield(context,'CheckReadyForTrigger'); context.CheckReadyForTrigger();
+                else; context.CheckPosition(); end % Fresh settle snapshot or new hardware check.
                 timing.PositionMs = timing.PositionMs + toc(positionRead)*1000;
                 obj.PositionTime = tic;
                 phase = tic;
                 obj.IO.Start(); % Software trigger only AFTER the TT arm fence.
                 timing.StartMs = timing.StartMs + toc(phase)*1000;
                 deadline = tic;
-                timeout = obj.TimeoutSeconds + (sum(widths)+n*gap)/1e9;
-                while ~obj.IO.Finished()
-                    obj.check(context);
-                    obj.waitTick(deadline, timeout);
-                end
-                % Finished finite trains already end in the programmed ALL-OFF
-                % output state. Do not cancel the reusable program via constant().
-                timing.RunMs = timing.RunMs + toc(phase)*1000;
-                timing.FinishMs = timing.FinishMs + toc(deadline)*1000;
-                deadline = tic;
                 % ready() proves every finite counter processed its last falling
                 % marker. Await actual data rather than injecting a second USB
                 % fence after the train. The arm fence excludes previous tags.
                 while ~obj.IO.Ready()
                     obj.check(context);
-                    obj.waitTick(deadline, obj.TimeoutSeconds, 'NewStripScan:Incomplete', ...
+                    obj.waitTick(deadline, obj.TimeoutSeconds + (sum(widths)+n*gap)/1e9, 'NewStripScan:Incomplete', ...
                         'Time Tagger did not receive every counting window. Point discarded.');
                 end
                 timing.DrainMs = timing.DrainMs + toc(deadline)*1000;
+                % Data-ready proves the finite gate train has reached its final
+                % marker. Only now query remote completion, avoiding repeated
+                % synchronous HTTP polls while the known train is still running.
+                deadline = tic;
+                while ~obj.IO.Finished()
+                    obj.check(context);
+                    obj.waitTick(deadline,obj.TimeoutSeconds);
+                end
+                timing.FinishMs = timing.FinishMs + toc(deadline)*1000;
+                timing.RunMs = timing.RunMs + toc(phase)*1000;
+                % Completion must still confirm the programmed ALL-OFF state.
                 obj.check(context);
                 phase = tic;
                 data = obj.IO.Read();
@@ -136,7 +144,11 @@ classdef NewStripScanAcquisition < handle
                 clear batchCleanup
             end
             obj.LastTiming = timing;
-            if isfield(obj.IO,'Statistics'); obj.LastTiming.Hardware = obj.IO.Statistics(); end
+            if isfield(obj.IO,'Statistics')
+                obj.LastTiming.Hardware = obj.IO.Statistics();
+                obj.LastTiming.HardwarePoint = newStripScanTimingDelta(obj.LastTiming.Hardware,obj.PointHardwareStart);
+            end
+            obj.PointHardwareStart = [];
             result = struct('Counts', counts, 'IntegrationMs', totalNs/1e6, ...
                 'Windows', repetitions, 'Kcps', counts/(totalNs/1e6));
         end

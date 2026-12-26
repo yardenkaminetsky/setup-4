@@ -13,7 +13,9 @@ function io = newStripScanPhotonInterface(resources)
     programValid = false; cachedWidths = []; cachedGap = []; cachedLaser = '';
     loadedSequence = [];
     countersSize = 0;
-    statistics = struct('Uploads',0,'Reuses',0,'CounterGroups',0,'Batches',0);
+    statistics = struct('Uploads',0,'Reuses',0,'CounterGroups',0,'Batches',0, ...
+        'StartRequests',0,'FinishedPolls',0,'FenceRequests',0,'FencePolls',0, ...
+        'OverflowChecks',0,'OverflowMs',0,'CounterResetMs',0,'UploadMs',0,'FenceRequestMs',0);
     io = struct('Begin', @begin, 'Enable', @enable, 'Check', @check, ...
         'Arm', @arm, 'Start', @startPulse, 'Finished', @finished, ...
         'Ready', @ready, 'Read', @read, 'Off', @off, 'CloseBatch', @closeBatch, ...
@@ -110,7 +112,9 @@ function io = newStripScanPhotonInterface(resources)
             pg.repeats = 1;
             % Finite delays are already compensated. The existing uploader
             % programs an ALL-OFF final state and never starts Software mode.
+            phase = tic;
             pg.sendToHardware();
+            statistics.UploadMs = statistics.UploadMs+toc(phase)*1000;
             loadedSequence = pg.sequence;
             cachedWidths = widths; cachedGap = gap; cachedLaser = plan.Laser;
             programValid = true;
@@ -132,7 +136,9 @@ function io = newStripScanPhotonInterface(resources)
         % themselves when full. No extra stop/synchronization is needed here.
         % Reset counts AND marker index before restarting. The arm fence still
         % excludes old tags before the next Pulse Streamer trigger.
+        phase = tic;
         group.clear(); group.start();
+        statistics.CounterResetMs = statistics.CounterResetMs+toc(phase)*1000;
         statistics.Batches = statistics.Batches+1;
         function keepGoing()
             drawnow;
@@ -142,9 +148,11 @@ function io = newStripScanPhotonInterface(resources)
         end
     end
     function startPulse()
+        statistics.StartRequests = statistics.StartRequests+1;
         ps.startNow();
     end
     function tf = finished()
+        statistics.FinishedPolls = statistics.FinishedPolls+1;
         tf = ps.hasFinished();
     end
     function tf = ready()
@@ -163,15 +171,22 @@ function io = newStripScanPhotonInterface(resources)
         data = struct('Counts', counts, 'WidthsPs', widths);
     end
     function value = fence()
+        phase = tic;
         value = tt.tagger.getFence();
+        statistics.FenceRequests = statistics.FenceRequests+1;
+        statistics.FenceRequestMs = statistics.FenceRequestMs+toc(phase)*1000;
     end
     function tf = fenceReady(value)
         % The old wrapper drops the return value/timeout: use its existing
         % SDK object directly for a nonblocking, cancellable fence poll.
+        statistics.FencePolls = statistics.FencePolls+1;
         tf = tt.tagger.waitForFence(value, 0);
     end
     function value = overflows()
+        phase = tic;
         value = tt.getOverflowsAndClear();
+        statistics.OverflowChecks = statistics.OverflowChecks+1;
+        statistics.OverflowMs = statistics.OverflowMs+toc(phase)*1000;
     end
     function off()
         if touched

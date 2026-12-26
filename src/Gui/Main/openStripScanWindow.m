@@ -207,7 +207,8 @@ function openStripScanWindow()
         'ButtonPushedFcn', @(~,~) startScan());
     btnStop = uibutton(gB, 'Text', 'Stop', 'FontSize', 16, 'FontWeight', 'bold', ...
         'FontColor', 'white', 'BackgroundColor', C_OFF, 'Enable', 'off', ...
-        'Tooltip', 'Halt motion and retain all measured data', 'ButtonPushedFcn', @(~,~) stopScan());
+        'Tooltip', 'Stop acquisition, retain data and return to the measured scan-start position; HALT cancels motion', ...
+        'ButtonPushedFcn', @(~,~) stopScan());
     lblStatus = uilabel(gB, 'Text', 'SIMULATED intensity; real stage motion', 'FontSize', 12, 'FontColor', C_GREY);
 
     % plan / live plot (in its own panel and grid)
@@ -228,7 +229,8 @@ function openStripScanWindow()
     scanRun = [];
     scanStarting = false;
     lastPreview = [];
-    lastStatusTime = [];
+    lastStatusMeasured = 0;
+    lastStatus = '';
     setappdata(fig, 'ApplyRegion', @applyRegion);
     setappdata(fig, 'MeasurementFcn', @newStripScanSimulatedMeasurement);
     for iAx = 1:3
@@ -245,7 +247,10 @@ function openStripScanWindow()
     % =================== callbacks ===================
     function safeTick()
         try
-            if isvalid(fig)
+            % Start/finish and explicit edits update the controls themselves.
+            % During a scan, strip callbacks update progress; avoid rebuilding
+            % the unchanged setup form every second. Keep startup cancellation.
+            if isvalid(fig) && (~isRunning() || scanStarting)
                 if chkCur.Value && ~isRunning() && ~isappdata(groot, 'NV_LAB_newStripScanLease')
                     pullCurrent();
                 end
@@ -497,6 +502,8 @@ function openStripScanWindow()
                 measure = acquisition.interface();
             end
             scanRun = NewStripScanRunner(plan, newStripScanStageInterface(fig), measure);
+            lastStatusMeasured = 0;
+            lastStatus = 'Scanning';
             result = NewStripScanResult(plan, @newStripScanApplyRegion, 'off');
             scanRun.Updated = @(r) scanUpdated(r, result);
             scanRun.Finished = @(r) scanFinished(r, result);
@@ -505,7 +512,7 @@ function openStripScanWindow()
                 result.attach(scanRun);
                 result.Figure.Visible = 'on';
                 lblStatus.Text = ['Scanning: REAL motion / ' plan.IntensityLabel];
-            elseif strcmp(scanRun.Status, 'Failed')
+            elseif any(strcmp(scanRun.Status,{'Failed','Stopped'}))
                 result.attach(scanRun);
                 result.Figure.Visible = 'on';
             else
@@ -524,15 +531,16 @@ function openStripScanWindow()
         if isvalid(fig); updateAll(); end
     end
 
-    function stopScan()
-        if isRunning(); scanRun.stop(); end
+    function stopScan(returnToStart)
+        if nargin < 1; returnToStart = true; end
+        if isRunning(); scanRun.stop(returnToStart); end
     end
 
     function scanUpdated(run, result)
         if isvalid(result); result.sync(run, true); end
-        if isvalid(fig) && (~run.Running || run.Measured == run.Plan.TotalPoints || ...
-                isempty(lastStatusTime) || toc(lastStatusTime) >= 0.1)
-            lastStatusTime = tic;
+        if isvalid(fig) && newStripScanShouldRefresh(run,lastStatusMeasured,lastStatus)
+            lastStatusMeasured = run.Measured;
+            lastStatus = run.Status;
             lblStatus.Text = sprintf('%s: %d / %d | %s', run.Status, run.Measured, ...
                 run.Plan.TotalPoints, run.Plan.IntensityLabel);
         end
@@ -545,6 +553,7 @@ function openStripScanWindow()
             if ~isempty(run.LastError); reportScanError(run.LastError); end
             updateAll();
         end
+        newStripScanTimingReport(run); % One console report; no additional hardware operations.
     end
 
     function reportScanError(err)
@@ -582,7 +591,7 @@ function openStripScanWindow()
     end
 
     function closeWindow()
-        stopScan();
+        stopScan(false); % Closing is an abort, never an instruction to move again.
         if isvalid(t); stop(t); delete(t); end
         delete(fig); % result windows and their data remain open
     end

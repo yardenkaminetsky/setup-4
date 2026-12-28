@@ -233,8 +233,8 @@ classdef ThorlabsCamera < handle
             % stopped and restarted for it any more (see ARM_GUARD_S); only
             % if the camera refuses that. Frames taken before the change are
             % skipped by snap / spot and marked stale by streamNext.
-            if obj.isDummy
-                obj.exposure_ms = ms;
+            if obj.isDummy                     % (dummy option minExposure_ms: the shortest, as a real camera has)
+                obj.exposure_ms = max(ms, ThorlabsCamera.field(obj.dummyCfg, 'minExposure_ms', 0));
                 return
             end
             us = round(ms * 1000);

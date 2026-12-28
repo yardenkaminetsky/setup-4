@@ -38,6 +38,7 @@ LS = struct('green', false, 'sted', true);
 laserLog = {};
 fakeL = struct('set', @setLaser, 'isOn', @isOnLaser, 'fresh', false);
 nPoll = 0; askAnswer = 'middle'; confirmAnswer = 'yes';
+irisW = 30; boost = 1;                % the iris's width (px at the iris); brightness x boost (saturation test)
 
 cfg.positionFile = '';
 cfg.controllers = {struct('nickname', 'sted', 'serial', 'simSted', 'dummy', true, 'stepRate', 2000), ...
@@ -49,7 +50,7 @@ cfg.mirrors = { ...
     struct('name', 'green1', 'group', 'green', 'controller', 'green', 'channels', [1 2], 'maxSingleMove', 20000, ...
         'uradPerStep', 10 * [kUp(5) kDown(5); kUp(6) kDown(6)]), ...
     struct('name', 'green2', 'group', 'green', 'controller', 'green', 'channels', [3 4], 'maxSingleMove', 20000)};
-cam = ThorlabsCamera(struct('dummy', true, 'spotFcn', @spot, 'exposure_ms', 1, 'width', 800, 'height', 600, ...
+cam = ThorlabsCamera(struct('dummy', true, 'spotFcn', @spot, 'exposure_ms', 1, 'width', 800, 'height', 600, 'minExposure_ms', 0.064, ...
     'realTime', true));                                   % (recordings at the camera's pace: exposure + 30 ms)
 c0 = [(cam.width + 1) / 2, (cam.height + 1) / 2];
 greenBase = c0 + [0.6 -0.4];
@@ -74,6 +75,11 @@ res = w.start('align', fast);
 check(res.ok && norm(d1) < 0.25 * norm(d0) && b1 > b0, sprintf(['align: %d rounds in %.0f s, beam at the iris %.1f -> %.1f ' ...
     '(from its centre), brightness %.3f -> %.3f (%s)'], numel(res.rounds), toc(t0), norm(d0), norm(d1), b0, b1, res.stopReason));
 check(norm(p1 - c0) < 1, sprintf('align: the spot ends %.2f px from the target', norm(p1 - c0)));
+axs = [res.rounds.axis]; rn = [res.rounds.round];
+cs = reshape([res.rounds.centreSteps], 2, [])';
+check(mod(numel(axs), 2) == 0 && all(axs(1:2:end) == 'x') && all(axs(2:2:end) == 'y') && isequal(rn(1:2:end), rn(2:2:end)) && ...
+    all(isnan(cs(axs == 'x', 1))) && all(isfinite(cs(axs == 'y', 1))) && startsWith(res.stopReason, 'aligned'), ...
+    sprintf('align: each round far x, far y, then the near mirror centres (%s, rounds %s); "%s"', axs, mat2str(rn), res.stopReason));
 check(numel(laserLog) >= 8 && isequal(laserLog(1:4), {'sted off', 'green on', 'green off', 'sted on'}) && ...
     isequal(laserLog(5:8), {'sted off', 'green on', 'green off', 'sted on'}) && ~LS.green && LS.sted, ...
     sprintf('align: lasers %s; at the end green off, STED on', strjoin(laserLog, ', ')));
@@ -219,6 +225,17 @@ check(~res.ok && contains(res.stopReason, 'wrong beam colour') && isequal(pG, pG
     sprintf('colour: START (green pair) with the red spot not started, nothing moved: "%s"', res.stopReason));
 w.snapshot(fullfile(outDir, '10b_wrong_colour.png'));
 
+% ---------------- 11c. the Laser stays as picked when the routine changes (green onto red: green) ----------------
+w.setRunBar('pair', 'green');
+w.setRoutine('axis'); l1 = w.laserPicked();
+w.setRoutine('check'); l2 = w.laserPicked();
+w.setRoutine('greenOnRed'); l3 = w.laserPicked();
+w.setRunBar('pair', 'sted');
+w.setRoutine('align'); l4 = w.laserPicked();
+check(strcmp(l1, 'green') && strcmp(l2, 'green') && strcmp(l3, 'green') && strcmp(l4, 'sted'), ...
+    sprintf('Laser kept when the routine changes: green -> one axis %s, check %s, green onto red %s; sted -> align %s', ...
+    l1, l2, l3, l4));
+
 % ---------------- 12. the Camera list: a camera given = only that one, no list read ----------------
 [camItems, camOn] = w.cameraChoices();
 check(isequal(camItems, {cam.serial}) && ~camOn, sprintf('camera list: %s, can be changed: %d', ...
@@ -255,6 +272,9 @@ check(res.ok && norm(d1) < 0.25 * norm(d0) && b1 > b0 && all(strcmp({res.rounds.
     sprintf(['continuous align: %d rounds in %.0f s (%s pictures a round), beam at the iris %.1f -> %.1f, ' ...
     'brightness %.3f -> %.3f (%s)'], numel(res.rounds), toc(t0), mat2str(fr), norm(d0), norm(d1), b0, b1, res.stopReason));
 check(norm(p1 - c0) < 1, sprintf('continuous align: the spot ends %.2f px from the target', norm(p1 - c0)));
+whys = [res.rounds.why];
+check(any(contains(whys, 'past it')), sprintf('continuous align: past the edge before stopping (%s)', ...
+    strjoin(whys(contains(whys, 'past it')), ' | ')));
 w.snapshot(fullfile(outDir, '13_continuous.png'));
 
 % ---------------- 15. STOP during a continuous pass ----------------
@@ -267,6 +287,37 @@ moving = any(ctrlS.isMoving(1:4));
 check(~res.ok && contains(res.stopReason, 'STOP') && ~moving && ~w.busy, ...
     sprintf('STOP (continuous): "%s", nothing moving afterwards', res.stopReason));
 ctrlS.setDriveParameters(2000, []);
+
+% ---------------- 16. brightest point beyond the camera edge: the pass ends at the camera edge ----------------
+res = w.start('centre', fast);
+irisW = 600;                                              % a wide iris: brighter all the way to the camera edge
+[~, ~, dNow] = model('red');
+irisR = irisR + dNow + 1050 * dirs(3, :);                 % (the beam at the iris now -1050 px along sted2 x)
+[~, b0] = model('red');
+res = w.start('axis', mergeS(fast, struct('scan', 'continuous', 'axes', 'x', 'maxRounds', 1)));
+[p1, b1] = model('red');
+R1 = res.rounds(1);
+check(res.ok && strcmp(R1.answer, 'brightest') && contains(R1.why{1}, 'camera edge') && b1 > 2 * b0 && norm(p1 - c0) < 1, ...
+    sprintf(['camera edge: pass 1 "%s"; went to the %s (%+.0f px), brightness %.3f -> %.3f, spot %.2f px from ' ...
+    'the target'], R1.why{1}, R1.answer, R1.brightest, b0, b1, norm(p1 - c0)));
+w.snapshot(fullfile(outDir, '14_camera_edge.png'));
+irisW = 30;
+
+% ---------------- 17. saturated even at the shortest exposure: the run goes on ----------------
+[~, ~, dNow] = model('red');
+irisR = irisR + dNow - [8 -6];                            % close to aligned, and very bright
+boost = 300;
+[~, b0] = model('red');
+res = w.start('align', mergeS(fast, struct('scan', 'continuous', 'greenFirst', false, 'greenAfter', false, ...
+    'maxRounds', 4)));
+[~, b1] = model('red');
+mids = [res.rounds.middle];
+check(~contains(res.stopReason, 'no usable spot') && ~isempty(res.rounds) && any(isfinite(mids)) && ...
+    contains(fileread(fullfile(res.runDir, 'summary.txt')), 'saturates even at the shortest exposure') && b1 >= 0.97 * b0 && cam.exposure_ms <= 0.0641, ...
+    sprintf('saturated start: %d sweeps, %d middles found, brightness %.3f -> %.3f, exposure %.3g ms (%s)', ...
+    numel(res.rounds), nnz(isfinite(mids)), b0, b1, cam.exposure_ms, res.stopReason));
+w.snapshot(fullfile(outDir, '15_saturated.png'));
+boost = 1;
 
 w.snapshot(fullfile(outDir, '11_end.png'));
 delete(w);
@@ -295,7 +346,7 @@ if ok, fprintf('ALL CHECKS PASSED\n'); end
             p = greenBase + a1 + a2;
             d = (a1 + 3 * a2) - irisG;
         end
-        b = exp(-norm(d)^2 / (2 * 30^2));
+        b = exp(-norm(d)^2 / (2 * irisW^2));
         L1 = lopOf(d, 80); L2 = lopOf(d, 50);
     end
 
@@ -317,7 +368,7 @@ if ok, fprintf('ALL CHECKS PASSED\n'); end
         last = cnt;
         if LS.sted
             [p, b, ~, L1, L2] = model('red');
-            out = [p b * (1 + 0.005 * randn) 1 1 0 0.08 L1 0.04 L2];
+            out = [p boost * b * (1 + 0.005 * randn) 1 1 0 0.08 L1 0.04 L2];
         elseif LS.green
             [p, b, ~, L1, L2] = model('green');
             out = [p 0.7 * b * (1 + 0.005 * randn) 1 1 0 0.08 L1 0.04 L2 1];

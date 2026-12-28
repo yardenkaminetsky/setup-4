@@ -180,7 +180,7 @@ classdef Graphs < handle
                 else
                     v = 100 * R.offFrac;
                 end
-                obj.rounds(end + 1, :) = [size(obj.rounds, 1) + 1, 1 + strcmp(R.axis, 'y'), v, R.done];
+                obj.rounds(end + 1, :) = [R.round, 1 + strcmp(R.axis, 'y'), v, R.done];   % (x and y of one round above the same number)
                 obj.drawProg();
             end
             if strcmp(R.mode, 'record')
@@ -441,10 +441,10 @@ classdef Graphs < handle
             setPts(R(R(:, 2) == 2, :), obj.h.progY, '-');
             if isempty(R), xlim(ax, [0.5 4.5]); ylim(ax, [0 3 * ref]);
             else
-                xlim(ax, [0.5, max(4, size(R, 1)) + 0.5]);
+                xlim(ax, [0.5, max(4, max(R(:, 1))) + 0.5]);
                 ylim(ax, [0, max([R(:, 3); 2 * ref]) * 1.12]);
             end
-            ax.XTick = 1:max(4, size(R, 1));
+            if isempty(R), ax.XTick = 1:4; else, ax.XTick = 1:max(4, max(R(:, 1))); end
 
             function setPts(M, hh, ls)
                 if isempty(M), set(hh, 'XData', NaN, 'YData', NaN); return; end

@@ -60,6 +60,9 @@ classdef Aligner < handle
         startPt = [NaN NaN]     % the round's start: [brightness, ring evenness]
         T0                      % run clock
         summaryLines = {}
+        satAccept = false       % the spot saturates at the shortest exposure: saturated pictures count (compressed)
+        satWarn = ''             % that, said once at the end of the run
+        stepNo = [0 0]          % align rounds: [step, steps in the round] (for the headings)
     end
 
     methods
@@ -80,6 +83,7 @@ classdef Aligner < handle
             % Runs one routine; the lasers are put back as they were at the end.
             obj.T0 = tic;
             obj.stopNow = ''; obj.fatal = '';
+            obj.satAccept = false; obj.satWarn = ''; obj.stepNo = [0 0];
             obj.summaryLines = {};
             if obj.o.save && ~isempty(obj.o.outDir)
                 obj.runDir = fullfile(obj.o.outDir, sprintf('stedGui_%s_%s_%s', routine, obj.o.pair, ...
@@ -136,33 +140,42 @@ classdef Aligner < handle
                 if ~ok, res = obj.endRun(res, ['not aligned: ' msg]); return; end
             end
             obj.centreFirst();
-            done = struct('x', false, 'y', false);
-            noMid = struct('x', 0, 'y', 0);
+            % A round: the far mirror to the brightest point along x, then
+            % along y (each from where the last left it); then the near mirror
+            % puts the spot back on the camera centre. Aligned (the end) only
+            % when in one round the brightest point was at the centre on
+            % every axis - the far mirror then had (almost) nothing to do.
             stopReason = '';
+            axTxt = strjoin(cellstr(axList(:))', ' and ');
             for r = 1:obj.o.maxRounds
-                axr = axList(1 + mod(r - 1, numel(axList)));
-                R = obj.sweepRound(r, axr, 'align');
-                res.rounds = obj.addRound(res.rounds, R);
+                allDone = true; anyMoved = false;
+                for i = 1:numel(axList)
+                    obj.stepNo = [i, numel(axList) + 1];
+                    R = obj.sweepRound(r, axList(i), 'align', i == numel(axList));
+                    res.rounds = obj.addRound(res.rounds, R);
+                    allDone = allDone && R.done;
+                    anyMoved = anyMoved || (~strcmp(R.answer, 'back') && ~R.wentBack);
+                    if obj.stopping(), break; end
+                end
+                obj.stepNo = [0 0];
                 if obj.stopping(), break; end
-                done.(axr) = R.done;
-                if isfinite(R.offFrac), noMid.(axr) = 0; else, noMid.(axr) = noMid.(axr) + 1; end
-                if numel(axList) > 1 && noMid.(axr) >= 2
-                    stopReason = sprintf('%s %s: no middle found in two rounds in a row', obj.far.name, axr);
+                if ~allDone && ~anyMoved
+                    % the far mirror went back on every axis (nothing brighter
+                    % found, or "back" chosen): another round would do the same
+                    stopReason = sprintf(['round %d: on %s the far mirror found nowhere brighter to go (or "back" was ' ...
+                        'chosen), so it stayed; not aligned'], r, axTxt);
                     break
                 end
-                if numel(axList) == 1
-                    if ~isempty(obj.o.donePx)
-                        if R.done, stopReason = sprintf('the middle was within %.2g px', obj.o.donePx); break; end
-                    elseif ~R.improved
-                        stopReason = sprintf('round %d did not make the spot brighter (%+.1f%%)', r, 100 * R.gain);
-                        break
-                    end
-                elseif done.x && done.y
-                    stopReason = sprintf(['in the last x round and the last y round the middle was within %s ' ...
-                        'of where the round started'], obj.doneText());
+                if allDone
+                    res.aligned = true;
+                    stopReason = sprintf(['aligned: in round %d the brightest point was at the camera centre on %s ' ...
+                        '(within %s)'], r, axTxt, obj.doneText());
                     break
                 end
-                if r == obj.o.maxRounds, stopReason = sprintf('%d rounds done (the most allowed)', r); end
+                if r == obj.o.maxRounds
+                    stopReason = sprintf(['%d rounds done (the most allowed), not aligned yet: the brightest point ' ...
+                        'is not at the centre on %s'], r, axTxt);
+                end
             end
             if obj.o.pair == "sted" && obj.o.greenAfter && numel(axList) > 1 && ~obj.stopping() && ~isempty(res.rounds)
                 res.overlap = obj.greenVsSted();
@@ -200,7 +213,7 @@ classdef Aligner < handle
             if ~obj.stopping()
                 [c, q] = obj.cam.spot(obj.o.nAvg);
                 dC = norm(c - obj.target);
-                centred = q.ok && dC <= obj.o.checkCentre_px;
+                centred = obj.usable(c, q) && dC <= obj.o.checkCentre_px;
                 lines{end + 1} = sprintf('Spot: %.1f px from the target (limit %.1f px)%s.', dC, obj.o.checkCentre_px, ...
                     ifelse(centred, '', ' - the near mirror should re-centre it'));
                 ok = ok && centred;
@@ -501,6 +514,19 @@ classdef Aligner < handle
             obj.cam.autoExpose(obj.o.exposurePeak);
             [c, q, img] = obj.cam.spot(obj.o.nAvg);
             if ~obj.colourOk(img), ok = false; return; end
+            if ~q.ok && startsWith(q.msg, 'saturated') && all(isfinite(c))
+                % too bright: shorter exposures; at the camera's shortest the
+                % run goes on anyway (the spot is there, only its brightness
+                % is compressed)
+                for k = 1:8
+                    was = obj.cam.exposure_ms;
+                    obj.cam.setExposure(was / 2);
+                    if obj.cam.exposure_ms >= was, obj.atShortest(); break; end
+                    [c, q] = obj.cam.spot(obj.o.nAvg);
+                    if ~startsWith(q.msg, 'saturated'), break; end
+                end
+                if obj.satAccept && all(isfinite(c)), q.ok = true; end
+            end
             ok = q.ok;
             if ok
                 obj.lastC = c;
@@ -509,6 +535,22 @@ classdef Aligner < handle
                 obj.say('NO SPOT', {[upper(obj.fatal(1)) obj.fatal(2:end) '.'], ...
                     'Bring the spot onto the camera first (mirror column), then start again.'});
             end
+        end
+
+        function atShortest(obj)
+            % the spot saturates at the camera's shortest exposure: from now on
+            % saturated pictures count (their brightness is compressed, but it
+            % still rises and falls with the light)
+            if obj.satAccept, return; end
+            obj.satAccept = true;
+            obj.satWarn = sprintf(['Note: the spot saturates even at the shortest exposure (%.3g ms), so brightness ' ...
+                'readings are compressed. A filter in front of the camera would give better readings.'], obj.cam.exposure_ms);
+            obj.note('%s Going on anyway.', obj.satWarn);
+        end
+
+        function tf = usable(~, c, q)
+            % a spot to steer by: found, saturated or not
+            tf = (q.ok || startsWith(q.msg, 'saturated')) && all(isfinite(c));
         end
 
         function ok = colourOk(obj, img)
@@ -536,7 +578,7 @@ classdef Aligner < handle
         function centreFirst(obj)
             if ~obj.o.centreFirst || obj.stopping(), return; end
             [c, q] = obj.cam.spot(obj.o.nAvg);
-            if q.ok && norm(c - obj.target) > obj.o.centreTol_px
+            if obj.usable(c, q) && norm(c - obj.target) > obj.o.centreTol_px
                 obj.say('START  |  the near mirror centres the spot', ...
                     {sprintf('%s moves the spot onto the target (it is %.1f px away).', obj.near.name, norm(c - obj.target))});
                 obj.recentre();
@@ -559,7 +601,7 @@ classdef Aligner < handle
             res.stopReason = reason;
             lines = [{[upper(reason(1:min(1, end))) reason(min(2, end + 1):end) '.']}, extra(:)'];
             [c, q] = obj.cam.spot(obj.o.nAvg);
-            if q.ok
+            if obj.usable(c, q)
                 lines{end + 1} = sprintf('The spot is %.2f px from the target.', norm(c - obj.target));
                 res.finalSpot = c;
             end
@@ -571,6 +613,7 @@ classdef Aligner < handle
                 end
             end
             if isstruct(res.overlap) && isfield(res.overlap, 'msg'), lines{end + 1} = res.overlap.msg; end
+            if ~isempty(obj.satWarn), lines{end + 1} = obj.satWarn; end
             obj.note('%s', strjoin(lines, ' '));
             obj.ui.finished(res.ok, lines);
         end
@@ -578,15 +621,26 @@ classdef Aligner < handle
         % =====================================================================
         % one round
         % =====================================================================
-        function R = sweepRound(obj, r, axr, mode)
-            % mode 'align' (to the middle, re-centre), 'check' (back, nothing
-            % changes) or 'curve' (as check; for the brightness steps)
+        function R = sweepRound(obj, r, axr, mode, recentreAfter)
+            % mode 'align' (to the middle - or, with an edge missing, to the
+            % brightest point seen), 'check' (back, nothing changes) or
+            % 'curve' (as check; for the brightness steps). recentreAfter
+            % (align; default true): the near mirror then puts the spot back
+            % on the target (false: the next axis comes first; Finish round
+            % re-centres anyway).
+            if nargin < 5, recentreAfter = true; end
             R = obj.emptyRound();
             R.round = r; R.axis = axr; R.mode = mode;
             obj.ax = axr; obj.axi = 1 + (axr == 'y');
             moveIt = strcmp(mode, 'align');
             word = struct('align', 'ROUND', 'check', 'CHECK', 'curve', 'CURVE');
-            hdr = sprintf('%s %d  |  %s %s', word.(mode), r, obj.far.name, axr);
+            if strcmp(mode, 'align') && obj.stepNo(2) > 0
+                hdr = sprintf('ROUND %d, step %d/%d: %s %s (far) to the brightest', r, obj.stepNo(1), obj.stepNo(2), obj.far.name, axr);
+                hdrC = sprintf('ROUND %d, step %d/%d: %s (near) centres x and y', r, obj.stepNo(2), obj.stepNo(2), obj.near.name);
+            else
+                hdr = sprintf('%s %d  |  %s %s', word.(mode), r, obj.far.name, axr);
+                hdrC = [hdr '  |  re-centring'];
+            end
             obj.ui.roundStart(struct('kind', mode, 'round', r, 'axis', axr, 'far', obj.far.name, ...
                 'near', obj.near.name, 'edgePct', 100 * (1 - obj.o.edgeDrop), 'maxRounds', obj.o.maxRounds));
             obj.note('---- %s %d: %s %s ----', lower(word.(mode)), r, obj.far.name, axr);
@@ -610,8 +664,19 @@ classdef Aligner < handle
             R.scan = obj.o.scan;
             if cont, E1 = obj.sweepToEdge(dirn, 1, hdr); else, E1 = obj.stepToEdge(dirn, 1, obj.o.edgeStep, hdr); end
             R.edgeSteps = abs(obj.counter() - obj.cnt0);
-            % 3. across, to the same point on the other side
-            if E1.reached && ~obj.stopping()
+            % 3. across, to the same point on the other side. Also after the
+            % camera edge, unless it was still getting brighter there (then
+            % the brightest point is on this side)
+            across = E1.reached;
+            if ~across && E1.atCam
+                kb = find(obj.rec.ok & ~obj.rec.sat, 1, 'last');
+                across = isempty(kb) || obj.rec.b(kb) < (1 + max(0.05, 2 * obj.o.minGain)) * R.lightBefore.b;
+                if ~across
+                    obj.note('pass 1 ended at the camera edge still getting brighter (%+.0f%%): the brightest point is that way', ...
+                        100 * (obj.rec.b(kb) / R.lightBefore.b - 1));
+                end
+            end
+            if across && ~obj.stopping()
                 if cont
                     E2 = obj.sweepToEdge(-dirn, 2, hdr);
                 else
@@ -668,18 +733,34 @@ classdef Aligner < handle
                 return
             end
 
-            % 5. to the middle (asked, if so set)
+            % 5. to the middle (asked, if so set). No middle (an edge not
+            % reached: the camera edge or maxSteps came first, i.e. it was
+            % still getting brighter): to the brightest point seen, if that is
+            % clearly brighter than the start
             R.answer = 'middle';
+            sGo = R.middle; goName = 'the middle';
             if ~isfinite(R.middle)
-                R.answer = 'back';
-            elseif obj.o.ask
-                R.answer = obj.ui.ask(sprintf('%s Where should %s go?', midTxt, obj.far.name), ...
-                    {'middle', 'back'}, {'Go to the middle', 'Back to the round''s start'});
+                [sB, gB] = obj.brightestSeen(R.lightBefore);
+                if isfinite(sB)
+                    sGo = sB; goName = 'the brightest point seen';
+                    R.brightest = sB;
+                    R.answer = 'brightest';
+                    midTxt = sprintf(['%s The brightest point seen is %+.1f px along the sweep (about %+d steps of %s %s), ' ...
+                        '%+.0f%% brighter than the start: going there.'], midTxt, sB, obj.stepsFor(sB), obj.far.name, axr, 100 * gB);
+                    obj.note('%s', midTxt);
+                else
+                    R.answer = 'back';
+                end
+            end
+            if isfinite(sGo) && obj.o.ask
+                a = obj.ui.ask(sprintf('%s Where should %s go?', midTxt, obj.far.name), ...
+                    {'go', 'back'}, {['Go to ' goName], 'Back to the round''s start'});
+                if strcmp(a, 'back'), R.answer = 'back'; end
             end
             if obj.stopping('now'), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
-            obj.say([hdr '  |  to the middle'], {midTxt});
-            if strcmp(R.answer, 'middle')
-                obj.goAlong(R.middle, 'to the middle');
+            obj.say([hdr '  |  to ' goName], {midTxt});
+            if ~strcmp(R.answer, 'back')
+                obj.goAlong(sGo, ['to ' goName]);
                 if obj.stopping('now'), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
                 R.lightMiddle = obj.measureLight();
                 gm = R.lightMiddle.b / R.lightBefore.b - 1;
@@ -689,27 +770,34 @@ classdef Aligner < handle
                     'ok', R.lightMiddle.ok, 'target', obj.target, 'kept', ~R.wentBack, 'b', R.lightMiddle.b, ...
                     'offFrac', R.offFrac));
                 if R.wentBack
-                    obj.say([hdr '  |  back'], {sprintf('At the middle it is darker than at the start (%+.1f%%): back to where the round started.', 100 * gm)});
-                    obj.goAlong(0, 'back to where the round started');
+                    obj.say([hdr '  |  back'], {sprintf('At %s it is darker than at the start (%+.1f%%): back to where the sweep started.', goName, 100 * gm)});
+                    obj.goAlong(0, 'back to where the sweep started');
                 else
-                    obj.say([hdr '  |  at the middle'], {sprintf('At the middle: %+.1f%% compared with the start of the round. Staying.', 100 * gm)});
+                    obj.say([hdr '  |  there'], {sprintf('At %s: %+.1f%% compared with the start of the sweep. Staying.', goName, 100 * gm)});
                 end
             else
-                obj.goAlong(0, 'back to where the round started');
+                obj.goAlong(0, 'back to where the sweep started');
             end
             if obj.stopping('now'), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
 
-            % 6. the near mirror re-centres; 7. brightness after
-            obj.say([hdr '  |  re-centring'], {sprintf('%s puts the spot back on the target.', obj.near.name)});
-            rc = obj.recentre();
-            R.centreSteps = rc.moved;
-            if obj.stopping('now'), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
-            obj.say([hdr '  |  brightness after'], {'Measuring the brightness after the round.'});
-            obj.stage('measuring the light');
-            R.lightAfter = obj.measureLight();
+            % 6. the near mirror re-centres (after the round's last axis, or
+            % when Finish round was pressed); 7. brightness after
+            if recentreAfter || obj.stopping('finish')
+                obj.say(hdrC, {sprintf('%s puts the spot back on the camera centre (x and y).', obj.near.name)});
+                rc = obj.recentre();
+                R.centreSteps = rc.moved;
+                if obj.stopping('now'), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
+                obj.say([hdrC '  |  brightness after'], {'Measuring the brightness after the round.'});
+                obj.stage('measuring the light');
+                R.lightAfter = obj.measureLight();
+            elseif ~strcmp(R.answer, 'back') && ~R.wentBack
+                R.lightAfter = R.lightMiddle;                % (the next axis starts from here)
+            else
+                R.lightAfter = R.lightBefore;
+            end
             R.gain = R.lightAfter.b / R.lightBefore.b - 1;
             noise = hypot(R.lightBefore.sigma, R.lightAfter.sigma) / R.lightBefore.b;
-            R.improved = strcmp(R.answer, 'middle') && ~R.wentBack && R.gain > max(obj.o.minGain, 3 * noise);
+            R.improved = ~strcmp(R.answer, 'back') && ~R.wentBack && R.gain > max(obj.o.minGain, 3 * noise);
             obj.note('light %.5g -> %.5g /ms (%+.1f%%, noise %.1f%%): %s; middle %.0f%% of the width (done below %s)', ...
                 R.lightBefore.b, R.lightAfter.b, 100 * R.gain, 100 * noise, ifelse(R.improved, 'brighter', 'not brighter'), ...
                 100 * R.offFrac, obj.doneText());
@@ -724,7 +812,7 @@ classdef Aligner < handle
             % edge: back the same angle, then on with a quarter of the step.
             % Pass 2 (across): an edge counts only once the spot is past where
             % the round started (the far edge lies beyond it).
-            E = struct('reached', false, 'why', '');
+            E = struct('reached', false, 'why', '', 'atCam', false);
             S0 = S;
             prevB = obj.best;
             if ~isempty(obj.rec.b) && obj.rec.ok(end), prevB = obj.rec.b(end); end
@@ -732,6 +820,7 @@ classdef Aligner < handle
             sg = ifelse(dirn > 0, '+', '-');
             stepName = ifelse(pass == 1, 'to the first edge', 'across to the other edge');
             obj.stage(sprintf('%s %s steps %s %s', obj.far.name, obj.ax, sg, stepName));
+            dCam0 = obj.camEdgeDist(obj.lastC);
             while true
                 if obj.stopping(), E.why = ifelse(strcmp(obj.stopNow, 'now'), 'STOP', 'Finish round'); break; end
                 if abs(obj.counter() + dirn * S - obj.cnt0) > obj.o.maxSteps
@@ -742,6 +831,14 @@ classdef Aligner < handle
                 if ~isempty(obj.fatal), E.why = obj.fatal; break; end
                 where = sprintf('%s %s moved %+d steps; %+d from where the round started.', obj.far.name, obj.ax, ...
                     fr.moved, obj.rec.cnt(end) - obj.cnt0);
+                dCam = obj.camEdgeDist(fr.c);
+                if fr.located && dCam < obj.o.camMargin_px && dCam < dCam0 - 5
+                    E.atCam = true;
+                    E.why = sprintf(['the spot reached the camera edge (%.0f px from it) before the brightness edge, ' ...
+                        '%d steps from the round''s start'], dCam, abs(obj.rec.cnt(end) - obj.cnt0));
+                    obj.say([hdr '  |  ' stepName], {where, 'The spot is at the camera edge: this pass ends here.'});
+                    break
+                end
                 if fr.located && fr.sat
                     obj.say([hdr '  |  ' stepName], {where, 'Brighter than the camera can show: not an edge.'});
                     continue
@@ -818,7 +915,7 @@ classdef Aligner < handle
             % ends maxSteps from the round's start. nFixed (the recording
             % test): exactly that many steps, no edge looked for.
             fixed = nargin >= 5 && ~isempty(nFixed);
-            E = struct('reached', false, 'why', '', 'frames', 0, 'framesMoving', 0, 'camFrames', NaN, ...
+            E = struct('reached', false, 'why', '', 'atCam', false, 'frames', 0, 'framesMoving', 0, 'camFrames', NaN, ...
                 'stale', 0, 'seconds', 0, 'tMove', NaN, 'moved', 0, 'darker', 0, 'k', []);
             lvl = 1 - obj.o.edgeDrop;
             sg = ifelse(dirn > 0, '+', '-');
@@ -828,6 +925,7 @@ classdef Aligner < handle
                 stepName = ifelse(pass == 1, 'out', 'back');
             else
                 n = obj.cnt0 + dirn * obj.o.maxSteps - cur;
+                if abs(n) > obj.far.maxSingleMove, n = sign(n) * obj.far.maxSingleMove; end   % (one move at most)
                 stepName = ifelse(pass == 1, 'to the first edge', 'across to the other edge');
             end
             if n == 0 || (~fixed && dirn * n <= 0)
@@ -846,6 +944,7 @@ classdef Aligner < handle
             obj.far.startMoveBy(d);
             moving = true; tEnd = []; nLow = 0; nGone = 0; fn = [NaN NaN];
             tShow = tic; tCheck = tic;
+            dCam0 = NaN; edgeAt = NaN; edgeWhy = ''; extraMax = Inf;
             timeout = abs(n) / 20 + 15;                       % s; the cubes step at hundreds of steps per s
             while true
                 % STOP: looked at every picture without redrawing (the
@@ -875,7 +974,7 @@ classdef Aligner < handle
                     if fr.located && fr.sat                       % too bright: half the exposure (brightness is per ms)
                         was = obj.cam.exposure_ms;
                         obj.cam.setExposure(was / 2);
-                        if obj.cam.exposure_ms < was, E.darker = E.darker + 1; end
+                        if obj.cam.exposure_ms < was, E.darker = E.darker + 1; else, obj.atShortest(); end
                     end
                     if fixed
                         if fr.located, nGone = 0; else, nGone = nGone + 1; end
@@ -884,19 +983,50 @@ classdef Aligner < handle
                         end
                     else
                         past = pass == 1 || dirn * (obj.rec.cnt(end) - obj.cnt0) > 0;
-                        low = false;
+                        low = false; deep = false;
                         if fr.located && ~fr.sat
                             obj.best = max(obj.best, fr.b);
                             low = fr.b < lvl * obj.best;
+                            deep = fr.b < (lvl - obj.o.edgeBeyond) * obj.best;
                         end
-                        if (~fr.located || low) && past, nLow = nLow + 1; else, nLow = 0; end
-                        if nLow >= obj.o.edgeFrames
+                        % the camera edge: the end of the pass (the spot would leave the camera)
+                        dCam = obj.camEdgeDist(fr.c);
+                        if isnan(dCam0), dCam0 = dCam; end
+                        if fr.located && dCam < obj.o.camMargin_px && dCam < dCam0 - 5
                             obj.far.stop();
-                            kk = k0 + 1:numel(obj.rec.t);
-                            E.reached = any(obj.rec.ok(kk) & ~obj.rec.sat(kk) & obj.rec.b(kk) < lvl * obj.best);
-                            E.why = ifelse(E.reached, sprintf('edge: %.0f%% below the best, %d steps from the round''s start', ...
-                                100 * obj.o.edgeDrop, abs(obj.rec.cnt(end) - obj.cnt0)), 'the spot was lost');
+                            E.atCam = true;
+                            if E.reached
+                                E.why = sprintf('%s; then on to the camera edge', edgeWhy);
+                            else
+                                E.why = sprintf(['the spot reached the camera edge (%.0f px from it) before the brightness ' ...
+                                    'edge, %d steps from the round''s start'], dCam, abs(obj.rec.cnt(end) - obj.cnt0));
+                            end
                             break
+                        end
+                        if ~E.reached
+                            if (~fr.located || low) && past, nLow = nLow + 1; else, nLow = 0; end
+                            if nLow >= obj.o.edgeFrames
+                                kk = k0 + 1:numel(obj.rec.t);
+                                E.reached = any(obj.rec.ok(kk) & ~obj.rec.sat(kk) & obj.rec.b(kk) < lvl * obj.best);
+                                if ~E.reached
+                                    obj.far.stop(); E.why = 'the spot was lost'; break
+                                end
+                                % the edge: on a little further, so the fit sees the light fall
+                                edgeAt = obj.rec.cnt(end);
+                                edgeWhy = sprintf('edge: %.0f%% below the best, %d steps from the round''s start', ...
+                                    100 * obj.o.edgeDrop, abs(edgeAt - obj.cnt0));
+                                extraMax = max(10 * obj.o.edgeMinStep, round(0.3 * abs(edgeAt - cur)));
+                                nLow = 0;
+                            end
+                        else
+                            if ~fr.located || deep, nLow = nLow + 1; else, nLow = 0; end
+                            beyond = abs(obj.rec.cnt(end) - edgeAt);
+                            if nLow >= obj.o.edgeFrames || beyond >= extraMax
+                                obj.far.stop();
+                                E.why = sprintf('%s; on %d steps past it (%.0f%% below the best)', edgeWhy, beyond, ...
+                                    100 * (1 - obj.rec.b(end) / obj.best));
+                                break
+                            end
                         end
                     end
                     if toc(tShow) > 0.25, tShow = tic; obj.showPoints(); end
@@ -905,7 +1035,11 @@ classdef Aligner < handle
                     if fixed
                         E.why = 'done';
                     else
-                        E.why = sprintf('%d steps from the round''s start (the most allowed): no edge', obj.o.maxSteps);
+                        if E.reached
+                            E.why = sprintf('%s; then to the end of the move (%d steps from the round''s start, the most allowed)', edgeWhy, obj.o.maxSteps);
+                        else
+                            E.why = sprintf('%d steps from the round''s start (the most allowed): no edge', obj.o.maxSteps);
+                        end
                     end
                     break
                 end
@@ -979,10 +1113,10 @@ classdef Aligner < handle
             for k = 1:6
                 [~, ~, img] = obj.cam.spot(obj.o.nAvg);
                 [~, ~, satRaw] = obj.cutOut(img, obj.lastC);
-                if satRaw < 0.98 * obj.fullRaw, break; end
+                if satRaw < 0.98 * obj.fullRaw || obj.satAccept, break; end
                 was = obj.cam.exposure_ms;
                 obj.cam.setExposure(was / 2);
-                if obj.cam.exposure_ms >= was, break; end      % the shortest exposure
+                if obj.cam.exposure_ms >= was, obj.atShortest(); break; end      % the shortest exposure
             end
             if obj.cam.exposure_ms < exp0
                 note = sprintf(' Too bright for the camera: exposure %.3g -> %.3g ms (brightness is per ms, so it compares).', ...
@@ -1004,7 +1138,7 @@ classdef Aligner < handle
             [cq, q] = ThorlabsCamera.spotCentroid(crop, false, obj.fullRaw * obj.sc^2);
             if ~q.ok && startsWith(q.msg, 'spot within'), q.ok = true; end   % the cut-out's border, not the sensor's
             c = obj.sc * (cq + org - 1) - (obj.sc - 1) / 2;
-            sat = satRaw >= 0.98 * obj.fullRaw;
+            sat = satRaw >= 0.98 * obj.fullRaw && ~obj.satAccept;   % (at the shortest exposure saturated pictures count)
             ok = (q.ok || startsWith(q.msg, 'saturated')) && all(isfinite(c));
             if ok, obj.lastC = c; end
             k = numel(obj.rec.t) + 1;
@@ -1117,6 +1251,30 @@ classdef Aligner < handle
             end
         end
 
+        function d = camEdgeDist(obj, c)
+            % camera px from the spot c to the nearest edge of the camera (Inf if unknown)
+            d = Inf;
+            if numel(c) ~= 2 || ~all(isfinite(c)), return; end
+            d = min([c(1) - 1, c(2) - 1, obj.cam.width - c(1), obj.cam.height - c(2)]);
+        end
+
+        function [sB, gain] = brightestSeen(obj, L0)
+            % the brightest point of this sweep (running mean of 5 pictures,
+            % against noise): where along the sweep (px) and how much brighter
+            % than L0 (the start); NaN if not clearly brighter
+            sB = NaN; gain = NaN;
+            r = obj.rec;
+            good = find(r.ok & ~r.sat & isfinite(r.s));
+            if numel(good) < 5 || ~isfinite(L0.b) || L0.b <= 0, return; end
+            bs = movmean(r.b(good), 5);
+            [bMax, k] = max(bs);
+            gain = bMax / L0.b - 1;
+            noise = max(L0.sigma / L0.b, 0);
+            if gain > max(obj.o.minGain, 3 * noise) && gain > 0.02
+                sB = r.s(good(k));
+            end
+        end
+
         function n = stepsFor(obj, dsPx)
             % far-mirror steps that move the spot dsPx along the sweep: px per
             % step from the across pass, for the other direction scaled by the
@@ -1195,7 +1353,7 @@ classdef Aligner < handle
             reason = '';
             [c, q] = obj.cam.spotAuto(obj.o.nAvg);
             d = norm(c - tgt);
-            if ~q.ok
+            if ~obj.usable(c, q)
                 reason = ['spot not usable: ' q.msg];
             elseif isscalar(axisList)
                 reason = searchAxis(axisList, inf);
@@ -1211,9 +1369,9 @@ classdef Aligner < handle
                 end
             end
             [c, q] = obj.cam.spotAuto(obj.o.nAvg);
-            if q.ok, d = norm(c - tgt); end
+            if obj.usable(c, q), d = norm(c - tgt); end
             obj.models.(key) = M;
-            r = struct('ok', q.ok && d <= tol, 'finalDist', d, 'reason', reason, 'moved', m.getPosition() - start, ...
+            r = struct('ok', obj.usable(c, q) && d <= tol, 'finalDist', d, 'reason', reason, 'moved', m.getPosition() - start, ...
                 'spot', c);
 
             function [why, stopAll] = searchAxis(a, cap)
@@ -1294,13 +1452,13 @@ classdef Aligner < handle
                 nMoves = nMoves + 1;
                 obj.settle(obj.o.settle_s);
                 [cn, qn] = obj.cam.spotAuto(obj.o.nAvg);
-                if ~qn.ok
+                if ~obj.usable(cn, qn)
                     obj.moveLive(m, -n * unit);
                     obj.settle(obj.o.settle_s);
                     why = ['spot not usable: ' qn.msg ' (the move was undone)'];
                     [cb, qb] = obj.cam.spotAuto(obj.o.nAvg);
-                    if qb.ok, c = cb; d = norm(cb - tgt); end
-                    stopAll = ~soft || ~qb.ok;
+                    if obj.usable(cb, qb), c = cb; d = norm(cb - tgt); end
+                    stopAll = ~soft || ~obj.usable(cb, qb);
                     return
                 end
                 dc = cn - c;
@@ -1345,9 +1503,14 @@ classdef Aligner < handle
             % recorded frames); exposure shortened first if the camera saturates
             L = struct('b', NaN, 'sigma', NaN, 'exposure_ms', NaN, 'c', [NaN NaN], 'ok', false, 'ring', NaN);
             [v, cs, nSat, ok, ring] = lightFrames();
-            if nSat > 0
+            if nSat > 0 && ~obj.satAccept
                 obj.cam.autoExpose(obj.o.exposurePeak);
-                [v, cs, ~, ok, ring] = lightFrames();
+                [v, cs, nSat, ok, ring] = lightFrames();
+                if nSat > 0                                     % still: the shortest exposure?
+                    was = obj.cam.exposure_ms;
+                    obj.cam.setExposure(was / 2);
+                    if obj.cam.exposure_ms >= was, obj.atShortest(); else, [v, cs, ~, ok, ring] = lightFrames(); end
+                end
             end
             L.b = mean(v); L.sigma = std(v) / sqrt(numel(v));
             L.exposure_ms = obj.cam.exposure_ms;
@@ -1635,7 +1798,7 @@ classdef Aligner < handle
                 'edgeSteps', NaN, 'why', {{}}, 'nFrames', 0, 'fit', [], 'middle', NaN, 'sigma', NaN, 'fitMsg', '', ...
                 'offFrac', NaN, 'width', NaN, 'offsetSteps', NaN, 'possibleGain', NaN, 'answer', '', ...
                 'wentBack', false, 'centreSteps', [NaN NaN], 'gain', 0, 'improved', false, 'done', false, ...
-                'scan', 'steps', 'record', []);
+                'scan', 'steps', 'record', [], 'brightest', NaN);
         end
 
         function list = addRound(list, R)

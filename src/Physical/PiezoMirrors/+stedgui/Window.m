@@ -46,6 +46,7 @@ classdef Window < handle
 
     properties (Access = private)
         ui = struct()
+        pairPicked = ''                 % the Laser last picked by hand (a routine keeps it, unless it needs a colour)
         tmr = []
         tShown = []                     % tic of the last picture drawn
         tFpsLabel; tMirrors; tFrame
@@ -162,10 +163,15 @@ classdef Window < handle
             enabled = strcmp(obj.ui.camSel.Enable, 'on');
         end
 
+        function p = laserPicked(obj)
+            % the Laser list's value ('sted' / 'green'; tests)
+            p = obj.ui.pair.Value;
+        end
+
         function setRunBar(obj, name, value)
             % one field of the run bar, as if typed (tests)
             switch name
-                case 'pair', obj.ui.pair.Value = value; obj.showPairColour();
+                case 'pair', obj.ui.pair.Value = value; obj.pairPicked = value; obj.showPairColour();
                 case 'axes', obj.ui.axes.Value = value;
                 case 'scan', obj.ui.scan.Value = value;
                 case 'edgeDrop', obj.ui.edge.Value = round(100 * (1 - value));
@@ -1195,7 +1201,13 @@ classdef Window < handle
             r = obj.ui.routine.Value;
             o = stedgui.defaults(r);
             if ~keepValues
-                obj.ui.pair.Value = o.pair;
+                if strcmp(r, 'greenOnRed')                   % (this routine is the green one)
+                    obj.ui.pair.Value = o.pair;
+                elseif ~isempty(obj.pairPicked)              % otherwise the Laser stays as picked
+                    obj.ui.pair.Value = obj.pairPicked;
+                else
+                    obj.ui.pair.Value = o.pair;
+                end
                 if strcmp(r, 'axis'), obj.ui.axes.Items = {'x', 'y'}; obj.ui.axes.ItemsData = {'x', 'y'};
                 else, obj.ui.axes.Items = {'x and y', 'x', 'y'}; obj.ui.axes.ItemsData = {'xy', 'x', 'y'};
                 end
@@ -1225,6 +1237,7 @@ classdef Window < handle
         end
 
         function onPair(obj)
+            obj.pairPicked = obj.ui.pair.Value;
             obj.onRoutine(true);
         end
 

@@ -21,18 +21,20 @@ if nargin < 1 || isempty(routine), routine = 'align'; end
 L = {
     'routine',        routine,  'what is run'
     'pair',           'sted',   'sted: sted2 walks, sted1 re-centres; green: green1 walks, green2 re-centres'
-    'axes',           'xy',     'xy = x and y rounds in turn; or only x / only y'
+    'axes',           'xy',     'xy = each round: the far mirror x, then y, to the brightest point; then the near mirror centres. Or only x / only y'
     'scan',           'steps',  ['steps = a move, a picture, the next move (step sizes: edgeStep / edgeMinStep); ' ...
                                  'continuous = one move per pass with every camera picture recorded, stopped at the edge']
     'edgeDrop',       0.15,     'an edge = where the spot is this much dimmer than the best of the round (0.15 = 15%)'
     'edgeStep',       100,      'steps per move while walking to an edge'
     'edgeMinStep',    20,       'the smallest step, close to an edge'
-    'maxSteps',       6000,     'never further than this many steps from where the round started'
+    'maxSteps',       20000,    'safety cap: a sweep never goes further than this many steps from where it started (the camera edge normally ends it first)'
+    'camMargin_px',   120,      'a sweep pass ends when the spot comes this close to the camera edge (camera px)'
+    'edgeBeyond',     0.1,      'continuous scan: past an edge it goes on until this much darker again (0.1 = 10 points), so the fit sees the fall'
     'edgeFrames',     2,        'continuous scan: an edge needs this many pictures in a row below it (noise)'
     'testSteps',      600,      'recording test: how far the far mirror moves out (and back)'
     'firstDir',       1,        'the first edge is looked for in this direction (+1 / -1)'
     'fitDrop',        0.05,     'the middle is halfway between where the fit falls this much below its top'
-    'doneFrac',       0.05,     'aligned: the middle within this share of the scan width (0.05 = 5%)'
+    'doneFrac',       0.05,     'aligned: in one round the brightest point (the middle) within this share of the scan width from the camera centre, on x and on y (0.05 = 5%)'
     'donePx',         [],       'aligned: the middle within this many camera px (empty = use doneFrac)'
     'maxRounds',      20,       'at most this many rounds'
     'minGain',        0.01,     'brighter by more than this = improved; darker by more = go back (0.01 = 1%)'

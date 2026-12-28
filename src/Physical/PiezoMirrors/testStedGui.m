@@ -172,17 +172,52 @@ res = w.start('align', mergeS(fast, struct('maxRounds', 1, 'greenAfter', false))
 check(contains(res.green, 'from the target (limit') && nPoll >= 3 && ~LS.green && LS.sted && ~isempty(res.rounds), ...
     sprintf('green check: fixed after %d looks: %s', nPoll, res.green));
 
-% ---------------- 11. moves by hand ----------------
+% ---------------- 11. moves by hand (green beam on: green mirrors move) ----------------
+setLaser('sted', false); setLaser('green', true);
 w.mirrors.selectMirror('green2');
+w.snapshot(fullfile(outDir, '10_green_selected.png'));
 p0 = PiezoMirrors.get('green2').getPosition();
 w.mirrors.moveBy([150 -80]);
 waitMove();
-check(isequal(PiezoMirrors.get('green2').getPosition() - p0, [150 -80]), 'by hand: green2 moved [150 -80]');
+check(isequal(PiezoMirrors.get('green2').getPosition() - p0, [150 -80]), 'by hand: green2 moved [150 -80] (green spot)');
 confirmAnswer = 'no';
 w.mirrors.moveBy([3000 0]);
 waitMove();
 confirmAnswer = 'yes';
 check(isequal(PiezoMirrors.get('green2').getPosition() - p0, [150 -80]), 'by hand: a 3000-step move asked first; "no" = no move');
+
+% ---------------- 11b. beam colour: the wrong colour stops a move, unclear does not ----------------
+w.mirrors.selectMirror('sted1');
+pS1 = PiezoMirrors.get('sted1').getPosition();
+w.mirrors.moveBy([60 0]);                                 % sted1 with the green spot: refused
+waitMove();
+check(isequal(PiezoMirrors.get('sted1').getPosition(), pS1), 'colour: sted1 NOT moved while the spot is green');
+setLaser('green', false); setLaser('sted', true);
+w.mirrors.selectMirror('green2');
+p0 = PiezoMirrors.get('green2').getPosition();
+w.mirrors.moveBy([-150 80]);                              % green2 with the red spot: refused
+waitMove();
+check(isequal(PiezoMirrors.get('green2').getPosition(), p0), 'colour: green2 NOT moved while the spot is red');
+setLaser('sted', false);                                  % no beam on the camera: colour unclear
+w.mirrors.moveBy([-150 80]);
+waitMove();
+check(isequal(PiezoMirrors.get('green2').getPosition() - p0, [-150 80]), ...
+    'colour: green2 moved with no beam on the camera (unclear colour = no check)');
+setLaser('sted', true);
+w.mirrors.selectMirror('sted1');
+w.mirrors.moveBy([60 0]);                                 % sted1 with the red spot: moves
+waitMove();
+w.mirrors.moveBy([-60 0]);
+waitMove();
+check(isequal(PiezoMirrors.get('sted1').getPosition(), pS1), 'colour: sted1 moved +60 and back while the spot is red');
+pG = [PiezoMirrors.get('green1').getPosition() PiezoMirrors.get('green2').getPosition()];
+pS = [PiezoMirrors.get('sted1').getPosition() PiezoMirrors.get('sted2').getPosition()];
+res = w.start('align', mergeS(fast, struct('pair', 'green')));   % green pair with the red spot: not started
+pG2 = [PiezoMirrors.get('green1').getPosition() PiezoMirrors.get('green2').getPosition()];
+pS2 = [PiezoMirrors.get('sted1').getPosition() PiezoMirrors.get('sted2').getPosition()];
+check(~res.ok && contains(res.stopReason, 'wrong beam colour') && isequal(pG, pG2) && isequal(pS, pS2), ...
+    sprintf('colour: START (green pair) with the red spot not started, nothing moved: "%s"', res.stopReason));
+w.snapshot(fullfile(outDir, '10b_wrong_colour.png'));
 
 % ---------------- 12. the Camera list: a camera given = only that one, no list read ----------------
 [camItems, camOn] = w.cameraChoices();

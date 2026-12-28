@@ -147,6 +147,9 @@ classdef MirrorPanel < handle
             t(isnan(t)) = cur(isnan(t));
             t = round(t);
             if isequal(t, cur), return; end
+            % the spot on the camera must be this mirror's beam colour
+            % (red for STED, green for green); an unclear colour = no check
+            if ~obj.win.colourOk(m.group, m.name), return; end
             if max(abs(t - cur)) > obj.confirmAbove
                 if ~obj.win.confirm(sprintf('Move %s by %s steps?', m.name, mat2str(t - cur)), 'Large move'), return; end
             end
@@ -186,9 +189,11 @@ classdef MirrorPanel < handle
             obj.ui.table = uitable(g, 'ColumnName', {'mirror', 'x', 'y', ''}, 'ColumnWidth', {70, 70, 70, 'auto'}, ...
                 'RowName', {}, 'Data', cell(0, 4), 'ColumnEditable', false, ...
                 'CellSelectionCallback', @(~, e) obj.onTablePick(e));
-            r = uigridlayout(g, [1 2], 'Padding', 0, 'ColumnWidth', {60, '1x'});
+            r = uigridlayout(g, [1 3], 'Padding', 0, 'ColumnWidth', {60, '1x', 118}, 'ColumnSpacing', 6);
             uilabel(r, 'Text', 'Mirror');
             obj.ui.mirror = uidropdown(r, 'Items', {'-'}, 'ValueChangedFcn', @(~, ~) obj.refreshSaved());
+            obj.ui.beam = uilabel(r, 'Text', '', 'FontColor', [1 1 1], 'FontWeight', 'bold', ...
+                'HorizontalAlignment', 'center');
             r = uigridlayout(g, [1 5], 'Padding', 0, 'ColumnWidth', {60, '1x', 44, 44, 50}, 'ColumnSpacing', 4);
             uilabel(r, 'Text', 'Step');
             obj.ui.step = uieditfield(r, 'numeric', 'Value', 100, 'Limits', [1 20000], 'RoundFractionalValues', 'on');
@@ -374,7 +379,31 @@ classdef MirrorPanel < handle
             fclose(fid);
         end
 
+        function showBeam(obj)
+            % the selected mirror's beam colour: the Mirror list in that
+            % colour, the buttons that move it tinted
+            m = obj.current();
+            grp = '';
+            if ~isempty(m), grp = m.group; end
+            [name, word, strong, light] = stedgui.pairColour(grp);
+            dd = obj.ui.mirror;
+            moveBtns = [obj.ui.up obj.ui.down obj.ui.left obj.ui.right obj.ui.undoBtn obj.ui.go obj.ui.goSaved];
+            if isempty(name)
+                dd.BackgroundColor = [1 1 1]; dd.FontColor = [0 0 0]; dd.FontWeight = 'normal';
+                obj.ui.beam.Text = ''; obj.ui.beam.BackgroundColor = 'none';
+                set(moveBtns, 'BackgroundColor', [0.96 0.96 0.96]);
+                return
+            end
+            dd.BackgroundColor = strong; dd.FontColor = [1 1 1]; dd.FontWeight = 'bold';
+            obj.ui.beam.Text = sprintf('%s beam', upper(word));
+            obj.ui.beam.BackgroundColor = strong;
+            obj.ui.beam.Tooltip = sprintf(['%s moves the %s beam. It moves only while the spot on the camera is %s ' ...
+                '(no check when the colour is unclear, e.g. the beam off the camera).'], m.name, word, name);
+            set(moveBtns, 'BackgroundColor', light);
+        end
+
         function refreshSaved(obj)
+            obj.showBeam();
             m = obj.current();
             if isempty(m), obj.ui.saved.Items = {}; obj.ui.saved.ItemsData = {}; return; end
             [~, e] = obj.readSaved(m.name);

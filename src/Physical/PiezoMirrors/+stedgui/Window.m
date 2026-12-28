@@ -63,6 +63,7 @@ classdef Window < handle
         switchingCam = false            % another camera is being opened: no live pictures meanwhile
         oldOnSpot = []
         tDraw; tDrawnow; tCounters
+        tSeen = []                      % tic of the last "camera sees" colour
         img = []
         spotC = [NaN NaN]
         spotQ = []
@@ -164,7 +165,7 @@ classdef Window < handle
         function setRunBar(obj, name, value)
             % one field of the run bar, as if typed (tests)
             switch name
-                case 'pair', obj.ui.pair.Value = value;
+                case 'pair', obj.ui.pair.Value = value; obj.showPairColour();
                 case 'axes', obj.ui.axes.Value = value;
                 case 'scan', obj.ui.scan.Value = value;
                 case 'edgeDrop', obj.ui.edge.Value = round(100 * (1 - value));
@@ -221,6 +222,35 @@ classdef Window < handle
             if ~strcmp(obj.fig.Visible, 'on'), ok = true; return; end
             s = uiconfirm(obj.fig, msg, title, 'Options', {'Yes', 'Cancel'}, 'DefaultOption', 2, 'CancelOption', 2);
             ok = strcmp(s, 'Yes');
+        end
+
+        function ok = colourOk(obj, group, who)
+            % Before a move by hand of mirror who (its group: 'sted' /
+            % 'green'): the spot on the camera must be that beam's colour
+            % (red for STED, green for green), judged on a fresh picture.
+            % Unclear (beam off the camera, too dim, no colour clearly the
+            % most, not a colour camera) = no check: the move goes ahead.
+            ok = true;
+            [want, word] = stedgui.pairColour(group);
+            if isempty(want) || isempty(obj.cam) || ~isvalid(obj.cam) || ~obj.cam.isColor, return; end
+            try
+                img = obj.freshPicture();
+            catch err
+                obj.log('Colour check before moving %s skipped: no picture (%s)', who, err.message);
+                return
+            end
+            col = stedgui.beamColour(img, obj.cam.bayer);
+            obj.showSeen(col);
+            if isempty(col.name)
+                obj.log('Colour check before moving %s: unclear (%s), so not checked', who, col.why);
+                return
+            end
+            if strcmp(col.name, want), return; end
+            ok = false;
+            other = ifelse(strcmp(want, 'red'), 'green', 'STED');
+            obj.alert(sprintf(['NOT MOVED: %s is a %s mirror, but the spot on the camera is %s (%s). ' ...
+                'Turn the %s beam on, or pick a %s mirror.'], who, word, upper(col.name), col.why, ...
+                ifelse(strcmp(want, 'red'), 'STED', 'green'), other));
         end
 
         % =====================================================================
@@ -497,7 +527,9 @@ classdef Window < handle
             obj.ui.autoIdle = uicheckbox(r2, 'Text', 'auto when idle', 'Value', false, ...
                 'Tooltip', ['Between runs the exposure follows the spot (shorter when saturated, longer when dim). ' ...
                 'Off when the window opens.']);
-            uilabel(r2, 'Text', '');
+            obj.ui.seen = uilabel(r2, 'Text', '', 'HorizontalAlignment', 'right', 'FontWeight', 'bold', ...
+                'Tooltip', ['The colour of the light on the camera, as the beam-colour check sees it (once a second). ' ...
+                'A mirror moves only while it is its own beam''s colour: red = STED, green = green; unclear = no check.']);
             liveTip = ['Live pictures per second (between runs: pictures taken; during a run: pictures drawn). ' ...
                 'The number after /s is the rate reached: finding the spot and drawing take time, so a higher ' ...
                 'setting may not be reached. Kept for the next time the window opens.'];
@@ -874,6 +906,50 @@ classdef Window < handle
             t0 = tic;
             obj.onFrame(img, c, q);
             obj.noteTiming([tGrab, tSpot, toc(t0), tExpo, 0], expoWhy);
+            if isempty(obj.tSeen) || toc(obj.tSeen) >= 1      % the colour seen: once a second, every 2nd block
+                obj.tSeen = tic;
+                obj.showSeen(stedgui.beamColour(img, obj.cam.bayer, 2));
+            end
+        end
+
+        function img = freshPicture(obj)
+            % a picture taken now (for the colour check before a move)
+            if obj.streaming
+                for k = 1:4                           % (not one from before an exposure change)
+                    [img, info] = obj.cam.streamNext(true);
+                    if ~info.stale, return; end
+                end
+            else
+                img = obj.cam.snap(1);
+            end
+        end
+
+        function showSeen(obj, col)
+            % "camera sees: RED / GREEN / unclear" under the camera picture
+            if ~isfield(obj.ui, 'seen') || ~isvalid(obj.ui.seen), return; end
+            if isempty(obj.cam) || ~obj.cam.isColor
+                obj.ui.seen.Text = ''; return
+            end
+            switch col.name
+                case 'red',   txt = 'camera sees: RED';   fc = [0.78 0.16 0.16];
+                case 'green', txt = 'camera sees: GREEN'; fc = [0.13 0.55 0.22];
+                case 'blue',  txt = 'camera sees: BLUE';  fc = [0.15 0.30 0.80];
+                otherwise,    txt = 'camera sees: unclear colour'; fc = [0.45 0.45 0.45];
+            end
+            obj.ui.seen.Text = txt; obj.ui.seen.FontColor = fc;
+        end
+
+        function showPairColour(obj)
+            % the Laser list (the pair a run moves) in its beam's colour
+            [name, word, strong] = stedgui.pairColour(obj.ui.pair.Value);
+            dd = obj.ui.pair;
+            if isempty(name)
+                dd.BackgroundColor = [1 1 1]; dd.FontColor = [0 0 0]; dd.FontWeight = 'normal'; return
+            end
+            dd.BackgroundColor = strong; dd.FontColor = [1 1 1]; dd.FontWeight = 'bold';
+            dd.Tooltip = sprintf(['%s mirrors: a run starts only if the spot on the camera is %s (no check when ' ...
+                'the colour is unclear). The first mirror walks the beam through the iris, the second keeps ' ...
+                'the spot on the target.'], word, name);
         end
 
         function [c, q] = findSpot(obj, img)
@@ -1144,6 +1220,7 @@ classdef Window < handle
             sted = strcmp(obj.ui.pair.Value, 'sted') && strcmp(r, 'align');
             en(obj.ui.greenFirst, sted);
             en(obj.ui.greenAfter, sted);
+            obj.showPairColour();
             obj.fillSettings();
         end
 

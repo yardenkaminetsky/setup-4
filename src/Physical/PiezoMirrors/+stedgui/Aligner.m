@@ -496,9 +496,11 @@ classdef Aligner < handle
 
         % ---------------- start / end of a run ----------------
         function ok = prepare(obj)
-            % exposure, and a usable spot to start from
+            % exposure, the beam colour (once, before any mirror moves: every
+            % routine starts here), and a usable spot to start from
             obj.cam.autoExpose(obj.o.exposurePeak);
-            [c, q] = obj.cam.spot(obj.o.nAvg);
+            [c, q, img] = obj.cam.spot(obj.o.nAvg);
+            if ~obj.colourOk(img), ok = false; return; end
             ok = q.ok;
             if ok
                 obj.lastC = c;
@@ -507,6 +509,28 @@ classdef Aligner < handle
                 obj.say('NO SPOT', {[upper(obj.fatal(1)) obj.fatal(2:end) '.'], ...
                     'Bring the spot onto the camera first (mirror column), then start again.'});
             end
+        end
+
+        function ok = colourOk(obj, img)
+            % the spot must be this pair's beam colour (red for the STED
+            % mirrors, green for the green ones); unclear = not checked
+            ok = true;
+            [want, word] = stedgui.pairColour(obj.o.pair);
+            if ~obj.o.colourCheck || isempty(want) || ~obj.cam.isColor, return; end
+            col = stedgui.beamColour(img, obj.cam.bayer);
+            if isempty(col.name)
+                obj.note('beam colour: unclear (%s), so not checked', col.why);
+                return
+            end
+            obj.note('beam colour: %s', col.why);
+            if strcmp(col.name, want), return; end
+            ok = false;
+            obj.fatal = sprintf(['wrong beam colour: %s and %s are %s mirrors, but the spot on the camera is %s. ' ...
+                'Nothing moved'], obj.far.name, obj.near.name, word, upper(col.name));
+            fix = sprintf('Turn the %s beam on, or pick the %s pair (Laser), then START again.', ...
+                ifelse(strcmp(want, 'red'), 'STED', 'green'), ifelse(strcmp(want, 'red'), 'Green', 'STED'));
+            obj.say('WRONG BEAM COLOUR: NOT STARTED', {[upper(obj.fatal(1)) obj.fatal(2:end) '.'], fix});
+            obj.ui.alert(sprintf('NOT STARTED: %s.\n%s (%s)', obj.fatal, fix, col.why));
         end
 
         function centreFirst(obj)

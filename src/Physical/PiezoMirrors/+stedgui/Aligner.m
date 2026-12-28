@@ -1,0 +1,1341 @@
+classdef Aligner < handle
+    % stedgui.Aligner - the camera alignment of a laser through the iris with
+    % its two piezo mirrors. The STED alignment window (stedGui) runs it; it
+    % reports everything to the window and never opens windows of its own.
+    %
+    % The method (the way it is done by hand):
+    %   the FAR mirror (sted2 / green1, upstream: it moves the beam at the iris
+    %   most) walks one axis to where the spot is edgeDrop dimmer than the
+    %   best (the first edge), then across to the same point on the other
+    %   side; the brightness against the spot's position is fitted
+    %   (stedgui.fitEdges) and the middle between the edges is where the far
+    %   mirror goes (camera-guided); darker there than at the start = back.
+    %   Then the NEAR mirror (sted1 / green2) puts the spot back on the target.
+    %
+    % Routines (run(name)):
+    %   'align'       rounds of x and y in turn until, in the last x and the last
+    %                 y round, the middle was within doneFrac of the scan width
+    %                 (or donePx camera px) from where the round started
+    %   'axis'        one axis, again while a round makes the spot brighter
+    %   'check'       one round per axis, but back to where it was: nothing changes
+    %   'steps'       per axis: a check round says which side is brighter, then the
+    %                 far mirror moves `step` steps that way, the near mirror
+    %                 re-centres, again while each move gains at least stepGain
+    %   'greenOnRed'  the red spot's position is the target; then 'align' with the
+    %                 green mirrors; then red and green again: how far apart
+    %   'centre'      the near mirror puts the spot on the target
+    %
+    % The window (ui) must have: say, stage, logLine, roundStart, sweepPoints,
+    % sweepFit, landed, roundEnd, stepDone, stopKind, ask, greenFix,
+    % greenFixPoll, setTarget, snapshot, finished. Every camera frame reaches
+    % it through the camera's onSpot hook, which the window sets.
+
+    properties (SetAccess = private)
+        o                       % settings (stedgui.defaults + changes)
+        cam                     % ThorlabsCamera
+        ui                      % the window
+        far                     % PiezoMirror that walks
+        near                    % PiezoMirror that re-centres
+        target                  % [x y] camera px where the near mirror puts the spot
+        runDir = ''             % where this run is saved ('' = not saved)
+        res = struct()          % the result of the last run
+    end
+
+    properties (Access = private)
+        lasersObj = []          % stedLasers (or a test stand-in), once reached
+        lasersWas = []          % how the lasers were when first reached
+        stopNow = ''            % '' | 'now' | 'finish' (latched)
+        fatal = ''              % a reason to stop everything
+        models = struct()       % camera-guided moves: what each mirror axis does on the camera
+        uKnown = struct('x', [], 'y', [])   % per axis: the line the spot moves on (from an earlier round)
+        fullRaw                 % camera full scale (raw counts)
+        sc                      % analysis pixel = sc x sc camera pixels (2 on a colour camera)
+        lastC = [NaN NaN]       % the latest spot position seen
+        rec                     % the current round's recording
+        cRef                    % the spot where the round started
+        cnt0                    % the far mirror's counter (this axis) where the round started
+        best                    % the best brightness of the round
+        ax = 'x'; axi = 1       % the axis of the current round
+        u = [NaN NaN]           % the line the spot moves on in this round
+        startPt = [NaN NaN]     % the round's start: [brightness, ring evenness]
+        T0                      % run clock
+        summaryLines = {}
+    end
+
+    methods
+        function obj = Aligner(cam, ui, o, target, lasers)
+            obj.cam = cam;
+            obj.ui = ui;
+            obj.o = o;
+            obj.target = double(target(:)');
+            if nargin >= 5, obj.lasersObj = lasers; end
+            obj.fullRaw = 2^cam.bitDepth - 1;
+            obj.sc = 1 + double(cam.isColor);
+            [fn, nn] = stedgui.Aligner.pairNames(o.pair);
+            obj.far = PiezoMirrors.get(fn);
+            obj.near = PiezoMirrors.get(nn);
+        end
+
+        function res = run(obj, routine)
+            % Runs one routine; the lasers are put back as they were at the end.
+            obj.T0 = tic;
+            obj.stopNow = ''; obj.fatal = '';
+            obj.summaryLines = {};
+            if obj.o.save && ~isempty(obj.o.outDir)
+                obj.runDir = fullfile(obj.o.outDir, sprintf('stedGui_%s_%s_%s', routine, obj.o.pair, ...
+                    datestr(now, 'yyyymmdd_HHMMSS')));
+                mkdir(obj.runDir);
+            else
+                obj.runDir = '';
+            end
+            obj.note('%s (%s): %s walks, %s re-centres onto (%.1f, %.1f) px', upper(routine), obj.o.pair, ...
+                obj.far.name, obj.near.name, obj.target);
+            obj.note('start counters: %s %s, %s %s', obj.far.name, mat2str(obj.far.getPosition()), ...
+                obj.near.name, mat2str(obj.near.getPosition()));
+            putBack = onCleanup(@() obj.restoreLasers()); %#ok<NASGU>
+            switch routine
+                case 'align',      res = obj.alignRounds(obj.o.axes);
+                case 'axis',       res = obj.alignRounds(obj.o.axes(1));
+                case 'check',      res = obj.checkRounds();
+                case 'steps',      res = obj.brightnessSteps();
+                case 'greenOnRed', res = obj.greenOnRed();
+                case 'centre',     res = obj.centreOnly();
+                otherwise, error('stedgui:routine', 'Unknown routine "%s".', routine);
+            end
+            res.routine = routine;
+            res.counters = struct('far', obj.far.getPosition(), 'near', obj.near.getPosition());
+            res.runDir = obj.runDir;
+            res.seconds = toc(obj.T0);
+            obj.res = res;
+            obj.writeSummary(res);
+        end
+
+        function requestStop(obj, kind)
+            % 'now' or 'finish' (tests; the window answers stopKind itself)
+            if ~strcmp(obj.stopNow, 'now'), obj.stopNow = kind; end
+        end
+    end
+
+    % =====================================================================
+    % routines
+    % =====================================================================
+    methods (Access = private)
+        function res = alignRounds(obj, axList, inner)
+            % inner = true: part of a bigger routine (green on red): no end report
+            if nargin < 3, inner = false; end
+            res = obj.emptyResult();
+            if ~obj.prepare()
+                res.stopReason = obj.fatal;
+                if ~inner, res = obj.endRun(res, obj.fatal); end
+                return
+            end
+            if obj.o.pair == "sted" && obj.o.greenFirst && numel(axList) > 1
+                [ok, msg] = obj.greenCheck();
+                res.green = msg;
+                if ~ok, res = obj.endRun(res, ['not aligned: ' msg]); return; end
+            end
+            obj.centreFirst();
+            done = struct('x', false, 'y', false);
+            noMid = struct('x', 0, 'y', 0);
+            stopReason = '';
+            for r = 1:obj.o.maxRounds
+                axr = axList(1 + mod(r - 1, numel(axList)));
+                R = obj.sweepRound(r, axr, 'align');
+                res.rounds = obj.addRound(res.rounds, R);
+                if obj.stopping(), break; end
+                done.(axr) = R.done;
+                if isfinite(R.offFrac), noMid.(axr) = 0; else, noMid.(axr) = noMid.(axr) + 1; end
+                if numel(axList) > 1 && noMid.(axr) >= 2
+                    stopReason = sprintf('%s %s: no middle found in two rounds in a row', obj.far.name, axr);
+                    break
+                end
+                if numel(axList) == 1
+                    if ~isempty(obj.o.donePx)
+                        if R.done, stopReason = sprintf('the middle was within %.2g px', obj.o.donePx); break; end
+                    elseif ~R.improved
+                        stopReason = sprintf('round %d did not make the spot brighter (%+.1f%%)', r, 100 * R.gain);
+                        break
+                    end
+                elseif done.x && done.y
+                    stopReason = sprintf(['in the last x round and the last y round the middle was within %s ' ...
+                        'of where the round started'], obj.doneText());
+                    break
+                end
+                if r == obj.o.maxRounds, stopReason = sprintf('%d rounds done (the most allowed)', r); end
+            end
+            if obj.o.pair == "sted" && obj.o.greenAfter && numel(axList) > 1 && ~obj.stopping() && ~isempty(res.rounds)
+                res.overlap = obj.greenVsSted();
+            end
+            res.ok = isempty(obj.fatal) && ~strcmp(obj.stopNow, 'now') && ~isempty(res.rounds);
+            res.stopReason = stopReason;
+            if ~inner, res = obj.endRun(res, stopReason); end
+        end
+
+        function res = checkRounds(obj)
+            res = obj.emptyResult();
+            if ~obj.prepare(), res = obj.endRun(res, obj.fatal); return; end
+            axList = obj.o.axes;
+            for r = 1:numel(axList)
+                R = obj.sweepRound(r, axList(r), 'check');
+                res.rounds = obj.addRound(res.rounds, R);
+                if obj.stopping(), break; end
+            end
+            lines = {};
+            ok = numel(res.rounds) == numel(axList) && ~obj.stopping();
+            for k = 1:numel(res.rounds)
+                R = res.rounds(k);
+                if ~isfinite(R.offFrac)
+                    lines{end + 1} = sprintf('%s %s: could not tell (no middle found: %s).', obj.far.name, R.axis, R.fitMsg); %#ok<AGROW>
+                    ok = false;
+                elseif R.done
+                    lines{end + 1} = sprintf('%s %s: ALIGNED - the middle is %.1f px (about %+d steps) away: %.0f%% of the scan width (limit %s).', ...
+                        obj.far.name, R.axis, abs(R.middle), R.offsetSteps, 100 * R.offFrac, obj.doneText()); %#ok<AGROW>
+                else
+                    lines{end + 1} = sprintf('%s %s: NOT YET - the middle is %.1f px (about %+d steps) away: %.0f%% of the scan width (limit %s).', ...
+                        obj.far.name, R.axis, abs(R.middle), R.offsetSteps, 100 * R.offFrac, obj.doneText()); %#ok<AGROW>
+                    ok = false;
+                end
+            end
+            if ~obj.stopping()
+                [c, q] = obj.cam.spot(obj.o.nAvg);
+                dC = norm(c - obj.target);
+                centred = q.ok && dC <= obj.o.checkCentre_px;
+                lines{end + 1} = sprintf('Spot: %.1f px from the target (limit %.1f px)%s.', dC, obj.o.checkCentre_px, ...
+                    ifelse(centred, '', ' - the near mirror should re-centre it'));
+                ok = ok && centred;
+                if ~isempty(res.rounds) && ~isempty(res.rounds(1).lightBefore)
+                    Lend = obj.measureLight();
+                    back = Lend.b / res.rounds(1).lightBefore.b;
+                    lines{end + 1} = sprintf('Brightness after the check: %.1f%% of before (the mirror went back).', 100 * back);
+                end
+            end
+            res.aligned = ok;
+            if ok, res.verdict = 'ALIGNED'; else, res.verdict = 'NOT YET ALIGNED'; end
+            if obj.stopping(), res.verdict = 'NOT FINISHED'; end
+            res.lines = lines;
+            res.ok = isempty(obj.fatal) && ~strcmp(obj.stopNow, 'now');
+            res = obj.endRun(res, res.verdict, lines);
+        end
+
+        function res = brightnessSteps(obj)
+            % per axis: the curve (a check round) says which side is brighter;
+            % then `step` far-mirror steps that way, the near mirror re-centres,
+            % the light is measured; again while a move gains at least stepGain
+            % (a move that made it darker is undone); the curve again every
+            % recheckEvery moves. Passes over the axes until one gains nothing.
+            res = obj.emptyResult();
+            if ~obj.prepare(), res = obj.endRun(res, obj.fatal); return; end
+            obj.centreFirst();
+            res.steps = zeros(0, 7);       % pass, axis (1/2), move, dir, light, gain, kept
+            L = obj.measureLight();
+            res.lightStart = L.b;
+            stopReason = '';
+            nMove = 0;
+            for pass = 1:obj.o.maxPasses
+                anyGain = false;
+                for axr = obj.o.axes
+                    [gained, why] = stepAxis(pass, axr);
+                    anyGain = anyGain || gained;
+                    obj.note('%s', why);
+                    if obj.stopping(), break; end
+                end
+                if obj.stopping(), break; end
+                if ~anyGain
+                    stopReason = sprintf('pass %d: no axis gained %.3g%% in a move', pass, 100 * obj.o.stepGain);
+                    break
+                end
+                if pass == obj.o.maxPasses, stopReason = sprintf('%d passes done (the most allowed)', pass); end
+            end
+            L = obj.measureLight();
+            res.lightEnd = L.b;
+            res.ok = isempty(obj.fatal) && ~strcmp(obj.stopNow, 'now');
+            res = obj.endRun(res, stopReason, {sprintf('Brightness %.4g -> %.4g /ms (%+.2f%%).', ...
+                res.lightStart, res.lightEnd, 100 * (res.lightEnd / res.lightStart - 1))});
+
+            function [gained, why] = stepAxis(pass, axr)
+                gained = false;
+                ai = 1 + (axr == 'y');
+                dirn = curve(pass, axr);
+                if dirn == 0, why = sprintf('%s: the curve gave no direction', axr); return; end
+                Lp = obj.measureLight(); prev = Lp.b;
+                n = 0;
+                while n < obj.o.maxStepsPerAxis
+                    if obj.stopping(), why = 'stopped'; return; end
+                    n = n + 1; nMove = nMove + 1;
+                    d = [0 0]; d(ai) = dirn * obj.o.step;
+                    obj.say(sprintf('BRIGHTNESS STEPS  |  pass %d  |  %s %s, move %d', pass, obj.far.name, axr, n), ...
+                        {sprintf('%s moves %+d steps on %s (towards more light), then %s re-centres.', ...
+                        obj.far.name, d(ai), axr, obj.near.name)});
+                    obj.stage(sprintf('%s %s %+d', obj.far.name, axr, d(ai)));
+                    obj.moveLive(obj.far, d);
+                    obj.settle(obj.o.settle_s);
+                    if obj.stopping(), why = 'stopped'; return; end
+                    [cMoved, qMoved] = obj.cam.spot(obj.o.nAvg);
+                    obj.recentre();
+                    if obj.stopping(), why = 'stopped'; return; end
+                    Lb = obj.measureLight(); b = Lb.b;
+                    g = b / prev - 1;
+                    kept = g >= 0;
+                    res.steps(end + 1, :) = [pass ai n dirn b g kept];
+                    obj.ui.landed(struct('kind', 'step', 'n', nMove, 'axis', axr, 'spot', cMoved, ...
+                        'ok', qMoved.ok, 'target', obj.target, 'kept', kept, 'b', b, 'offFrac', NaN));
+                    obj.ui.stepDone(struct('n', nMove, 'axis', axr, 'pass', pass, 'light', b, 'gain', g, ...
+                        'kept', kept, 'lightStart', res.lightStart));
+                    obj.note('pass %d %s %s move %d (%+d): light %.5g (%+.3f%%)', pass, obj.far.name, axr, n, d(ai), b, 100 * g);
+                    if g < obj.o.stepGain
+                        if ~kept
+                            % back by the same ANGLE (json calibration: + and - steps
+                            % differ), then the near mirror re-centres: both mirrors
+                            % are then where they were before the move
+                            back = [0 0];
+                            back(ai) = obj.far.stepsForAngle(ai, -obj.far.angleForSteps(ai, d(ai)));
+                            obj.say(sprintf('BRIGHTNESS STEPS  |  %s %s', obj.far.name, axr), ...
+                                {sprintf('Darker (%+.3f%%): the move is undone (%+d steps: the same angle back).', 100 * g, back(ai))});
+                            obj.moveLive(obj.far, back); obj.settle(obj.o.settle_s);
+                            obj.recentre();
+                        end
+                        gained = n > 1;
+                        why = sprintf('%s %s: move %d gained %+.3f%% (less than %.3g%%): done with this axis', ...
+                            obj.far.name, axr, n, 100 * g, 100 * obj.o.stepGain);
+                        return
+                    end
+                    gained = true;
+                    prev = b;
+                    if mod(n, obj.o.recheckEvery) == 0
+                        newDir = curve(pass, axr);
+                        if newDir == 0, why = sprintf('%s: the curve gave no direction', axr); return; end
+                        dirn = newDir;
+                        Lp = obj.measureLight(); prev = Lp.b;
+                    end
+                end
+                why = sprintf('%s %s: %d moves done (the most per axis)', obj.far.name, axr, n);
+            end
+
+            function dirn = curve(pass, axr)
+                R = obj.sweepRound(pass, axr, 'curve');
+                res.rounds = obj.addRound(res.rounds, R);
+                dirn = sign(R.offsetSteps);
+                if ~isfinite(dirn), dirn = 0; end
+                obj.note('curve %s: the brighter side is %+d (middle %+g steps away)', axr, dirn, R.offsetSteps);
+            end
+        end
+
+        function res = greenOnRed(obj)
+            % the red spot's centre = the target; then the alignment with the
+            % green mirrors onto it; then red and green again
+            res = obj.emptyResult();
+            if ~obj.reachLasers()
+                res = obj.endRun(res, obj.fatal); return
+            end
+            if obj.o.checkRed
+                R = obj.lookLaser('red');
+                res.red = R;
+                if ~R.ok, res = obj.endRun(res, ['red: ' R.msg]); return; end
+                obj.target = R.spot;
+                obj.ui.setTarget(R.spot);
+            else
+                R = struct('ok', true, 'spot', obj.target, 'msg', 'not looked at');
+                res.red = R;
+            end
+            G = obj.lookLaser('green');
+            res.green = G;
+            if ~G.ok, res = obj.endRun(res, ['green: ' G.msg]); return; end
+            d0 = G.spot - R.spot;
+            obj.note('red at (%.1f, %.1f) px, green at (%.1f, %.1f) px: %.1f px apart', R.spot, G.spot, norm(d0));
+            if obj.stopping(), res = obj.endRun(res, 'stopped'); return; end
+            % green on, STED off: the alignment (no green check: this IS the green)
+            r1 = obj.alignRounds('xy', true);
+            res.rounds = r1.rounds;
+            if obj.stopping(), res = obj.endRun(res, r1.stopReason); return; end
+            if obj.o.checkRed, R2 = obj.lookLaser('red'); else, R2 = R; end
+            G2 = obj.lookLaser('green');
+            res.redAfter = R2; res.greenAfter = G2;
+            if R2.ok && G2.ok
+                d1 = G2.spot - R2.spot;
+                res.dist_px = norm(d1);
+                res.ok = res.dist_px <= max(1, 2 * obj.o.centreTol_px) || ...
+                    (~isempty(obj.o.donePx) && res.dist_px <= obj.o.donePx);
+                msg = sprintf('green is %.1f px from red (x %+.1f, y %+.1f); it was %.1f px; the red spot moved %.1f px meanwhile', ...
+                    res.dist_px, d1, norm(d0), norm(R2.spot - R.spot));
+            else
+                msg = sprintf('aligned, but the last look failed: %s', ifelse(R2.ok, ['green: ' G2.msg], ['red: ' R2.msg]));
+            end
+            res = obj.endRun(res, msg);
+        end
+
+        function res = centreOnly(obj)
+            res = obj.emptyResult();
+            if ~obj.prepare(), res = obj.endRun(res, obj.fatal); return; end
+            r = obj.recentre();
+            res.ok = r.ok;
+            res = obj.endRun(res, sprintf('%s: the spot is %.2f px from the target', obj.near.name, r.finalDist));
+        end
+
+        % ---------------- start / end of a run ----------------
+        function ok = prepare(obj)
+            % exposure, and a usable spot to start from
+            obj.cam.autoExpose(obj.o.exposurePeak);
+            [c, q] = obj.cam.spot(obj.o.nAvg);
+            ok = q.ok;
+            if ok
+                obj.lastC = c;
+            else
+                obj.fatal = sprintf('no usable spot on the camera (%s)', q.msg);
+                obj.say('NO SPOT', {[upper(obj.fatal(1)) obj.fatal(2:end) '.'], ...
+                    'Bring the spot onto the camera first (mirror column), then start again.'});
+            end
+        end
+
+        function centreFirst(obj)
+            if ~obj.o.centreFirst || obj.stopping(), return; end
+            [c, q] = obj.cam.spot(obj.o.nAvg);
+            if q.ok && norm(c - obj.target) > obj.o.centreTol_px
+                obj.say('START  |  the near mirror centres the spot', ...
+                    {sprintf('%s moves the spot onto the target (it is %.1f px away).', obj.near.name, norm(c - obj.target))});
+                obj.recentre();
+            end
+        end
+
+        function res = emptyResult(obj)
+            res = struct('ok', false, 'stopReason', '', 'rounds', obj.emptyRound(), 'aligned', false, ...
+                'verdict', '', 'lines', {{}}, 'green', '', 'overlap', '', 'target', obj.target);
+            res.rounds(1) = [];
+        end
+
+        function res = endRun(obj, res, reason, extra)
+            if nargin < 4, extra = {}; end
+            switch obj.stopNow
+                case 'now',    reason = 'stopped (STOP): the mirrors stayed where they were';
+                case 'finish', reason = ['finished early (Finish round). ' reason];
+            end
+            if ~isempty(obj.fatal), reason = obj.fatal; end
+            res.stopReason = reason;
+            lines = [{[upper(reason(1:min(1, end))) reason(min(2, end + 1):end) '.']}, extra(:)'];
+            [c, q] = obj.cam.spot(obj.o.nAvg);
+            if q.ok
+                lines{end + 1} = sprintf('The spot is %.2f px from the target.', norm(c - obj.target));
+                res.finalSpot = c;
+            end
+            if ~isempty(res.rounds) && strcmp(res.rounds(end).mode, 'align')
+                b0 = res.rounds(1).lightBefore.b;
+                bEnd = res.rounds(end).lightAfter.b;
+                if isfinite(b0) && isfinite(bEnd)
+                    lines{end + 1} = sprintf('Brightness %.4g -> %.4g /ms (%+.1f%%).', b0, bEnd, 100 * (bEnd / b0 - 1));
+                end
+            end
+            if isstruct(res.overlap) && isfield(res.overlap, 'msg'), lines{end + 1} = res.overlap.msg; end
+            obj.note('%s', strjoin(lines, ' '));
+            obj.ui.finished(res.ok, lines);
+        end
+
+        % =====================================================================
+        % one round
+        % =====================================================================
+        function R = sweepRound(obj, r, axr, mode)
+            % mode 'align' (to the middle, re-centre), 'check' (back, nothing
+            % changes) or 'curve' (as check; for the brightness steps)
+            R = obj.emptyRound();
+            R.round = r; R.axis = axr; R.mode = mode;
+            obj.ax = axr; obj.axi = 1 + (axr == 'y');
+            moveIt = strcmp(mode, 'align');
+            word = struct('align', 'ROUND', 'check', 'CHECK', 'curve', 'CURVE');
+            hdr = sprintf('%s %d  |  %s %s', word.(mode), r, obj.far.name, axr);
+            obj.ui.roundStart(struct('kind', mode, 'round', r, 'axis', axr, 'far', obj.far.name, ...
+                'near', obj.near.name, 'edgePct', 100 * (1 - obj.o.edgeDrop), 'maxRounds', obj.o.maxRounds));
+            obj.note('---- %s %d: %s %s ----', lower(word.(mode)), r, obj.far.name, axr);
+
+            % 1. brightness at the start
+            obj.say([hdr '  |  brightness at the start'], {'Measuring the brightness where the mirrors are now.'});
+            obj.stage('measuring the light');
+            R.lightBefore = obj.measureLight();
+            obj.rec = stedgui.Aligner.newRec();
+            obj.u = [NaN NaN];
+            obj.cRef = R.lightBefore.c;
+            obj.lastC = obj.cRef;
+            obj.cnt0 = obj.counter();
+            obj.best = R.lightBefore.b;
+            obj.startPt = [R.lightBefore.b R.lightBefore.ring];
+            obj.showPoints();
+
+            % 2. to the first edge
+            dirn = obj.o.firstDir;
+            E1 = obj.stepToEdge(dirn, 1, obj.o.edgeStep, hdr);
+            R.edgeSteps = abs(obj.counter() - obj.cnt0);
+            % 3. across, to the same point on the other side
+            if E1.reached && ~obj.stopping()
+                a1 = obj.far.angleForSteps(obj.axi, dirn * R.edgeSteps);
+                plan = abs(obj.far.stepsForAngle(obj.axi, -2 * a1));
+                S2 = min(obj.o.edgeStep, max(obj.o.edgeMinStep, round(plan / 20)));
+                E2 = obj.stepToEdge(-dirn, 2, S2, hdr);
+                R.why = {E1.why, E2.why};
+            else
+                R.why = {E1.why};
+            end
+
+            % 4. the middle
+            R.nFrames = numel(obj.rec.t);
+            if R.nFrames < 3 || strcmp(obj.stopNow, 'now') || ~isempty(obj.fatal)
+                R.fitMsg = ifelse(R.nFrames < 3, ['too few pictures (' E1.why ')'], 'stopped');
+                R.lightAfter = R.lightBefore;
+                if ~strcmp(obj.stopNow, 'now') && isempty(obj.fatal) && R.nFrames > 0
+                    obj.goAlong(0, 'back to where the round started');
+                end
+                obj.ui.roundEnd(R);
+                obj.saveRound(R);
+                return
+            end
+            obj.finishRec();
+            obj.stage('analysing');
+            F = stedgui.fitEdges(obj.rec.s, obj.rec.b, obj.rec.sat, obj.rec.dir, obj.o.fitDrop);
+            R.fit = F;
+            R.middle = F.middle; R.sigma = F.sigma; R.fitMsg = F.msg;
+            [R.offFrac, R.width, R.offsetSteps, R.possibleGain] = obj.assess(F);
+            obj.showFit(R);
+            if isfinite(R.middle)
+                midTxt = sprintf(['The middle between the edges is %+.1f px along the sweep from where the round started ' ...
+                    '(about %+d steps of %s %s): %.0f%% of the scan width (%.1f px).'], R.middle, R.offsetSteps, ...
+                    obj.far.name, axr, 100 * R.offFrac, R.width);
+                if isfinite(R.possibleGain), midTxt = sprintf('%s There it is about %+.1f%% brighter.', midTxt, 100 * R.possibleGain); end
+            else
+                midTxt = sprintf('No middle found (%s).', F.msg);
+            end
+            obj.note('%s', midTxt);
+            R.done = obj.withinDone(R);
+
+            % check / curve: back to where it was, nothing changes
+            if ~moveIt
+                obj.say([hdr '  |  the middle, then back'], {midTxt, ifelse(R.done, ...
+                    sprintf('Within %s: aligned on %s. Now back to where it was.', obj.doneText(), axr), ...
+                    sprintf('More than %s: not aligned on %s. Now back to where it was.', obj.doneText(), axr))});
+                if ~strcmp(obj.stopNow, 'now'), obj.goAlong(0, 'back to where it was'); end
+                R.lightAfter = R.lightBefore;
+                R.answer = 'back';
+                obj.ui.roundEnd(R);
+                obj.saveRound(R);
+                return
+            end
+
+            % 5. to the middle (asked, if so set)
+            R.answer = 'middle';
+            if ~isfinite(R.middle)
+                R.answer = 'back';
+            elseif obj.o.ask
+                R.answer = obj.ui.ask(sprintf('%s Where should %s go?', midTxt, obj.far.name), ...
+                    {'middle', 'back'}, {'Go to the middle', 'Back to the round''s start'});
+            end
+            if obj.stopping('now'), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
+            obj.say([hdr '  |  to the middle'], {midTxt});
+            if strcmp(R.answer, 'middle')
+                obj.goAlong(R.middle, 'to the middle');
+                if obj.stopping('now'), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
+                R.lightMiddle = obj.measureLight();
+                gm = R.lightMiddle.b / R.lightBefore.b - 1;
+                nm = hypot(R.lightBefore.sigma, R.lightMiddle.sigma) / R.lightBefore.b;
+                R.wentBack = gm < -max(obj.o.minGain, 3 * nm);
+                obj.ui.landed(struct('kind', 'middle', 'n', r, 'axis', axr, 'spot', R.lightMiddle.c, ...
+                    'ok', R.lightMiddle.ok, 'target', obj.target, 'kept', ~R.wentBack, 'b', R.lightMiddle.b, ...
+                    'offFrac', R.offFrac));
+                if R.wentBack
+                    obj.say([hdr '  |  back'], {sprintf('At the middle it is darker than at the start (%+.1f%%): back to where the round started.', 100 * gm)});
+                    obj.goAlong(0, 'back to where the round started');
+                else
+                    obj.say([hdr '  |  at the middle'], {sprintf('At the middle: %+.1f%% compared with the start of the round. Staying.', 100 * gm)});
+                end
+            else
+                obj.goAlong(0, 'back to where the round started');
+            end
+            if obj.stopping('now'), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
+
+            % 6. the near mirror re-centres; 7. brightness after
+            obj.say([hdr '  |  re-centring'], {sprintf('%s puts the spot back on the target.', obj.near.name)});
+            rc = obj.recentre();
+            R.centreSteps = rc.moved;
+            if obj.stopping('now'), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
+            obj.say([hdr '  |  brightness after'], {'Measuring the brightness after the round.'});
+            obj.stage('measuring the light');
+            R.lightAfter = obj.measureLight();
+            R.gain = R.lightAfter.b / R.lightBefore.b - 1;
+            noise = hypot(R.lightBefore.sigma, R.lightAfter.sigma) / R.lightBefore.b;
+            R.improved = strcmp(R.answer, 'middle') && ~R.wentBack && R.gain > max(obj.o.minGain, 3 * noise);
+            obj.note('light %.5g -> %.5g /ms (%+.1f%%, noise %.1f%%): %s; middle %.0f%% of the width (done below %s)', ...
+                R.lightBefore.b, R.lightAfter.b, 100 * R.gain, 100 * noise, ifelse(R.improved, 'brighter', 'not brighter'), ...
+                100 * R.offFrac, obj.doneText());
+            obj.ui.roundEnd(R);
+            obj.saveRound(R);
+        end
+
+        function E = stepToEdge(obj, dirn, pass, S, hdr)
+            % Steps in direction dirn, a picture after each, until the
+            % brightness is edgeDrop below the best of the round. Big steps on
+            % the top, half steps once it is edgeDrop/2 down; too far past the
+            % edge: back the same angle, then on with a quarter of the step.
+            % Pass 2 (across): an edge counts only once the spot is past where
+            % the round started (the far edge lies beyond it).
+            E = struct('reached', false, 'why', '');
+            S0 = S;
+            prevB = obj.best;
+            if ~isempty(obj.rec.b) && obj.rec.ok(end), prevB = obj.rec.b(end); end
+            lvl = 1 - obj.o.edgeDrop;
+            sg = ifelse(dirn > 0, '+', '-');
+            stepName = ifelse(pass == 1, 'to the first edge', 'across to the other edge');
+            obj.stage(sprintf('%s %s steps %s %s', obj.far.name, obj.ax, sg, stepName));
+            while true
+                if obj.stopping(), E.why = ifelse(strcmp(obj.stopNow, 'now'), 'STOP', 'Finish round'); break; end
+                if abs(obj.counter() + dirn * S - obj.cnt0) > obj.o.maxSteps
+                    E.why = sprintf('%d steps from the round''s start (the most allowed)', obj.o.maxSteps); break
+                end
+                fr = obj.stepAndLook(dirn * S, pass, dirn);
+                if obj.stopping('now'), E.why = 'STOP'; break; end
+                if ~isempty(obj.fatal), E.why = obj.fatal; break; end
+                where = sprintf('%s %s moved %+d steps; %+d from where the round started.', obj.far.name, obj.ax, ...
+                    fr.moved, obj.rec.cnt(end) - obj.cnt0);
+                if fr.located && fr.sat
+                    obj.say([hdr '  |  ' stepName], {where, 'Brighter than the camera can show: not an edge.'});
+                    continue
+                end
+                past = pass == 1 || dirn * (obj.rec.cnt(end) - obj.cnt0) > 0;
+                low = false; justPast = false;
+                if fr.located
+                    obj.best = max(obj.best, fr.b);
+                    low = fr.b < lvl * obj.best;
+                    justPast = fr.b >= (lvl - 0.03) * obj.best;
+                    bTxt = sprintf('Brightness %.0f%% of the best of this round (the edge: %.0f%%).%s', ...
+                        100 * fr.b / obj.best, 100 * lvl, fr.note);
+                else
+                    bTxt = 'The spot was not found in this picture.';
+                end
+                if (~fr.located || low) && past
+                    if fr.located && justPast                         % just past the edge
+                        E.reached = true;
+                        E.why = sprintf('edge: %.0f%% below the best, %d steps from the round''s start', ...
+                            100 * (1 - fr.b / obj.best), abs(obj.counter() - obj.cnt0));
+                        obj.say([hdr '  |  ' stepName], {where, bTxt, 'Edge reached.'});
+                        break
+                    end
+                    qNow = fr.located * fr.b / obj.best; qPrev = prevB / obj.best;
+                    if S <= obj.o.edgeMinStep && fr.located && abs(qNow - lvl) <= abs(qPrev - lvl) && qNow >= lvl - 0.1
+                        E.reached = true;
+                        E.why = sprintf('edge: %.0f%% below the best (as close as %d-step steps get), %d steps from the round''s start', ...
+                            100 * (1 - qNow), S, abs(obj.counter() - obj.cnt0));
+                        obj.say([hdr '  |  ' stepName], {where, bTxt, 'Edge reached (as close as these steps get).'});
+                        break
+                    end
+                    nBack = obj.backSteps(S, dirn);
+                    obj.say([hdr '  |  ' stepName], {where, bTxt, ...
+                        sprintf('Too far past the edge: back %d steps (the same angle), then on with smaller steps.', nBack)});
+                    fb = obj.stepAndLook(-dirn * nBack, pass, -dirn);
+                    for kb = 1:3
+                        if ~isempty(obj.fatal) || obj.stopping('now') || ~fb.located || fb.sat, break; end
+                        if fb.b >= lvl * obj.best, break; end
+                        fb = obj.stepAndLook(-dirn * nBack, pass, -dirn);
+                    end
+                    if obj.stopping('now'), E.why = 'STOP'; break; end
+                    if ~isempty(obj.fatal), E.why = obj.fatal; break; end
+                    if ~fb.located, E.why = 'the spot was lost'; break; end
+                    if S <= obj.o.edgeMinStep
+                        E.reached = true;
+                        E.why = sprintf('steep edge: within %d steps it goes from %.0f%% to %.0f%%; the scan starts at the %.0f%% point', ...
+                            S, 100 * qPrev, 100 * qNow, 100 * fb.b / obj.best);
+                        obj.say([hdr '  |  ' stepName], {sprintf('Steep edge: the scan starts at the %.0f%% point.', 100 * fb.b / obj.best)});
+                        break
+                    end
+                    S = max(obj.o.edgeMinStep, round(S / 4));
+                    prevB = fb.b;
+                    continue
+                end
+                if fr.located, prevB = fr.b; end
+                if fr.located && fr.b < (1 - obj.o.edgeDrop / 2) * obj.best
+                    S = max(obj.o.edgeMinStep, round(S / 2));
+                    nxt = sprintf('Next: %+d steps (smaller: close to the edge).', dirn * S);
+                else
+                    S = min(S0, 2 * S);
+                    nxt = sprintf('Next: %+d steps.', dirn * S);
+                end
+                obj.say([hdr '  |  ' stepName], {where, bTxt, nxt});
+            end
+            obj.note('pass %d (%s): %d pictures so far, counter now %d: %s', pass, sg, numel(obj.rec.t), obj.counter(), E.why);
+        end
+
+        function n = backSteps(obj, S, dirn)
+            % steps in -dirn that tilt the mirror back as far as S steps in dirn did
+            n = max(1, abs(obj.far.stepsForAngle(obj.axi, -obj.far.angleForSteps(obj.axi, dirn * S))));
+        end
+
+        function fr = stepAndLook(obj, n, pass, dirn)
+            % one move of the swept axis, settle, a picture (exposure halved
+            % while the spot saturates), one row of the recording
+            cur = obj.counter();
+            d = [0 0]; d(obj.axi) = n;
+            stopped = obj.moveLive(obj.far, d);
+            moved = obj.counter() - cur;
+            if ~stopped && ~obj.stopping('now') && sign(n) * moved < 0.5 * abs(n)
+                obj.fatal = sprintf(['the counter of %s %s moved %+d steps after a %+d step move: stopped ' ...
+                    '(check the cube before going on)'], obj.far.name, obj.ax, moved, n);
+            end
+            if ~stopped, obj.settle(obj.o.settle_s); end
+            note = '';
+            exp0 = obj.cam.exposure_ms;
+            for k = 1:6
+                [~, ~, img] = obj.cam.spot(obj.o.nAvg);
+                [~, ~, satRaw] = obj.cutOut(img, obj.lastC);
+                if satRaw < 0.98 * obj.fullRaw, break; end
+                was = obj.cam.exposure_ms;
+                obj.cam.setExposure(was / 2);
+                if obj.cam.exposure_ms >= was, break; end      % the shortest exposure
+            end
+            if obj.cam.exposure_ms < exp0
+                note = sprintf(' Too bright for the camera: exposure %.3g -> %.3g ms (brightness is per ms, so it compares).', ...
+                    exp0, obj.cam.exposure_ms);
+            end
+            fr = obj.addFrame(img, pass, dirn);
+            fr.moved = moved;
+            fr.note = note;
+            obj.showPoints();
+        end
+
+        function fr = addFrame(obj, img, pass, dirn)
+            [crop, org, satRaw] = obj.cutOut(img, obj.lastC);
+            [cq, q] = ThorlabsCamera.spotCentroid(crop, false, obj.fullRaw * obj.sc^2);
+            if ~q.ok && startsWith(q.msg, 'spot within'), q.ok = true; end   % the cut-out's border, not the sensor's
+            c = obj.sc * (cq + org - 1) - (obj.sc - 1) / 2;
+            sat = satRaw >= 0.98 * obj.fullRaw;
+            ok = (q.ok || startsWith(q.msg, 'saturated')) && all(isfinite(c));
+            if ok, obj.lastC = c; end
+            ex = obj.cam.exposure_ms;
+            k = numel(obj.rec.t) + 1;
+            obj.rec.t(k, 1) = toc(obj.T0);
+            obj.rec.pass(k, 1) = pass;   obj.rec.dir(k, 1) = dirn;   obj.rec.cnt(k, 1) = obj.counter();
+            obj.rec.cx(k, 1) = c(1);     obj.rec.cy(k, 1) = c(2);    obj.rec.ok(k, 1) = ok;
+            obj.rec.sat(k, 1) = sat;     obj.rec.total(k, 1) = q.total;   obj.rec.b(k, 1) = q.total / ex;
+            obj.rec.ringEven(k, 1) = q.ringEven;   obj.rec.expo(k, 1) = ex;
+            obj.rec.crop{k, 1} = uint16(max(crop, 0));
+            fr = struct('located', ok, 'sat', sat, 'b', q.total / ex, 'ring', q.ringEven, 'c', c);
+        end
+
+        function [crop, org, satRaw] = cutOut(obj, img, cc)
+            % (2*cropHalf+1)^2 analysis pixels around cc (camera px); org = the
+            % cut-out's first analysis pixel on the whole (summed) sensor
+            h = obj.o.cropHalf; s = obj.sc;
+            W = floor(obj.cam.width / s); H = floor(obj.cam.height / s);
+            if ~all(isfinite(cc)), cc = [obj.cam.width obj.cam.height] / 2; end
+            cs = (cc + (s - 1) / 2) / s;
+            x0 = min(max(round(cs(1)) - h, 1), max(W - 2 * h, 1));
+            y0 = min(max(round(cs(2)) - h, 1), max(H - 2 * h, 1));
+            x1 = min(x0 + 2 * h, W); y1 = min(y0 + 2 * h, H);
+            raw = double(img((s * (y0 - 1) + 1):(s * y1), (s * (x0 - 1) + 1):(s * x1)));
+            satRaw = max(raw(:));
+            if s == 2
+                crop = raw(1:2:end, 1:2:end) + raw(2:2:end, 1:2:end) + raw(1:2:end, 2:2:end) + raw(2:2:end, 2:2:end);
+            else
+                crop = raw;
+            end
+            org = [x0 y0];
+        end
+
+        function finishRec(obj)
+            % the line the spot moved on, every frame's position along it (s,
+            % px from the round's start; + = the counter's + direction); frames
+            % without a spot get s from the nearest frames in time
+            r = obj.rec;
+            good = r.ok & ~r.sat;
+            obj.u = obj.lineDir(good);
+            C = [r.cx r.cy];
+            sG = (C(good, :) - obj.cRef) * obj.u';
+            if numel(sG) >= 3 && max(sG) - min(sG) >= 2, obj.uKnown.(obj.ax) = obj.u; end
+            s = NaN(size(r.t));
+            s(good) = sG;
+            for p = unique(r.pass)'
+                ip = find(r.pass == p);
+                g = ip(good(ip));
+                if numel(g) < 3, continue; end
+                for i = ip(~good(ip))'
+                    [dt, ord] = sort(abs(r.t(g) - r.t(i)));
+                    if dt(1) > 3, continue; end
+                    nn = g(ord(1:min(15, numel(ord))));
+                    if max(r.t(nn)) - min(r.t(nn)) < eps
+                        s(i) = mean(s(nn));
+                    else
+                        pf = polyfit(r.t(nn) - r.t(i), s(nn), 1);
+                        s(i) = pf(2);
+                    end
+                end
+            end
+            obj.rec.s = s;
+            obj.rec.u = obj.u;
+            obj.rec.cRef = obj.cRef;
+            obj.rec.cnt0 = obj.cnt0;
+            obj.rec.axis = obj.ax;
+            obj.rec.mirror = obj.far.name;
+        end
+
+        function uu = lineDir(obj, good)
+            % the main direction of the spot positions, + = the counter going up;
+            % until the spot has moved enough to tell: the line of an earlier
+            % round on this axis, else the way it went from the start
+            C = [obj.rec.cx obj.rec.cy];
+            uu = obj.uKnown.(obj.ax);
+            if isempty(uu), uu = [0 0]; uu(obj.axi) = 1; end
+            if any(good)
+                D0 = C(good, :) - obj.cRef;
+                [dMax, iMax] = max(sqrt(sum(D0 .^ 2, 2)));
+                if isempty(obj.uKnown.(obj.ax)) && dMax >= 0.5, uu = D0(iMax, :) / dMax; end
+            end
+            if nnz(good) >= 3
+                D = C(good, :) - mean(C(good, :), 1);
+                [~, ~, V] = svd(D, 'econ');
+                if max(abs(D * V(:, 1))) >= 2, uu = V(:, 1)'; end
+            end
+            if any(good)
+                sT = (C(good, :) - obj.cRef) * uu';
+                if sum(sT .* (obj.rec.cnt(good) - obj.cnt0)) < 0, uu = -uu; end
+            end
+            uu = uu / norm(uu);
+        end
+
+        function [offFrac, width, nSteps, gain] = assess(obj, F)
+            % how far the middle is from the round's start: share of the scan
+            % width and steps; and how much brighter the fit is there
+            offFrac = NaN; width = NaN; nSteps = NaN; gain = NaN;
+            good = obj.rec.ok & ~obj.rec.sat & isfinite(obj.rec.s);
+            if nnz(good) < 3 || ~isfinite(F.middle), return; end
+            width = max(obj.rec.s(good)) - min(obj.rec.s(good));
+            offFrac = abs(F.middle) / max(width, eps);
+            nSteps = obj.stepsFor(F.middle);
+            if ~isempty(F.curve)
+                [sC, iu] = unique(F.curve(:, 1));
+                yC = F.curve(iu, 2);
+                if min(sC) <= min(0, F.middle) && max(sC) >= max(0, F.middle)
+                    y0 = interp1(sC, yC, 0);
+                    if y0 > 0, gain = interp1(sC, yC, F.middle) / y0 - 1; end
+                end
+            end
+        end
+
+        function n = stepsFor(obj, dsPx)
+            % far-mirror steps that move the spot dsPx along the sweep: px per
+            % step from the across pass, for the other direction scaled by the
+            % json step calibration (+ and - steps differ)
+            n = NaN;
+            r = obj.rec;
+            good = r.ok & ~r.sat & isfinite(r.s);
+            sel = good & r.pass == 2;
+            if nnz(sel) < 3, sel = good; end
+            if ~isfinite(dsPx) || nnz(sel) < 3 || max(r.cnt(sel)) <= min(r.cnt(sel)), return; end
+            pf = polyfit(r.cnt(sel), r.s(sel), 1);
+            if abs(pf(1)) < eps, return; end
+            dPass = sign(median(r.dir(sel)));
+            n = dsPx / pf(1);
+            if n ~= 0 && sign(n) ~= dPass
+                aPass = abs(obj.far.angleForSteps(obj.axi, 100 * dPass));
+                aOther = abs(obj.far.angleForSteps(obj.axi, -100 * dPass));
+                if aOther > 0, n = n * aPass / aOther; end
+            end
+            n = round(n);
+        end
+
+        function tf = withinDone(obj, R)
+            if ~isfinite(R.offFrac), tf = false;
+            elseif ~isempty(obj.o.donePx), tf = R.offFrac * R.width <= obj.o.donePx;
+            else, tf = R.offFrac <= obj.o.doneFrac;
+            end
+        end
+
+        function t = doneText(obj)
+            if ~isempty(obj.o.donePx), t = sprintf('%.2g px', obj.o.donePx);
+            else, t = sprintf('%.0f%% of the scan width', 100 * obj.o.doneFrac);
+            end
+        end
+
+        % ---------------- camera-guided moves ----------------
+        function goAlong(obj, sTarget, what)
+            % the far mirror to position sTarget along this round's sweep line,
+            % guided by the camera (across the line the spot stays as it is)
+            if ~isfinite(sTarget) || ~all(isfinite(obj.cRef)), return; end
+            if ~all(isfinite(obj.u))
+                good = obj.rec.ok & ~obj.rec.sat;
+                if ~any(good), return; end
+                obj.u = obj.lineDir(good);
+            end
+            cNow = obj.cam.spot(obj.o.nAvg);
+            if ~all(isfinite(cNow)), cNow = obj.lastC; end
+            v = [-obj.u(2) obj.u(1)];
+            tgt = obj.cRef + sTarget * obj.u + ((cNow - obj.cRef) * v') * v;
+            obj.stage(sprintf('%s %s %s', obj.far.name, obj.ax, what));
+            r = obj.steer(obj.far, tgt, obj.ax);
+            obj.note('%s %s %s: moved %s steps, spot %.2f px from where it should be', obj.far.name, obj.ax, what, ...
+                mat2str(r.moved), r.finalDist);
+        end
+
+        function r = recentre(obj)
+            obj.stage(sprintf('%s re-centres', obj.near.name));
+            r = obj.steer(obj.near, obj.target, 'xy');
+            obj.note('%s re-centred: moved %s steps, spot %.2f px from the target', obj.near.name, mat2str(r.moved), r.finalDist);
+        end
+
+        function r = steer(obj, m, tgt, axesStr)
+            % Moves mirror m until the spot is at tgt (camera px), one axis at a
+            % time. Learns which way each axis moves the spot and how far per +
+            % and per - step from its own moves (first time: three probe moves),
+            % aims at tol/2, success = within tol. Neither the counter nor the
+            % step size is trusted: the camera decides.
+            tol = obj.o.centreTol_px;
+            chunk = min(1000, m.maxSingleMove);
+            maxNet = 2 * obj.o.maxSteps + 1000;
+            key = matlab.lang.makeValidName([m.name '_' axesStr]);
+            if isfield(obj.models, key), M = obj.models.(key); else, M = struct('u', nan(2, 2), 'k', nan(2, 2)); end
+            start = m.getPosition();
+            axisList = find(ismember('xy', axesStr));
+            nMoves = 0;
+            reason = '';
+            [c, q] = obj.cam.spotAuto(obj.o.nAvg);
+            d = norm(c - tgt);
+            if ~q.ok
+                reason = ['spot not usable: ' q.msg];
+            elseif isscalar(axisList)
+                reason = searchAxis(axisList, inf);
+            else
+                for pass = 1:8
+                    stopAll = false;
+                    for a = axisList
+                        if d <= tol / 2, break; end
+                        [reason, stopAll] = searchAxis(a, 10);
+                        if stopAll, break; end
+                    end
+                    if stopAll || d <= tol / 2, break; end
+                end
+            end
+            [c, q] = obj.cam.spotAuto(obj.o.nAvg);
+            if q.ok, d = norm(c - tgt); end
+            obj.models.(key) = M;
+            r = struct('ok', q.ok && d <= tol, 'finalDist', d, 'reason', reason, 'moved', m.getPosition() - start, ...
+                'spot', c);
+
+            function [why, stopAll] = searchAxis(a, cap)
+                why = ''; stopAll = false;
+                if isnan(M.u(a, 1))
+                    [why, stopAll] = probe(a);
+                    if stopAll, return; end
+                end
+                gain = 1; odd = 0; ePrev = NaN; bestD = d; sinceBest = 0; nHere = 0;
+                while true
+                    ua = M.u(a, :);
+                    e = (tgt - c) * ua';
+                    if abs(e) <= tol / 2, return; end
+                    if nHere >= cap, return; end
+                    if sinceBest >= 8, why = 'stopped improving'; return; end
+                    if ~isnan(ePrev)
+                        if sign(e) ~= sign(ePrev), gain = max(gain / 2, 0.2); else, gain = min(1, gain * 1.25); end
+                    end
+                    ePrev = e;
+                    k = M.k(a, 1 + (e < 0));
+                    n = round(gain * e / k);
+                    n = max(-chunk, min(chunk, n));
+                    if n == 0, n = sign(e); end
+                    [ok, why, stopAll, dc] = doMove(a, n, false);
+                    if ~ok, return; end
+                    moved = dc * ua';
+                    expected = n * k;
+                    if abs(expected) >= 1 && moved / expected < 0.2
+                        odd = odd + 1;
+                        if odd >= 3
+                            why = 'the mirror no longer moves the spot as expected (3 moves in a row)';
+                            stopAll = true; return
+                        end
+                    else
+                        odd = 0;
+                    end
+                    nHere = nHere + 1;
+                    if abs(moved) >= 0.5 && sign(moved) == sign(n)
+                        j = 1 + (n < 0);
+                        M.k(a, j) = min(max(moved / n, M.k(a, j) / 4), 4 * M.k(a, j));
+                    end
+                    if norm(dc) >= 2 && sign(moved) == sign(n)
+                        un = sign(n) * dc / norm(dc);
+                        M.u(a, :) = (ua + un) / norm(ua + un);
+                    end
+                    if d < bestD - 0.05, bestD = d; sinceBest = 0; else, sinceBest = sinceBest + 1; end
+                end
+            end
+
+            function [why, stopAll] = probe(a)
+                % +200, -200, -200 steps: which way this axis moves the spot
+                why = ''; stopAll = false;
+                for s = [1 -1 -1] * 200
+                    [ok, why, stopAll, dc] = doMove(a, s, true);
+                    if stopAll, return; end
+                    if ~ok, continue; end
+                    if norm(dc) >= 0.5
+                        M.u(a, :) = sign(s) * dc / norm(dc);
+                        M.k(a, :) = norm(dc) / abs(s);
+                        return
+                    end
+                end
+                why = 'this axis does not move the spot';
+                stopAll = true;
+            end
+
+            function [ok, why, stopAll, dc] = doMove(a, n, soft)
+                ok = false; why = ''; stopAll = false; dc = [0 0];
+                unit = [0 0]; unit(a) = 1;
+                if obj.stopping('now'), why = 'STOP'; stopAll = true; return; end
+                if nMoves >= 150, why = '150 moves made'; stopAll = true; return; end
+                cur = m.getPosition();
+                if abs(cur(a) + n - start(a)) > maxNet
+                    why = sprintf('the next move would take it more than %d steps from where it started', maxNet);
+                    stopAll = true; return
+                end
+                obj.moveLive(m, n * unit);
+                nMoves = nMoves + 1;
+                obj.settle(obj.o.settle_s);
+                [cn, qn] = obj.cam.spotAuto(obj.o.nAvg);
+                if ~qn.ok
+                    obj.moveLive(m, -n * unit);
+                    obj.settle(obj.o.settle_s);
+                    why = ['spot not usable: ' qn.msg ' (the move was undone)'];
+                    [cb, qb] = obj.cam.spotAuto(obj.o.nAvg);
+                    if qb.ok, c = cb; d = norm(cb - tgt); end
+                    stopAll = ~soft || ~qb.ok;
+                    return
+                end
+                dc = cn - c;
+                c = cn;
+                d = norm(cn - tgt);
+                ok = true;
+            end
+        end
+
+        function stopped = moveLive(obj, m, d)
+            % a move (in pieces of at most 1000 steps), camera frames shown while
+            % it runs; STOP stops the mirror at once
+            stopped = false;
+            chunk = min(1000, m.maxSingleMove);
+            d = round(d);
+            while any(d ~= 0)
+                if obj.stopping('now'), stopped = true; return; end
+                p = sign(d) .* min(abs(d), chunk);
+                m.startMoveBy(p);
+                while m.isMoving()
+                    obj.cam.spot(1);
+                    if obj.stopping('now')
+                        m.stop(); stopped = true; return
+                    end
+                end
+                d = d - p;
+            end
+        end
+
+        function settle(obj, sec)
+            t0 = tic;
+            while toc(t0) < sec
+                obj.cam.spot(1);
+                if obj.stopping('now'), return; end
+            end
+        end
+
+        % ---------------- brightness ----------------
+        function L = measureLight(obj)
+            % brightness per ms of exposure: mean and its standard error over
+            % nLight frames (from the cut-out around the spot, as for the
+            % recorded frames); exposure shortened first if the camera saturates
+            L = struct('b', NaN, 'sigma', NaN, 'exposure_ms', NaN, 'c', [NaN NaN], 'ok', false, 'ring', NaN);
+            [v, cs, nSat, ok, ring] = lightFrames();
+            if nSat > 0
+                obj.cam.autoExpose(obj.o.exposurePeak);
+                [v, cs, ~, ok, ring] = lightFrames();
+            end
+            L.b = mean(v); L.sigma = std(v) / sqrt(numel(v));
+            L.exposure_ms = obj.cam.exposure_ms;
+            L.ok = any(ok);
+            if L.ok, L.c = mean(cs(ok, :), 1); else, L.c = cs(end, :); end
+            L.ring = ring;
+
+            function [v, cs, nSat, ok, ring] = lightFrames()
+                n = obj.o.nLight;
+                v = zeros(n, 1); cs = NaN(n, 2); ok = false(n, 1); nS = zeros(n, 1);
+                for k = 1:n
+                    [c, q, img] = obj.cam.spot(1);
+                    ok(k) = (q.ok || startsWith(q.msg, 'saturated')) && all(isfinite(c));
+                    cc = c; if ~ok(k), cc = obj.lastC; end
+                    crop = obj.cutOut(img, cc);
+                    [~, qc] = ThorlabsCamera.spotCentroid(crop, false, obj.fullRaw * obj.sc^2);
+                    v(k) = qc.total / obj.cam.exposure_ms;
+                    cs(k, :) = c;
+                    nS(k) = nnz(img >= 0.98 * obj.fullRaw);
+                    if obj.stopping('now'), v = v(1:k); cs = cs(1:k, :); ok = ok(1:k); nS = nS(1:k); break; end
+                end
+                nSat = round(mean(nS));
+                [~, q] = obj.cam.spot(obj.o.nAvg);
+                ring = q.ringEven;
+                if ~isfinite(ring), ring = 1; end
+                if any(ok), obj.lastC = mean(cs(ok, :), 1); end
+            end
+        end
+
+        % ---------------- lasers ----------------
+        function ok = reachLasers(obj)
+            ok = ~isempty(obj.lasersObj) && ~isempty(obj.lasersWas);
+            if ok, return; end
+            try
+                if isempty(obj.lasersObj), obj.lasersObj = stedLasers(); end
+                L = obj.lasersObj;
+                obj.lasersWas = struct('green', logical(L.isOn('green')), 'sted', logical(L.isOn('sted')));
+                if isfield(L, 'fresh') && L.fresh, obj.lasersWas = struct('green', false, 'sted', true); end
+                ok = true;
+            catch err
+                obj.fatal = sprintf('the lasers could not be reached (%s)', err.message);
+                ok = false;
+            end
+        end
+
+        function setLasers(obj, green, sted)
+            % off first, then on (never both on in between)
+            L = obj.lasersObj;
+            if ~green, L.set('green', false); end
+            if ~sted, L.set('sted', false); end
+            if green, L.set('green', true); end
+            if sted, L.set('sted', true); end
+            t0 = tic;
+            while toc(t0) < obj.o.greenSettle_s, obj.cam.spot(1); end
+        end
+
+        function restoreLasers(obj)
+            if isempty(obj.lasersWas), return; end
+            try
+                obj.lasersObj.set('green', obj.lasersWas.green);
+                obj.lasersObj.set('sted', obj.lasersWas.sted);
+            catch
+            end
+        end
+
+        function [ok, msg] = greenCheck(obj)
+            % STED AOM off, green on: is the green spot green and on the target?
+            % If not, the camera stays live with the green on until "Check green
+            % again" finds it right (or STOP). Then green off, STED AOM on.
+            hdr = 'GREEN LASER  |  is the green spot on the target?';
+            obj.say(hdr, {'The STED AOM goes off and the green laser on, to see where the green spot is.', ...
+                sprintf('It must be green and within %.1f px of the target; if not, no alignment.', obj.o.greenTol_px)});
+            obj.stage('green laser check');
+            ok = false;
+            if ~obj.reachLasers(), msg = obj.fatal; obj.fatal = ''; return; end
+            try, obj.setLasers(true, false); catch err, msg = ['the green laser could not be switched on: ' err.message]; return; end
+            [ok, msg] = judge();
+            if ~ok
+                obj.ui.greenFix(true, msg);
+                while ~ok
+                    obj.say(hdr, {['NOT YET: ' msg '.'], 'Fix the green laser while watching the camera (the green + is the target), then press "Check green again". STOP = no alignment.'});
+                    a = '';
+                    while isempty(a)
+                        obj.cam.spotAuto(1);
+                        a = obj.ui.greenFixPoll();
+                        if obj.stopping('now'), a = 'stop'; end
+                    end
+                    if strcmp(a, 'stop'), msg = [msg '; stopped while fixing it']; break; end
+                    [ok, msg] = judge();
+                end
+                obj.ui.greenFix(false, '');
+            end
+            try, obj.setLasers(false, true); catch err, ok = false; msg = ['the STED AOM could not be switched back on: ' err.message]; end
+            obj.cam.autoExpose(obj.o.exposurePeak);
+            obj.say(hdr, {[upper(msg(1)) msg(2:end) ifelse(ok, ': OK. Green off, STED AOM on: the alignment starts.', '.')]});
+            obj.note('green check: %s', msg);
+
+            function [ok, msg] = judge()
+                ok = false;
+                obj.cam.autoExpose(obj.o.exposurePeak);
+                [c, q, img] = obj.cam.spot(obj.o.nAvg);
+                found = (q.ok || startsWith(q.msg, 'saturated')) && all(isfinite(c));
+                if ~found, msg = sprintf('no green spot seen (%s)', q.msg); return; end
+                if numel(obj.cam.bayer) == 4
+                    col = ThorlabsCamera.spotColour(img, obj.cam.bayer, c, max(8, 2.5 * q.radius));
+                    if col.greenRatio < obj.o.greenMinRatio
+                        msg = sprintf(['the spot is not green (green only %.1fx the brighter of red / blue): the green ' ...
+                            'laser may be off or the STED AOM still on'], col.greenRatio);
+                        return
+                    end
+                end
+                dist = norm(c - obj.target);
+                if dist > obj.o.greenTol_px
+                    msg = sprintf('the green spot is %.1f px from the target (x %+.1f, y %+.1f; limit %.1f px)', ...
+                        dist, c - obj.target, obj.o.greenTol_px);
+                else
+                    ok = true;
+                    msg = sprintf('the green spot is %.2f px from the target (limit %.1f px)', dist, obj.o.greenTol_px);
+                end
+            end
+        end
+
+        function V = greenVsSted(obj)
+            % after aligning: how far apart are the green and the STED spot centres?
+            V = struct('msg', '', 'dist', NaN, 'd', [NaN NaN]);
+            [cS, qS] = obj.cam.spot(obj.o.nAvg);
+            if ~qS.ok || ~obj.reachLasers(), V.msg = 'Green vs STED: not measured.'; obj.fatal = ''; return; end
+            obj.say('GREEN vs STED  |  how far apart are the two spots?', {'STED AOM off, green on, to see where the green spot is.'});
+            try
+                obj.setLasers(true, false);
+                exS = obj.cam.exposure_ms;
+                obj.cam.autoExpose(obj.o.exposurePeak);
+                [cG, qG] = obj.cam.spot(obj.o.nAvg);
+                obj.setLasers(false, true);
+                obj.cam.setExposure(exS);
+            catch err
+                V.msg = ['Green vs STED: the lasers could not be switched (' err.message ').'];
+                return
+            end
+            if ~((qG.ok || startsWith(qG.msg, 'saturated')) && all(isfinite(cG)))
+                V.msg = sprintf('Green vs STED: no green spot seen (%s).', qG.msg); return
+            end
+            V.d = cG - cS; V.dist = norm(V.d);
+            V.msg = sprintf('The green and STED spot centres are %.2f px apart (green minus STED: x %+.2f, y %+.2f px).', V.dist, V.d);
+        end
+
+        function S = lookLaser(obj, which)
+            % green on red: one laser on, the other off; where is its spot?
+            S = struct('ok', false, 'spot', [NaN NaN], 'msg', '');
+            obj.say(sprintf('GREEN ON RED  |  looking at the %s spot', which), ...
+                {sprintf('Switching the lasers (green %s, STED AOM %s) and setting the exposure.', ...
+                ifelse(strcmp(which, 'green'), 'on', 'off'), ifelse(strcmp(which, 'red'), 'on', 'off'))});
+            try
+                obj.setLasers(strcmp(which, 'green'), strcmp(which, 'red'));
+            catch err
+                S.msg = ['the lasers could not be switched: ' err.message]; return
+            end
+            for it = 1:8                                 % automatic exposure, never above maxExposure_ms
+                [~, ~, im] = obj.cam.spot(1);
+                v = sort(double(im(:)), 'descend');
+                pk = (v(5) - median(double(im(:)))) / obj.fullRaw;
+                if v(5) >= 0.98 * obj.fullRaw, want = obj.cam.exposure_ms / 4;
+                elseif abs(pk - obj.o.exposurePeak) < 0.15 * obj.o.exposurePeak, break;
+                else, want = obj.cam.exposure_ms * obj.o.exposurePeak / max(pk, 0.005);
+                end
+                want = min(want, obj.o.maxExposure_ms);
+                if want == obj.cam.exposure_ms
+                    if pk <= 0.05
+                        S.msg = sprintf('no %s light even at %.0f ms exposure', which, obj.o.maxExposure_ms); return
+                    end
+                    break
+                end
+                obj.cam.setExposure(want);
+            end
+            [c, q] = obj.cam.spot(obj.o.nAvg);
+            if ~((q.ok || startsWith(q.msg, 'saturated')) && all(isfinite(c)))
+                S.msg = sprintf('no %s spot on the camera (%s)', which, q.msg); return
+            end
+            S.spot = c; S.ok = true;
+            obj.note('%s spot at (%.1f, %.1f) px', which, c);
+        end
+
+        % ---------------- reporting ----------------
+        function showPoints(obj)
+            r = obj.rec;
+            good = r.ok & ~r.sat;
+            P = struct('s', zeros(0, 1), 'bPct', zeros(0, 1), 'ring', zeros(0, 1), 'pass', zeros(0, 1), ...
+                'startPct', 100 * obj.startPt(1) / max(obj.best, eps), 'startRing', obj.startPt(2));
+            if any(good)
+                uu = obj.lineDir(good);
+                s = ([r.cx r.cy] - obj.cRef) * uu';
+                P.s = s(good); P.bPct = 100 * r.b(good) / max(obj.best, eps);
+                P.ring = r.ringEven(good); P.pass = r.pass(good);
+            end
+            obj.ui.sweepPoints(P);
+        end
+
+        function showFit(obj, R)
+            F = R.fit;
+            k = 100 / max(obj.best, eps);
+            good = obj.rec.ok & ~obj.rec.sat & isfinite(obj.rec.s);
+            P = struct('s', obj.rec.s(good), 'bPct', k * obj.rec.b(good), 'ring', obj.rec.ringEven(good), ...
+                'pass', obj.rec.pass(good), 'startPct', k * obj.startPt(1), 'startRing', obj.startPt(2));
+            obj.ui.sweepPoints(P);
+            curve = zeros(0, 2);
+            if ~isempty(F.curve), curve = [F.curve(:, 1), k * F.curve(:, 2)]; end
+            obj.ui.sweepFit(struct('curve', curve, 'edges', F.edges, 'middle', F.middle, 'sigma', F.sigma, ...
+                'offFrac', R.offFrac, 'offsetSteps', R.offsetSteps, 'levelPct', k * F.level, 'msg', F.msg, ...
+                'axis', R.axis, 'round', R.round, 'kind', R.mode));
+        end
+
+        function say(obj, header, lines)
+            if ischar(lines), lines = {lines}; end
+            obj.ui.say(header, lines);
+        end
+
+        function stage(obj, txt)
+            obj.ui.stage(txt);
+        end
+
+        function note(obj, fmt, varargin)
+            line = sprintf(fmt, varargin{:});
+            obj.summaryLines{end + 1} = sprintf('%s  %s', datestr(now, 'HH:MM:SS'), line);
+            obj.ui.logLine(line);
+        end
+
+        function tf = stopping(obj, kind)
+            % true when STOP (or, without kind, also Finish round) was asked
+            k = obj.ui.stopKind();
+            if strcmp(k, 'now') || (strcmp(k, 'finish') && ~strcmp(obj.stopNow, 'now'))
+                obj.stopNow = k;
+            end
+            if nargin >= 2
+                tf = strcmp(obj.stopNow, kind);
+            else
+                tf = ~isempty(obj.stopNow) || ~isempty(obj.fatal);
+            end
+        end
+
+        function c = counter(obj)
+            p = obj.far.getPosition();
+            c = p(obj.axi);
+        end
+
+        function saveRound(obj, R)
+            if isempty(obj.runDir), return; end
+            rec = obj.rec; %#ok<PROPLC>
+            f = fullfile(obj.runDir, sprintf('%s%d_%s.mat', R.mode, R.round, R.axis));
+            save(f, 'R', 'rec', '-v7');
+            try, obj.ui.snapshot(strrep(f, '.mat', '.png')); catch, end
+        end
+
+        function writeSummary(obj, res)
+            if isempty(obj.runDir), return; end
+            try
+                save(fullfile(obj.runDir, 'result.mat'), 'res', '-v7');
+                fid = fopen(fullfile(obj.runDir, 'summary.txt'), 'w');
+                fprintf(fid, '%s\n', obj.summaryLines{:});
+                fclose(fid);
+                obj.ui.snapshot(fullfile(obj.runDir, 'end.png'));
+            catch
+            end
+        end
+    end
+
+    methods (Static)
+        function [farName, nearName] = pairNames(pair)
+            switch lower(pair)
+                case {'sted', 'red'}, farName = 'sted2'; nearName = 'sted1';
+                case 'green',         farName = 'green1'; nearName = 'green2';
+                otherwise, error('stedgui:pair', 'The pair must be ''sted'' or ''green''.');
+            end
+        end
+
+        function r = newRec()
+            r = struct('t', zeros(0, 1), 'pass', zeros(0, 1), 'dir', zeros(0, 1), 'cnt', zeros(0, 1), ...
+                'cx', zeros(0, 1), 'cy', zeros(0, 1), 'ok', false(0, 1), 'sat', false(0, 1), 'total', zeros(0, 1), ...
+                'b', zeros(0, 1), 'ringEven', zeros(0, 1), 'expo', zeros(0, 1), 'crop', {cell(0, 1)}, 's', zeros(0, 1));
+        end
+
+        function R = emptyRound()
+            L = struct('b', NaN, 'sigma', NaN, 'exposure_ms', NaN, 'c', [NaN NaN], 'ok', false, 'ring', NaN);
+            R = struct('round', 0, 'axis', '', 'mode', '', 'lightBefore', L, 'lightMiddle', L, 'lightAfter', L, ...
+                'edgeSteps', NaN, 'why', {{}}, 'nFrames', 0, 'fit', [], 'middle', NaN, 'sigma', NaN, 'fitMsg', '', ...
+                'offFrac', NaN, 'width', NaN, 'offsetSteps', NaN, 'possibleGain', NaN, 'answer', '', ...
+                'wentBack', false, 'centreSteps', [NaN NaN], 'gain', 0, 'improved', false, 'done', false);
+        end
+
+        function list = addRound(list, R)
+            if isempty(list), list = R; else, list(end + 1) = R; end
+        end
+    end
+end
+
+function v = ifelse(c, a, b)
+if c, v = a; else, v = b; end
+end

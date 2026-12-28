@@ -1,0 +1,80 @@
+function [o, help] = defaults(routine)
+% stedgui.defaults - the settings of one routine of the STED alignment
+% window, with the values the old command-line routines used.
+%
+%   [o, help] = stedgui.defaults(routine)
+%
+%   'align'       rounds of x and y until aligned (was alignStedBeam)
+%   'axis'        one axis, again while it gets brighter (was sweepAxis('x'))
+%   'check'       one look per axis, nothing changes (was checkStedAlignment)
+%   'steps'       small steps towards more light (was alignByBrightnessSteps)
+%   'greenOnRed'  the green spot onto the red one (was alignGreenOnRed)
+%   'centre'      the near mirror puts the spot on the target
+%
+% help.(name) says in a few words what each setting does (the window's
+% Settings tab shows it).
+
+if nargin < 1 || isempty(routine), routine = 'align'; end
+L = {
+    'routine',        routine,  'what is run'
+    'pair',           'sted',   'sted: sted2 walks, sted1 re-centres; green: green1 walks, green2 re-centres'
+    'axes',           'xy',     'xy = x and y rounds in turn; or only x / only y'
+    'edgeDrop',       0.15,     'an edge = where the spot is this much dimmer than the best of the round (0.15 = 15%)'
+    'edgeStep',       100,      'steps per move while walking to an edge'
+    'edgeMinStep',    20,       'the smallest step, close to an edge'
+    'maxSteps',       6000,     'never further than this many steps from where the round started'
+    'firstDir',       1,        'the first edge is looked for in this direction (+1 / -1)'
+    'fitDrop',        0.05,     'the middle is halfway between where the fit falls this much below its top'
+    'doneFrac',       0.05,     'aligned: the middle within this share of the scan width (0.05 = 5%)'
+    'donePx',         [],       'aligned: the middle within this many camera px (empty = use doneFrac)'
+    'maxRounds',      20,       'at most this many rounds'
+    'minGain',        0.01,     'brighter by more than this = improved; darker by more = go back (0.01 = 1%)'
+    'ask',            false,    'ask before the far mirror goes to the middle'
+    'centreFirst',    true,     'the near mirror centres the spot before the first round'
+    'centreTol_px',   0.5,      'how close the camera-guided moves bring the spot (camera px)'
+    'checkCentre_px', 2,        'check: the spot must be this close to the target (camera px)'
+    'settle_s',       0.3,      'wait after each move before the picture (s)'
+    'nAvg',           3,        'pictures averaged for one spot position'
+    'nLight',         10,       'pictures for one brightness measurement'
+    'exposurePeak',   0.5,      'automatic exposure: the peak at this share of full scale'
+    'cropHalf',       80,       'brightness from a cut-out this big around the spot (half width, in 2x2 pixel blocks)'
+    'greenFirst',     true,     'STED: first check that the green spot is on the target'
+    'greenTol_px',    2,        'the green spot must be this close to the target (camera px)'
+    'greenMinRatio',  2,        'the green spot''s green pixels at least this x its red / blue ones'
+    'greenAfter',     true,     'STED: afterwards, measure how far apart the green and STED spots are'
+    'greenSettle_s',  1,        'wait after switching a laser (s)'
+    'step',           100,      'brightness steps: far-mirror steps per move'
+    'stepGain',       0.0005,   'brightness steps: a move must gain at least this (0.0005 = 0.05%)'
+    'recheckEvery',   7,        'brightness steps: the curve again after this many moves'
+    'maxStepsPerAxis', 60,      'brightness steps: at most this many moves per axis and pass'
+    'maxPasses',      3,        'brightness steps: at most this many passes over the axes'
+    'checkRed',       true,     'green on red: look at the red spot first (else the target is used)'
+    'maxExposure_ms', 200,      'green on red: never a longer exposure than this (ms)'
+    'save',           true,     'save every round (pictures and data) in outDir'
+    'outDir',         'C:\lab\piezoMirrorCalibration', 'where runs are saved (a folder per run)'
+    };
+o = cell2struct(L(:, 2), L(:, 1), 1);
+help = cell2struct(L(:, 3), L(:, 1), 1);
+switch routine
+    case 'align'
+    case 'axis'
+        o.axes = 'x';
+        o.greenFirst = false; o.greenAfter = false;
+    case 'check'
+        o.edgeDrop = 0.3;
+        o.centreFirst = false;
+        o.greenFirst = false; o.greenAfter = false;
+    case 'steps'
+        o.settle_s = 0.5;
+        o.greenFirst = false; o.greenAfter = false;
+    case 'greenOnRed'
+        o.pair = 'green';
+        o.donePx = 2.5;
+        o.settle_s = 0.5;
+        o.greenFirst = false; o.greenAfter = false;
+    case 'centre'
+        o.greenFirst = false; o.greenAfter = false;
+    otherwise
+        error('stedgui:routine', 'Unknown routine "%s".', routine);
+end
+end

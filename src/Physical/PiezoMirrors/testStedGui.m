@@ -1,0 +1,293 @@
+function ok = testStedGui(outDir)
+% testStedGui - the STED alignment window (stedGui) on fake hardware: dummy
+% KIM101s (sted1/sted2, green1/green2), a dummy colour camera and a model of
+% the iris, as in testAlignStedBeam. The window is hidden; every routine is
+% run through it as START would, plus STOP, Finish round, a question, the
+% green check with a fix by hand, and moves by hand. Pictures of the window
+% are saved in outDir.
+%
+%   ok = testStedGui();               % pictures in a new temp folder
+%   ok = testStedGui('C:\some\dir');
+%
+% Model: the red spot on the camera = c0 + a1 + a2 (sted1 / sted2 tilts in
+% px); the beam at the iris = a1 + 3*a2 - irisCentre (sted2 is upstream: 3x
+% the lever). Brightness exp(-|d|^2 / (2*30^2)) ('peak', iris almost closed).
+% Green the same with green2 near / green1 far and its own iris. STED on =
+% the red spot; green on with STED off = the green spot.
+
+if nargin < 1 || isempty(outDir)
+    outDir = fullfile(tempdir, ['stedGuiTest_' datestr(now, 'yyyymmdd_HHMMSS')]);
+end
+if ~isfolder(outDir), mkdir(outDir); end
+set(0, 'DefaultFigureVisible', 'off');
+here = fileparts(mfilename('fullpath'));
+addpath(fullfile(here, '..', 'Camera'));
+PiezoMirrors.close();
+cleanup = onCleanup(@() PiezoMirrors.close());
+rng(11);
+nPass = 0; nFail = 0;
+
+% ---- the optics ----
+kUp   = [0.060 0.055 0.062 0.058  0.052 0.058 0.060 0.050];   % px per step, counter up / down, per channel
+kDown = [0.050 0.060 0.044 0.050  0.045 0.050 0.047 0.041];   % (1-4 sted1 x y, sted2 x y; 5-8 green1, green2)
+dirs  = [-1 0.05; 0.02 1; -0.75 0.66; -0.7 -0.72;  0.8 0.6; -0.6 0.8; 1 0.03; -0.02 1];
+dirs  = dirs ./ sqrt(sum(dirs .^ 2, 2));
+tilt = zeros(1, 8); last = zeros(1, 8);
+irisR = [0 0]; irisG = [0 0];
+LS = struct('green', false, 'sted', true);
+laserLog = {};
+fakeL = struct('set', @setLaser, 'isOn', @isOnLaser, 'fresh', false);
+nPoll = 0; askAnswer = 'middle'; confirmAnswer = 'yes';
+
+cfg.positionFile = '';
+cfg.controllers = {struct('nickname', 'sted', 'serial', 'simSted', 'dummy', true, 'stepRate', 2000), ...
+    struct('nickname', 'green', 'serial', 'simGreen', 'dummy', true, 'stepRate', 2000)};
+cfg.mirrors = { ...
+    struct('name', 'sted1', 'group', 'sted', 'controller', 'sted', 'channels', [1 2], 'maxSingleMove', 20000), ...
+    struct('name', 'sted2', 'group', 'sted', 'controller', 'sted', 'channels', [3 4], 'maxSingleMove', 20000, ...
+        'uradPerStep', 10 * [kUp(3) kDown(3); kUp(4) kDown(4)]), ...
+    struct('name', 'green1', 'group', 'green', 'controller', 'green', 'channels', [1 2], 'maxSingleMove', 20000, ...
+        'uradPerStep', 10 * [kUp(5) kDown(5); kUp(6) kDown(6)]), ...
+    struct('name', 'green2', 'group', 'green', 'controller', 'green', 'channels', [3 4], 'maxSingleMove', 20000)};
+cam = ThorlabsCamera(struct('dummy', true, 'spotFcn', @spot, 'exposure_ms', 1, 'width', 800, 'height', 600));
+c0 = [(cam.width + 1) / 2, (cam.height + 1) / 2];
+greenBase = c0 + [0.6 -0.4];
+
+w = stedGui('camera', cam, 'mirrors', cfg, 'lasers', fakeL, 'visible', false, 'answers', @answer, ...
+    'outDir', outDir, 'logDir', outDir);
+ctrlS = PiezoMirrors.get('sted1').controller;
+ctrlG = PiezoMirrors.get('green1').controller;
+resetOptics([18 -14], [0 0]);
+fast = struct('settle_s', 0, 'nAvg', 1, 'greenSettle_s', 0);
+pause(1.5);
+w.snapshot(fullfile(outDir, '01_idle.png'));
+check(~isempty(PiezoMirrors.getInstanceIfExists()) && numel(PiezoMirrors.getInstanceIfExists().mirrors) == 4, ...
+    'the window connected the four mirrors');
+
+% ---------------- 1. align (STED), green check first and green vs STED after ----------------
+laserLog = {};
+[~, b0, d0] = model('red');
+t0 = tic;
+res = w.start('align', fast);
+[p1, b1, d1] = model('red');
+check(res.ok && norm(d1) < 0.25 * norm(d0) && b1 > b0, sprintf(['align: %d rounds in %.0f s, beam at the iris %.1f -> %.1f ' ...
+    '(from its centre), brightness %.3f -> %.3f (%s)'], numel(res.rounds), toc(t0), norm(d0), norm(d1), b0, b1, res.stopReason));
+check(norm(p1 - c0) < 1, sprintf('align: the spot ends %.2f px from the target', norm(p1 - c0)));
+check(numel(laserLog) >= 8 && isequal(laserLog(1:4), {'sted off', 'green on', 'green off', 'sted on'}) && ...
+    isequal(laserLog(5:8), {'sted off', 'green on', 'green off', 'sted on'}) && ~LS.green && LS.sted, ...
+    sprintf('align: lasers %s; at the end green off, STED on', strjoin(laserLog, ', ')));
+check(isstruct(res.overlap) && abs(res.overlap.dist - norm(greenBase - p1)) < 0.3, ...
+    sprintf('align: green vs STED %.2f px (true %.2f)', res.overlap.dist, norm(greenBase - p1)));
+check(isfolder(res.runDir) && ~isempty(dir(fullfile(res.runDir, 'align1_x.png'))) && ...
+    ~isempty(dir(fullfile(res.runDir, 'align1_x.mat'))) && isfile(fullfile(res.runDir, 'summary.txt')), ...
+    sprintf('align: rounds saved in %s', res.runDir));
+w.snapshot(fullfile(outDir, '02_align_done.png'));
+
+% ---------------- 2. check: nothing changes ----------------
+[~, bB] = model('red');
+pS2 = PiezoMirrors.get('sted2').getPosition();
+res = w.start('check', fast);
+[pA, bA] = model('red');
+check(res.ok && numel(res.rounds) == 2 && strcmp(res.verdict, 'ALIGNED'), sprintf('check after align: %s (%s)', ...
+    res.verdict, strjoin(res.lines, ' ')));
+check(abs(bA / bB - 1) < 0.03 && norm(pA - c0) < 2, sprintf(['check: brightness %.1f%% of before, spot %.2f px from ' ...
+    'the target, sted2 moved %s steps net'], 100 * bA / bB, norm(pA - c0), mat2str(PiezoMirrors.get('sted2').getPosition() - pS2)));
+w.snapshot(fullfile(outDir, '03_check.png'));
+
+% ---------------- 3. one axis (y) ----------------
+irisR = irisR + [0 9];
+[~, b0, d0] = model('red');
+res = w.start('axis', mergeS(fast, struct('axes', 'y')));
+[~, b1, d1] = model('red');
+check(res.ok && all([res.rounds.axis] == 'y') && abs(d1(2)) < abs(d0(2)) && b1 > b0, ...
+    sprintf('one axis y: %d rounds, iris y %.1f -> %.1f, brightness %.3f -> %.3f (%s)', numel(res.rounds), ...
+    d0(2), d1(2), b0, b1, res.stopReason));
+
+% ---------------- 4. brightness steps ----------------
+irisR = irisR + [20 -15];
+[~, b0] = model('red');
+res = w.start('steps', fast);
+[~, b1] = model('red');
+check(res.ok && b1 > b0 && res.lightEnd > res.lightStart && size(res.steps, 1) >= 2, ...
+    sprintf('brightness steps: %d moves, brightness %.4f -> %.4f (%s)', size(res.steps, 1), b0, b1, res.stopReason));
+w.snapshot(fullfile(outDir, '04_steps.png'));
+
+% ---------------- 5. green onto red ----------------
+greenBase = c0 + [22 -15];
+irisG = irisG + [10 8];
+pR = model('red');
+pG0 = model('green');
+laserLog = {};
+res = w.start('greenOnRed', fast);
+pG = model('green');
+check(res.ok && norm(pG - pR) < 2.5, sprintf('green onto red: %.1f -> %.2f px apart (result says %.2f; %s)', ...
+    norm(pG0 - pR), norm(pG - pR), res.dist_px, res.stopReason));
+check(~LS.green && LS.sted, sprintf('green onto red: lasers back to STED on, green off (%s)', strjoin(laserLog, ', ')));
+w.snapshot(fullfile(outDir, '05_green_on_red.png'));
+
+% ---------------- 6. centre the spot ----------------
+w.mirrors.selectMirror('sted1');
+w.mirrors.moveBy([300 -200]);
+waitMove();
+pOff = model('red');
+res = w.start('centre', fast);
+pC = model('red');
+check(res.ok && norm(pC - c0) <= 0.6, sprintf('centre: %.1f -> %.2f px from the target', norm(pOff - c0), norm(pC - c0)));
+
+% ---------------- 7. STOP during a run ----------------
+irisR = irisR + [12 -10];
+tm = timer('StartDelay', 4, 'TimerFcn', @(~, ~) w.pressStop());
+start(tm);
+res = w.start('align', fast);
+delete(tm);
+moving = any(ctrlS.isMoving(1:4)) || any(ctrlG.isMoving(1:4));
+check(~res.ok && contains(res.stopReason, 'STOP') && ~moving && ~w.busy, ...
+    sprintf('STOP: "%s", nothing moving afterwards', res.stopReason));
+w.snapshot(fullfile(outDir, '07_stopped.png'));
+
+% ---------------- 8. Finish round ----------------
+tm = timer('StartDelay', 3, 'TimerFcn', @(~, ~) w.pressFinish());
+start(tm);
+res = w.start('align', mergeS(fast, struct('greenFirst', false, 'greenAfter', false)));
+delete(tm);
+check(numel(res.rounds) == 1 && contains(res.stopReason, 'Finish round'), ...
+    sprintf('Finish round: %d round, "%s"', numel(res.rounds), res.stopReason));
+
+% ---------------- 9. a question: back instead of the middle ----------------
+askAnswer = 'back';
+[~, ~, dBefore] = model('red');
+res = w.start('axis', mergeS(fast, struct('ask', true, 'axes', 'x')));
+askAnswer = 'middle';
+[~, ~, dAfter] = model('red');
+check(numel(res.rounds) == 1 && strcmp(res.rounds(1).answer, 'back') && norm(dAfter - dBefore) < 2, ...
+    sprintf('ask -> back: %d round, answer %s, the beam at the iris ends %.2f px from where it was', ...
+    numel(res.rounds), res.rounds(1).answer, norm(dAfter - dBefore)));
+
+% ---------------- 10. green check: off, fixed by hand, then on ----------------
+setGreenAt(c0 + [6 4]);
+nPoll = 0;
+laserLog = {};
+res = w.start('align', mergeS(fast, struct('maxRounds', 1, 'greenAfter', false)));
+check(contains(res.green, 'from the target (limit') && nPoll >= 3 && ~LS.green && LS.sted && ~isempty(res.rounds), ...
+    sprintf('green check: fixed after %d looks: %s', nPoll, res.green));
+
+% ---------------- 11. moves by hand ----------------
+w.mirrors.selectMirror('green2');
+p0 = PiezoMirrors.get('green2').getPosition();
+w.mirrors.moveBy([150 -80]);
+waitMove();
+check(isequal(PiezoMirrors.get('green2').getPosition() - p0, [150 -80]), 'by hand: green2 moved [150 -80]');
+confirmAnswer = 'no';
+w.mirrors.moveBy([3000 0]);
+waitMove();
+confirmAnswer = 'yes';
+check(isequal(PiezoMirrors.get('green2').getPosition() - p0, [150 -80]), 'by hand: a 3000-step move asked first; "no" = no move');
+
+w.snapshot(fullfile(outDir, '11_end.png'));
+delete(w);
+delete(cam);
+fprintf('\n%d passed, %d failed. Pictures in %s\n', nPass, nFail, outDir);
+ok = nFail == 0;
+if ok, fprintf('ALL CHECKS PASSED\n'); end
+
+    % ================= the fake hardware =================
+    function resetOptics(irisStartR, irisStartG)
+        tilt = zeros(1, 8);
+        last = [ctrlS.getPosition(1:4) ctrlG.getPosition(1:4)];
+        irisR = -irisStartR;
+        irisG = -irisStartG;
+    end
+
+    function [p, b, d, L1, L2] = model(which)
+        if strcmp(which, 'red')
+            a1 = tilt(1) * dirs(1, :) + tilt(2) * dirs(2, :);     % sted1 (near)
+            a2 = tilt(3) * dirs(3, :) + tilt(4) * dirs(4, :);     % sted2 (far)
+            p = c0 + a1 + a2;
+            d = (a1 + 3 * a2) - irisR;
+        else
+            a2 = tilt(5) * dirs(5, :) + tilt(6) * dirs(6, :);     % green1 (far)
+            a1 = tilt(7) * dirs(7, :) + tilt(8) * dirs(8, :);     % green2 (near)
+            p = greenBase + a1 + a2;
+            d = (a1 + 3 * a2) - irisG;
+        end
+        b = exp(-norm(d)^2 / (2 * 30^2));
+        L1 = lopOf(d, 80); L2 = lopOf(d, 50);
+    end
+
+    function setGreenAt(pos)
+        % the green spot (with the green mirrors where they are now) at pos
+        greenBase = pos - (tilt(5) * dirs(5, :) + tilt(6) * dirs(6, :) + tilt(7) * dirs(7, :) + tilt(8) * dirs(8, :));
+    end
+
+    function L = lopOf(d, D)
+        r = norm(d);
+        if r == 0, L = [0 0]; return; end
+        L = d / r * min(1, (r / D)^2);
+    end
+
+    function out = spot()
+        cnt = [ctrlS.getPosition(1:4) ctrlG.getPosition(1:4)];
+        dlt = cnt - last;
+        tilt = tilt + max(dlt, 0) .* kUp + min(dlt, 0) .* kDown;
+        last = cnt;
+        if LS.sted
+            [p, b, ~, L1, L2] = model('red');
+            out = [p b * (1 + 0.005 * randn) 1 1 0 0.08 L1 0.04 L2];
+        elseif LS.green
+            [p, b, ~, L1, L2] = model('green');
+            out = [p 0.7 * b * (1 + 0.005 * randn) 1 1 0 0.08 L1 0.04 L2 1];
+        else
+            out = [c0 0 1 1];
+        end
+    end
+
+    function setLaser(which, tf)
+        LS.(lower(which)) = logical(tf);
+        laserLog{end + 1} = sprintf('%s %s', lower(which), ifelseT(tf, 'on', 'off'));
+    end
+
+    function tf = isOnLaser(which)
+        tf = LS.(lower(which));
+    end
+
+    function a = answer(kind, ~, ~)
+        switch kind
+            case 'confirm', a = confirmAnswer;
+            case 'ask', a = askAnswer;
+            case 'greenFix'
+                nPoll = nPoll + 1;
+                a = '';
+                if nPoll == 3, setGreenAt(c0 + [0.4 0.3]); end
+                if nPoll >= 3, a = 'again'; end
+                if nPoll > 50, a = 'stop'; end
+            otherwise, a = '';
+        end
+    end
+
+    function waitMove()
+        t = tic;
+        while ~isempty(w.mirrors.moving) && toc(t) < 20
+            pause(0.1);
+            w.mirrors.tick();
+        end
+        pause(0.3);
+    end
+
+    function s = mergeS(a, b)
+        s = a;
+        f = fieldnames(b);
+        for k = 1:numel(f), s.(f{k}) = b.(f{k}); end
+    end
+
+    function v = ifelseT(c, a, b)
+        if c, v = a; else, v = b; end
+    end
+
+    function check(cond, msg)
+        if cond
+            nPass = nPass + 1; fprintf('  ok    %s\n', msg);
+        else
+            nFail = nFail + 1; fprintf('  FAIL  %s\n', msg);
+        end
+    end
+end

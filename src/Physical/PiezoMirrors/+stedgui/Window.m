@@ -1,0 +1,902 @@
+classdef Window < handle
+    % stedgui.Window - the STED alignment window: the camera, the sweep
+    % graphs and the piezo mirrors in one window. Open it with stedGui.
+    %
+    %   top        what is happening now (bold), the question buttons when the
+    %              run asks something, "Finish round" and STOP (Esc)
+    %   run bar    what to run (routine, laser, axes, the common settings) and START
+    %   left       the live camera (target = the crosshair, spot = the cyan +,
+    %              during a round its path)
+    %   middle     the graphs (stedgui.Graphs)
+    %   right      side tabs: Mirrors (counters, moves by hand, saved positions),
+    %              Settings (every other setting), Log
+    %
+    % Options (name, value), for tests and special cases:
+    %   'camera'   a ThorlabsCamera, or a struct for ThorlabsCamera(struct) ([] = the real camera)
+    %   'mirrors'  json file or struct for PiezoMirrors.init (default: the setup json)
+    %   'groups'   mirror groups to connect (default {'sted', 'green'})
+    %   'lasers'   a stand-in for stedLasers() ([] = the real lasers, reached when needed)
+    %   'visible'  false = hidden (tests)
+    %   'answers'  @(kind, text, choices) -> choice: answers questions and
+    %              confirmations instead of the buttons (tests)
+    %   'outDir', 'logDir'
+
+    properties (Constant)
+        TICK_S = 0.25
+    end
+
+    properties
+        logDir = 'C:\lab'
+    end
+
+    properties (SetAccess = private)
+        fig
+        cam = []
+        target = [NaN NaN]              % camera px: the sensor centre
+        busy = false
+        lastResult = []
+        graphs
+        mirrors                         % stedgui.MirrorPanel
+    end
+
+    properties (Access = private)
+        ui = struct()
+        tmr = []
+        tickN = 0
+        stopFlag = ''
+        answer = ''
+        answerFcn = []
+        lasers = []
+        outDir = ''
+        ownCam = false
+        oldOnSpot = []
+        tDraw; tDrawnow; tCounters
+        img = []
+        spotC = [NaN NaN]
+        spotQ = []
+        path = zeros(0, 2)
+        crop = []
+        overrides = struct()
+        runTarget = []
+        greenMsg = ''
+        closeAfterRun = false
+        lastTickErr = ''
+    end
+
+    properties (Constant, Access = private)
+        ROUTINES = {'align', 'axis', 'check', 'steps', 'greenOnRed', 'centre'}
+        ROUTINE_LABELS = {'Align (x and y rounds)', 'One axis', 'Check (nothing changes)', ...
+            'Brightness steps', 'Green onto red', 'Centre the spot'}
+        RUNBAR = {'routine', 'pair', 'axes', 'edgeDrop', 'doneFrac', 'maxRounds', 'ask', 'greenFirst', 'greenAfter', 'save'}
+        C_IDLE = [0.95 0.95 0.95]; C_RUN = [0.90 0.94 1.00]; C_ASK = [1.00 0.95 0.82]
+        C_OK = [0.88 0.96 0.89]; C_BAD = [1.00 0.90 0.89]
+    end
+
+    methods
+        function obj = Window(varargin)
+            p = inputParser;
+            p.addParameter('camera', []);
+            p.addParameter('mirrors', PiezoMirrorGui.DEFAULT_JSON);
+            p.addParameter('groups', {'sted', 'green'});
+            p.addParameter('lasers', []);
+            p.addParameter('visible', true);
+            p.addParameter('answers', []);
+            p.addParameter('outDir', '');
+            p.addParameter('logDir', 'C:\lab');
+            p.parse(varargin{:});
+            a = p.Results;
+            obj.lasers = a.lasers;
+            obj.answerFcn = a.answers;
+            obj.outDir = a.outDir;
+            obj.logDir = a.logDir;
+            obj.tDraw = tic; obj.tDrawnow = tic; obj.tCounters = tic;
+            obj.build(a.mirrors, a.groups);
+            obj.log('STED alignment window opened');
+            obj.openCamera(a.camera);
+            obj.mirrors.connect();
+            obj.onRoutine();
+            obj.say('READY', {'Pick what to run in the bar above and press START. STOP (or Esc) stops everything at once.'}, obj.C_IDLE);
+            if a.visible, obj.fig.Visible = 'on'; end
+            obj.startTimer();
+        end
+
+        function delete(obj)
+            obj.killTimer();
+            obj.releaseCamera();
+            if ~isempty(obj.fig) && isvalid(obj.fig), delete(obj.fig); end
+        end
+
+        % ---------------- what the buttons do (also for tests) ----------------
+        function res = start(obj, routine, changes)
+            % Runs a routine as START does. routine: one of the routine names
+            % ('' = the one picked); changes: struct of settings for this run.
+            if nargin >= 2 && ~isempty(routine), obj.setRoutine(routine); end
+            if nargin < 3, changes = struct(); end
+            res = obj.runRoutine(changes);
+        end
+
+        function pressStop(obj)
+            obj.onStop();
+        end
+
+        function pressFinish(obj)
+            obj.onFinish();
+        end
+
+        function setRoutine(obj, routine)
+            k = find(strcmp(obj.ROUTINES, routine), 1);
+            if isempty(k), error('stedgui:routine', 'Unknown routine "%s".', routine); end
+            obj.ui.routine.Value = routine;
+            obj.onRoutine();
+        end
+
+        function setRunBar(obj, name, value)
+            % one field of the run bar, as if typed (tests)
+            switch name
+                case 'pair', obj.ui.pair.Value = value;
+                case 'axes', obj.ui.axes.Value = value;
+                case 'edgeDrop', obj.ui.edge.Value = round(100 * (1 - value));
+                case 'doneFrac', obj.ui.done.Value = 100 * value;
+                case 'maxRounds', obj.ui.rounds.Value = value;
+                case 'ask', obj.ui.ask.Value = value;
+                case 'greenFirst', obj.ui.greenFirst.Value = value;
+                case 'greenAfter', obj.ui.greenAfter.Value = value;
+                case 'save', obj.ui.save.Value = value;
+            end
+        end
+
+        function snapshot(obj, file)
+            % the whole window as a picture
+            drawnow;
+            exportapp(obj.fig, file);
+        end
+
+        function stopMirrors(obj)
+            % every mirror and every controller stops now
+            inst = PiezoMirrors.getInstanceIfExists();
+            if isempty(inst), return; end
+            for k = 1:numel(inst.mirrors), try, inst.mirrors{k}.stop(); catch, end, end
+            for k = 1:numel(inst.controllers), try, inst.controllers{k}.stop(); catch, end, end
+            obj.mirrors.stopped();
+        end
+
+        % ---------------- for the side panel ----------------
+        function log(obj, fmt, varargin)
+            % the Log tab and C:\lab\piezoMirrorGuiLog.txt (same format as the old mirror window)
+            line = sprintf(['%s  ' fmt], datestr(now, 'HH:MM:SS'), varargin{:});
+            obj.addLog(line);
+            fid = fopen(fullfile(obj.logDir, 'piezoMirrorGuiLog.txt'), 'a');
+            if fid >= 0
+                fprintf(fid, '%s  %s\n', datestr(now, 'yyyy-mm-dd'), line);
+                fclose(fid);
+            end
+        end
+
+        function alert(obj, msg)
+            obj.log('%s', msg);
+            if isempty(obj.answerFcn) && strcmp(obj.fig.Visible, 'on')
+                uialert(obj.fig, msg, 'STED alignment');
+            end
+        end
+
+        function ok = confirm(obj, msg, title)
+            if ~isempty(obj.answerFcn)
+                a = obj.answerFcn('confirm', msg, {'yes', 'no'});
+                ok = strcmp(a, 'yes');
+                obj.log('%s -> %s (automatic answer)', msg, a);
+                return
+            end
+            if ~strcmp(obj.fig.Visible, 'on'), ok = true; return; end
+            s = uiconfirm(obj.fig, msg, title, 'Options', {'Yes', 'Cancel'}, 'DefaultOption', 2, 'CancelOption', 2);
+            ok = strcmp(s, 'Yes');
+        end
+
+        % =====================================================================
+        % what the engine (stedgui.Aligner) calls
+        % =====================================================================
+        function say(obj, header, lines, colour)
+            if ischar(lines), lines = {lines}; end
+            obj.ui.header.Text = header;
+            obj.ui.detail.Text = strjoin(lines, newline);
+            if nargin >= 4, obj.setStatusColour(colour); end
+            drawnow limitrate;
+        end
+
+        function stage(obj, txt)
+            obj.ui.stage.Text = txt;
+        end
+
+        function logLine(obj, line)
+            obj.addLog(sprintf('%s     %s', datestr(now, 'HH:MM:SS'), line));
+        end
+
+        function roundStart(obj, info)
+            obj.path = zeros(0, 2);
+            obj.graphs.roundStart(info);
+        end
+
+        function sweepPoints(obj, P)
+            obj.graphs.points(P);
+            drawnow limitrate;
+        end
+
+        function sweepFit(obj, F)
+            obj.graphs.fit(F);
+            drawnow limitrate;
+        end
+
+        function landed(obj, L)
+            obj.graphs.landed(L);
+        end
+
+        function roundEnd(obj, R)
+            obj.graphs.roundEnd(R);
+            drawnow limitrate;
+        end
+
+        function stepDone(obj, S)
+            obj.graphs.stepDone(S);
+            drawnow limitrate;
+        end
+
+        function setTarget(obj, c)
+            obj.runTarget = c;
+        end
+
+        function k = stopKind(obj)
+            if toc(obj.tDrawnow) > 0.1
+                drawnow;
+                obj.tDrawnow = tic;
+            end
+            k = obj.stopFlag;
+        end
+
+        function a = ask(obj, question, keys, labels)
+            % a question in the status bar, answered with its buttons; the
+            % camera stays live meanwhile. STOP = the last choice.
+            obj.log('Question: %s', question);
+            if ~isempty(obj.answerFcn)
+                a = obj.answerFcn('ask', question, keys);
+                obj.log('Answer: %s (automatic)', a);
+                return
+            end
+            hdr = obj.ui.header.Text;
+            obj.say('QUESTION', {question}, obj.C_ASK);
+            obj.showButtons(labels, keys);
+            a = '';
+            while isempty(a)
+                if strcmp(obj.stopFlag, 'now'), a = keys{end}; break; end
+                obj.liveFrame();
+                drawnow; pause(0.03);
+                a = obj.answer;
+            end
+            obj.answer = '';
+            obj.showButtons({}, {});
+            obj.say(hdr, {sprintf('Answer: %s', a)}, obj.C_RUN);
+            obj.log('Answer: %s', a);
+        end
+
+        function greenFix(obj, on, msg)
+            obj.greenMsg = msg;
+            if on
+                obj.showButtons({'Check green again'}, {'again'});
+                obj.setStatusColour(obj.C_ASK);
+            else
+                obj.showButtons({}, {});
+                obj.setStatusColour(obj.C_RUN);
+            end
+        end
+
+        function a = greenFixPoll(obj)
+            % '' = not yet, 'again' = check now, 'stop'
+            if ~isempty(obj.answerFcn)
+                a = obj.answerFcn('greenFix', obj.greenMsg, {'again', 'stop'});
+                return
+            end
+            drawnow; pause(0.05);
+            a = obj.answer; obj.answer = '';
+            if strcmp(obj.stopFlag, 'now'), a = 'stop'; end
+        end
+
+        function finished(obj, ok, lines)
+            if strcmp(obj.stopFlag, 'now')
+                hdr = 'STOPPED  |  the mirrors stay where they are'; col = obj.C_BAD;
+            elseif ok
+                hdr = 'DONE'; col = obj.C_OK;
+            else
+                hdr = 'ENDED'; col = obj.C_BAD;
+            end
+            obj.say(sprintf('%s  |  %s', hdr, obj.routineLabel()), lines, col);
+            obj.stage('');
+            for k = 1:numel(lines), obj.log('%s', lines{k}); end
+        end
+    end
+
+    % =====================================================================
+    methods (Access = private)
+        function build(obj, mirrorSrc, groups)
+            obj.fig = uifigure('Name', 'STED alignment', 'Tag', 'stedGui', 'Visible', 'off', ...
+                'Position', [10 40 1880 990], 'Color', [0.976 0.976 0.976], ...
+                'KeyPressFcn', @(~, e) obj.onKey(e), 'CloseRequestFcn', @(~, ~) obj.onClose());
+            obj.fig.UserData = obj;
+            g = uigridlayout(obj.fig, [3 1], 'RowHeight', {100, 40, '1x'}, 'Padding', [8 8 8 8], 'RowSpacing', 6, ...
+                'BackgroundColor', obj.fig.Color);
+
+            % ---- status bar ----
+            sb = uigridlayout(g, [1 4], 'ColumnWidth', {'1x', 0, 140, 170}, 'Padding', [12 6 8 6], 'ColumnSpacing', 10);
+            obj.ui.sb = sb;
+            % what is happening (bold) and the step now (small, right), the details below
+            st = uigridlayout(sb, [2 2], 'RowHeight', {26, '1x'}, 'ColumnWidth', {'1x', '0.8x'}, 'Padding', 0, ...
+                'RowSpacing', 2, 'BackgroundColor', sb.BackgroundColor);
+            obj.ui.stGrid = st;
+            obj.ui.header = uilabel(st, 'Text', '', 'FontSize', 17, 'FontWeight', 'bold', 'FontColor', [0.1 0.1 0.1]);
+            obj.ui.stage = uilabel(st, 'Text', '', 'FontSize', 12, 'FontAngle', 'italic', 'FontColor', [0.35 0.35 0.35], ...
+                'HorizontalAlignment', 'right');
+            obj.ui.detail = uilabel(st, 'Text', '', 'FontSize', 13, 'WordWrap', 'on', 'VerticalAlignment', 'top', ...
+                'FontColor', [0.1 0.1 0.1]);
+            obj.ui.detail.Layout.Column = [1 2];
+            qb = uigridlayout(sb, [2 1], 'Padding', 0, 'RowSpacing', 6, 'BackgroundColor', sb.BackgroundColor);
+            obj.ui.qGrid = qb;
+            obj.ui.q = gobjects(1, 2);
+            for k = 1:2
+                obj.ui.q(k) = uibutton(qb, 'Text', '', 'FontSize', 13, 'FontWeight', 'bold', 'Visible', 'off', ...
+                    'ButtonPushedFcn', @(b, ~) obj.onAnswer(b));
+            end
+            obj.ui.finish = uibutton(sb, 'Text', 'Finish round', 'FontSize', 13, 'Enable', 'off', ...
+                'Tooltip', 'Ends the scan now, finishes this round (middle, re-centre), then stops', ...
+                'ButtonPushedFcn', @(~, ~) obj.onFinish());
+            obj.ui.stop = uibutton(sb, 'Text', 'STOP   (Esc)', 'FontSize', 20, 'FontWeight', 'bold', ...
+                'BackgroundColor', [0.863 0.235 0.239], 'FontColor', [1 1 1], ...
+                'Tooltip', 'Stops every mirror at once; a run ends where it is', 'ButtonPushedFcn', @(~, ~) obj.onStop());
+
+            % ---- run bar ----
+            w = {54, 190, 44, 175, 36, 76, 54, 60, 62, 92, 58, 70, 50, 56, 82, 100, 116, 52, '1x', 130, 104};
+            rb = uigridlayout(g, [1 numel(w)], 'ColumnWidth', w, 'Padding', [8 4 8 4], 'ColumnSpacing', 4, ...
+                'BackgroundColor', [1 1 1]);
+            obj.ui.rb = rb;
+            uilabel(rb, 'Text', 'Routine', 'FontWeight', 'bold');
+            obj.ui.routine = uidropdown(rb, 'Items', obj.ROUTINE_LABELS, 'ItemsData', obj.ROUTINES, ...
+                'ValueChangedFcn', @(~, ~) obj.onRoutine());
+            uilabel(rb, 'Text', 'Laser', 'HorizontalAlignment', 'right');
+            obj.ui.pair = uidropdown(rb, 'Items', {'STED (sted2, sted1)', 'Green (green1, green2)'}, ...
+                'ItemsData', {'sted', 'green'}, 'ValueChangedFcn', @(~, ~) obj.onPair(), ...
+                'Tooltip', 'The first mirror walks the beam through the iris, the second keeps the spot on the target');
+            uilabel(rb, 'Text', 'Axes', 'HorizontalAlignment', 'right');
+            obj.ui.axes = uidropdown(rb, 'Items', {'x and y', 'x', 'y'}, 'ItemsData', {'xy', 'x', 'y'});
+            uilabel(rb, 'Text', 'Edge at', 'HorizontalAlignment', 'right');
+            obj.ui.edge = uispinner(rb, 'Value', 85, 'Limits', [50 98], 'Step', 5, ...
+                'Tooltip', 'An edge = where the spot has this much of the round''s best brightness');
+            uilabel(rb, 'Text', '% of best');
+            uilabel(rb, 'Text', 'Aligned below', 'HorizontalAlignment', 'right');
+            obj.ui.done = uispinner(rb, 'Value', 5, 'Limits', [0.5 50], 'Step', 1, ...
+                'Tooltip', 'Aligned on an axis when the middle is this close to where the round started');
+            uilabel(rb, 'Text', '% of width');
+            uilabel(rb, 'Text', 'Rounds', 'HorizontalAlignment', 'right');
+            obj.ui.rounds = uispinner(rb, 'Value', 20, 'Limits', [1 100], 'Step', 1, 'RoundFractionalValues', 'on', ...
+                'Tooltip', 'At most this many rounds');
+            obj.ui.ask = uicheckbox(rb, 'Text', 'Ask first', 'Tooltip', 'Ask before the far mirror goes to the middle');
+            obj.ui.greenFirst = uicheckbox(rb, 'Text', 'Green check', 'Value', true, ...
+                'Tooltip', 'STED: before the rounds, check that the green spot is on the target');
+            obj.ui.greenAfter = uicheckbox(rb, 'Text', 'Green vs STED', 'Value', true, ...
+                'Tooltip', 'STED: after the rounds, measure how far apart the green and STED spots are');
+            obj.ui.save = uicheckbox(rb, 'Text', 'Save', 'Value', true, ...
+                'Tooltip', 'Save every round (pictures and data) in C:\lab\piezoMirrorCalibration');
+            uilabel(rb, 'Text', '');
+            obj.ui.start = uibutton(rb, 'Text', 'START', 'FontSize', 15, 'FontWeight', 'bold', ...
+                'BackgroundColor', [0.039 0.675 0.137], 'FontColor', [1 1 1], 'ButtonPushedFcn', @(~, ~) obj.runRoutine(struct()));
+            obj.ui.side = uibutton(rb, 'state', 'Text', 'Side panel', 'Value', true, ...
+                'ValueChangedFcn', @(~, ~) obj.onSide(), 'Tooltip', 'Show / hide the mirrors, settings and log');
+
+            % ---- camera | graphs | side tabs ----
+            cg = uigridlayout(g, [1 3], 'ColumnWidth', {'1x', '1.05x', 360}, 'Padding', 0, 'ColumnSpacing', 8, ...
+                'BackgroundColor', obj.fig.Color);
+            obj.ui.cg = cg;
+            obj.buildCamera(cg);
+            obj.graphs = stedgui.Graphs(cg);
+            tg = uitabgroup(cg);
+            tM = uitab(tg, 'Title', 'Mirrors');
+            tS = uitab(tg, 'Title', 'Settings');
+            tL = uitab(tg, 'Title', 'Log');
+            obj.mirrors = stedgui.MirrorPanel(tM, obj, mirrorSrc, groups);
+            obj.buildSettings(tS);
+            lg = uigridlayout(tL, [1 1], 'Padding', [6 6 6 6]);
+            obj.ui.log = uitextarea(lg, 'Editable', 'off', 'FontSize', 11, 'Value', {''});
+        end
+
+        function buildCamera(obj, parent)
+            % buttons and the spot line on top, the picture below (no panel: the
+            % window picture (exportapp) then matches the window)
+            cgr = uigridlayout(parent, [2 1], 'RowHeight', {30, '1x'}, 'Padding', [6 4 6 4], 'RowSpacing', 4, ...
+                'BackgroundColor', [1 1 1]);
+            ax = uiaxes(cgr);
+            ax.Layout.Row = 2;
+            ax.Toolbar.Visible = 'off';
+            disableDefaultInteractivity(ax);
+            set(ax, 'XTick', [], 'YTick', [], 'YDir', 'reverse', 'DataAspectRatio', [1 1 1], 'Color', [0 0 0], ...
+                'XColor', 'none', 'YColor', 'none', 'NextPlot', 'add');
+            obj.ui.ax = ax;
+            obj.ui.img = image(ax, 'CData', zeros(2, 2, 3), 'XData', [1 2], 'YData', [1 2]);
+            obj.ui.tgtH = line(ax, NaN, NaN, 'Color', [1 1 1], 'LineStyle', ':', 'LineWidth', 1);
+            obj.ui.tgtV = line(ax, NaN, NaN, 'Color', [1 1 1], 'LineStyle', ':', 'LineWidth', 1);
+            obj.ui.tgtC = line(ax, NaN, NaN, 'Color', [1 1 1], 'Marker', 'o', 'MarkerSize', 16, 'LineStyle', 'none', 'LineWidth', 1);
+            obj.ui.path = line(ax, NaN, NaN, 'Color', [0.2 0.85 1], 'LineWidth', 1);
+            obj.ui.spot = line(ax, NaN, NaN, 'Color', [0.2 0.85 1], 'Marker', '+', 'MarkerSize', 18, 'LineStyle', 'none', 'LineWidth', 1.6);
+            % the spot line: text in the picture's top-left corner (drawn with the picture)
+            obj.ui.camInfo = text(ax, 0.012, 0.988, 'No camera', 'Units', 'normalized', 'VerticalAlignment', 'top', ...
+                'FontSize', 12, 'Color', [1 1 1], 'BackgroundColor', [0 0 0], 'Margin', 3, 'Interpreter', 'none');
+            r = uigridlayout(cgr, [1 9], 'ColumnWidth', {40, 110, 64, 70, 24, 80, 120, '1x', 100}, 'Padding', 0, ...
+                'ColumnSpacing', 6, 'BackgroundColor', [1 1 1]);
+            r.Layout.Row = 1;
+            uilabel(r, 'Text', 'Zoom');
+            pm = char(177);
+            obj.ui.zoom = uidropdown(r, 'Items', {[pm '40 px'], [pm '80 px'], [pm '160 px'], [pm '320 px'], ...
+                'whole camera'}, 'ItemsData', {40, 80, 160, 320, Inf}, 'Value', 160, ...
+                'ValueChangedFcn', @(~, ~) obj.redraw());
+            uilabel(r, 'Text', 'Exposure', 'HorizontalAlignment', 'right');
+            obj.ui.expo = uieditfield(r, 'numeric', 'Value', 1, 'Limits', [0.01 5000], 'ValueDisplayFormat', '%.3g', ...
+                'ValueChangedFcn', @(~, ~) obj.onExposure());
+            uilabel(r, 'Text', 'ms');
+            obj.ui.autoNow = uibutton(r, 'Text', 'Auto now', 'ButtonPushedFcn', @(~, ~) obj.onAutoExpose());
+            obj.ui.autoIdle = uicheckbox(r, 'Text', 'auto when idle', 'Value', true, ...
+                'Tooltip', 'Between runs the exposure follows the spot (shorter when saturated, longer when dim)');
+            uilabel(r, 'Text', '');
+            obj.ui.pause = uibutton(r, 'state', 'Text', 'Pause camera', 'Tooltip', 'Between runs: no new pictures');
+        end
+
+        function buildSettings(obj, parent)
+            sg = uigridlayout(parent, [4 1], 'RowHeight', {36, '1x', 58, 30}, 'Padding', [6 6 6 6], 'RowSpacing', 6);
+            uilabel(sg, 'WordWrap', 'on', 'FontColor', [0.4 0.4 0.4], 'Text', ...
+                'Every other setting of the routine picked. Changed values (bold) are used in every run until reset.');
+            obj.ui.set = uitable(sg, 'ColumnName', {'setting', 'value'}, 'RowName', {}, 'ColumnWidth', {150, 'auto'}, ...
+                'ColumnEditable', [false true], 'CellEditCallback', @(~, e) obj.onSettingEdit(e), ...
+                'CellSelectionCallback', @(~, e) obj.onSettingPick(e));
+            obj.ui.setHelp = uilabel(sg, 'Text', 'Click a setting to see what it does.', 'WordWrap', 'on', ...
+                'VerticalAlignment', 'top');
+            uibutton(sg, 'Text', 'Back to the defaults', 'ButtonPushedFcn', @(~, ~) obj.onSettingsReset());
+        end
+
+        % ---------------- camera ----------------
+        function openCamera(obj, c)
+            if exist('ThorlabsCamera', 'class') ~= 8
+                addpath(fullfile(fileparts(fileparts(fileparts(mfilename('fullpath')))), 'Camera'));
+            end
+            try
+                if isa(c, 'ThorlabsCamera')
+                    obj.cam = c;
+                else
+                    obj.cam = ThorlabsCamera(c);
+                    obj.ownCam = true;
+                end
+                obj.oldOnSpot = obj.cam.onSpot;
+                obj.cam.onSpot = @(img, cc, q) obj.onFrame(img, cc, q);
+                obj.target = [(obj.cam.width + 1) / 2, (obj.cam.height + 1) / 2];
+                obj.ui.expo.Value = obj.cam.exposure_ms;
+                obj.log('Camera %s (%d x %d px), target = the sensor centre (%.1f, %.1f)', obj.cam.serial, ...
+                    obj.cam.width, obj.cam.height, obj.target);
+            catch err
+                obj.cam = [];
+                obj.ui.camInfo.String = ['No camera: ' err.message];
+                obj.log('Camera not opened: %s', err.message);
+            end
+        end
+
+        function releaseCamera(obj)
+            if isempty(obj.cam) || ~isvalid(obj.cam), return; end
+            try, obj.cam.onSpot = obj.oldOnSpot; catch, end
+            if obj.ownCam, try, delete(obj.cam); catch, end, end
+            obj.cam = [];
+        end
+
+        function onFrame(obj, img, c, q)
+            obj.img = img; obj.spotC = c; obj.spotQ = q;
+            if obj.busy && obj.located(q, c), obj.path(end + 1, :) = c; end
+            if toc(obj.tDraw) >= 0.1
+                obj.tDraw = tic;
+                obj.redraw();
+                drawnow limitrate;
+            end
+            if obj.busy && toc(obj.tCounters) > 0.7
+                obj.tCounters = tic;
+                obj.mirrors.counters();
+            end
+        end
+
+        function liveFrame(obj)
+            % one camera frame now, if the camera is free
+            if isempty(obj.cam) || obj.cam.inUse(), return; end
+            try
+                if ~obj.busy && obj.ui.autoIdle.Value
+                    obj.cam.spotAuto(1);
+                else
+                    obj.cam.spot(1);
+                end
+            catch err
+                obj.ui.camInfo.String = ['Camera: ' err.message];
+            end
+        end
+
+        function redraw(obj)
+            % the camera picture: a cut-out around the spot (re-centred when
+            % the spot nears its edge) or the whole sensor; 2x2 pixels -> one
+            % colour pixel, square-root scale
+            im = obj.img;
+            if isempty(im), return; end
+            [h, w] = size(im);
+            c = obj.spotC;
+            good = obj.located(obj.spotQ, c);
+            tgt = obj.target;
+            if ~isempty(obj.runTarget) && obj.busy, tgt = obj.runTarget; end
+            hw = obj.ui.zoom.Value;
+            if isinf(hw)
+                cr = [1, 2 * floor(w / 2), 1, 2 * floor(h / 2)];
+            else
+                hw = 2 * round(hw / 2);
+                want = 2 * hw;
+                cur = obj.crop;
+                resize = isempty(cur) || cur(2) - cur(1) + 1 ~= min(want, 2 * floor(w / 2));
+                if ~good, cc = tgt; else, cc = c; end
+                if resize || (good && (c(1) < cur(1) + 40 || c(1) > cur(2) - 40 || c(2) < cur(3) + 40 || c(2) > cur(4) - 40))
+                    x1 = 2 * floor((cc(1) - hw) / 2) + 1;
+                    y1 = 2 * floor((cc(2) - hw) / 2) + 1;
+                    x1 = min(max(x1, 1), max(1, w - want + 1));
+                    y1 = min(max(y1, 1), max(1, h - want + 1));
+                    obj.crop = [x1, min(w, x1 + want - 1), y1, min(h, y1 + want - 1)];
+                end
+                cr = obj.crop;
+            end
+            sub = double(im(cr(3):cr(4), cr(1):cr(2)));
+            sub = sub(1:2 * floor(end / 2), 1:2 * floor(end / 2));
+            if obj.cam.isColor && numel(obj.cam.bayer) == 4
+                P = {sub(1:2:end, 1:2:end), sub(1:2:end, 2:2:end), sub(2:2:end, 1:2:end), sub(2:2:end, 2:2:end)};
+                pat = lower(obj.cam.bayer);
+                rgb = cat(3, P{pat == 'r'}, (P{find(pat == 'g', 1)} + P{find(pat == 'g', 1, 'last')}) / 2, P{pat == 'b'});
+                for k = 1:3
+                    ch = rgb(:, :, k);
+                    rgb(:, :, k) = max(ch - median(ch(:)), 0);
+                end
+                rgb = sqrt(min(rgb / max(max(rgb(:)), eps), 1));
+            else
+                s = sub(1:2:end, 1:2:end) + sub(2:2:end, 1:2:end) + sub(1:2:end, 2:2:end) + sub(2:2:end, 2:2:end);
+                s = max(s - median(s(:)), 0);
+                rgb = repmat(sqrt(s / max(max(s(:)), eps)), [1 1 3]);
+            end
+            xs = cr(1) + 0.5 + [0, 2 * (size(rgb, 2) - 1)];
+            ys = cr(3) + 0.5 + [0, 2 * (size(rgb, 1) - 1)];
+            set(obj.ui.img, 'CData', rgb, 'XData', xs, 'YData', ys);
+            set(obj.ui.ax, 'XLim', [cr(1) - 0.5, cr(2) + 0.5], 'YLim', [cr(3) - 0.5, cr(4) + 0.5]);
+            set(obj.ui.tgtH, 'XData', cr(1:2), 'YData', tgt([2 2]));
+            set(obj.ui.tgtV, 'XData', tgt([1 1]), 'YData', cr(3:4));
+            set(obj.ui.tgtC, 'XData', tgt(1), 'YData', tgt(2));
+            if good, set(obj.ui.spot, 'XData', c(1), 'YData', c(2)); else, set(obj.ui.spot, 'XData', NaN, 'YData', NaN); end
+            if obj.busy && ~isempty(obj.path)
+                P = obj.path(max(1, end - 600):end, :);
+                set(obj.ui.path, 'XData', P(:, 1), 'YData', P(:, 2));
+            else
+                set(obj.ui.path, 'XData', NaN, 'YData', NaN);
+            end
+            ex = obj.cam.exposure_ms;
+            if abs(obj.ui.expo.Value - ex) > 1e-9, obj.ui.expo.Value = ex; end
+            if good
+                d = c - tgt;
+                obj.ui.camInfo.String = sprintf(['spot  x %.1f   y %.1f px     from the target  x %+.1f   y %+.1f  (%.1f px)\n' ...
+                    'brightness %.4g /ms     exposure %.3g ms'], c, d, norm(d), obj.spotQ.total / ex, ex);
+            else
+                obj.ui.camInfo.String = sprintf('no usable spot: %s\nexposure %.3g ms', obj.spotQ.msg, ex);
+            end
+        end
+
+        function onExposure(obj)
+            if isempty(obj.cam) || obj.busy, return; end
+            obj.cam.setExposure(obj.ui.expo.Value);
+            obj.ui.autoIdle.Value = false;
+        end
+
+        function onAutoExpose(obj)
+            if isempty(obj.cam) || obj.busy, return; end
+            obj.cam.autoExpose(0.5);
+            obj.ui.expo.Value = obj.cam.exposure_ms;
+        end
+
+        % ---------------- timer ----------------
+        function startTimer(obj)
+            obj.tmr = timer('Name', 'stedGuiTimer', 'Period', obj.TICK_S, 'ExecutionMode', 'fixedSpacing', ...
+                'BusyMode', 'drop', 'TimerFcn', @(~, ~) obj.onTick(), 'ErrorFcn', @(~, ~) obj.restartTimer());
+            start(obj.tmr);
+        end
+
+        function killTimer(obj)
+            if ~isempty(obj.tmr) && isvalid(obj.tmr)
+                stop(obj.tmr); delete(obj.tmr);
+            end
+            obj.tmr = [];
+        end
+
+        function restartTimer(obj)
+            try, if isvalid(obj.tmr) && strcmp(obj.tmr.Running, 'off'), start(obj.tmr); end, catch, end
+        end
+
+        function onTick(obj)
+            % between runs: camera pictures and the mirror counters (during a
+            % run the run itself takes the pictures and shows the counters)
+            try
+                if isempty(obj.fig) || ~isvalid(obj.fig), obj.killTimer(); return; end
+                if obj.busy, return; end
+                obj.tickN = obj.tickN + 1;
+                if ~isempty(obj.mirrors.moving) || mod(obj.tickN, 4) == 0
+                    obj.mirrors.tick();
+                end
+                if ~obj.ui.pause.Value, obj.liveFrame(); end
+            catch err
+                if ~strcmp(err.message, obj.lastTickErr)
+                    obj.lastTickErr = err.message;
+                    obj.log('Timer: %s', err.message);
+                end
+            end
+        end
+
+        % ---------------- run ----------------
+        function res = runRoutine(obj, changes)
+            res = [];
+            if obj.busy, return; end
+            if isempty(obj.cam), obj.alert('No camera: nothing can run.'); return; end
+            if ~obj.mirrors.ready(), obj.alert('The mirrors are not connected (Mirrors tab: Connect).'); return; end
+            o = obj.collectSettings();
+            fn = fieldnames(changes);
+            for k = 1:numel(fn), o.(fn{k}) = changes.(fn{k}); end
+            routine = o.routine;
+            [farName, nearName] = stedgui.Aligner.pairNames(o.pair);
+            obj.stopFlag = ''; obj.answer = '';
+            obj.runTarget = [];
+            obj.busy = true;
+            obj.setRunning(true);
+            obj.graphs.reset(routine, o);
+            obj.path = zeros(0, 2);
+            obj.say(sprintf('STARTING  |  %s', obj.routineLabel()), {sprintf('%s walks, %s re-centres.', farName, nearName)}, obj.C_RUN);
+            obj.log('%s started (%s): %s at %s, %s at %s', obj.routineLabel(), o.pair, farName, ...
+                mat2str(PiezoMirrors.get(farName).getPosition()), nearName, mat2str(PiezoMirrors.get(nearName).getPosition()));
+            try
+                A = stedgui.Aligner(obj.cam, obj, o, obj.target, obj.lasers);
+                res = A.run(routine);
+                obj.lastResult = res;
+                if ~isempty(res.runDir), obj.log('Saved in %s', res.runDir); end
+            catch err
+                obj.stopMirrors();
+                where = '';
+                if ~isempty(err.stack), where = sprintf(' (%s, line %d)', err.stack(1).name, err.stack(1).line); end
+                obj.say('ERROR  |  the run stopped', {[err.message where], 'The mirrors were stopped where they were.'}, obj.C_BAD);
+                obj.log('ERROR: %s%s', err.message, where);
+                res = struct('ok', false, 'error', err.message);
+                obj.lastResult = res;
+            end
+            for nm = {farName, nearName}
+                try, obj.log('%s: done, at %s', nm{1}, mat2str(PiezoMirrors.get(nm{1}).getPosition())); catch, end
+            end
+            obj.busy = false;
+            obj.runTarget = [];
+            obj.setRunning(false);
+            obj.mirrors.counters();
+            if obj.closeAfterRun, obj.onClose(); end
+        end
+
+        function o = collectSettings(obj)
+            routine = obj.ui.routine.Value;
+            o = stedgui.defaults(routine);
+            fn = fieldnames(obj.overrides);
+            for k = 1:numel(fn), o.(fn{k}) = obj.overrides.(fn{k}); end
+            o.pair = obj.ui.pair.Value;
+            o.axes = obj.ui.axes.Value;
+            o.edgeDrop = 1 - obj.ui.edge.Value / 100;
+            o.doneFrac = obj.ui.done.Value / 100;
+            o.maxRounds = obj.ui.rounds.Value;
+            o.ask = obj.ui.ask.Value;
+            o.greenFirst = obj.ui.greenFirst.Value && strcmp(o.pair, 'sted');
+            o.greenAfter = obj.ui.greenAfter.Value && strcmp(o.pair, 'sted');
+            o.save = obj.ui.save.Value;
+            if ~isempty(obj.outDir) && ~isfield(obj.overrides, 'outDir'), o.outDir = obj.outDir; end
+        end
+
+        function setRunning(obj, tf)
+            on = ifelse(tf, 'off', 'on');
+            set([obj.ui.routine obj.ui.pair obj.ui.axes obj.ui.edge obj.ui.done obj.ui.rounds obj.ui.ask ...
+                obj.ui.greenFirst obj.ui.greenAfter obj.ui.save obj.ui.start obj.ui.autoNow obj.ui.expo obj.ui.set], 'Enable', on);
+            obj.ui.finish.Enable = ifelse(tf, 'on', 'off');
+            obj.mirrors.setBusy(tf);
+            if ~tf, obj.onRoutine(true); end
+        end
+
+        function onStop(obj)
+            if obj.busy
+                obj.stopFlag = 'now';
+                obj.stage('STOP pressed: stopping ...');
+            end
+            obj.stopMirrors();
+            obj.log('STOP pressed');
+        end
+
+        function onFinish(obj)
+            if obj.busy && isempty(obj.stopFlag)
+                obj.stopFlag = 'finish';
+                obj.ui.finish.Enable = 'off';
+                obj.stage('Finish round pressed: the run ends after this round');
+                obj.log('Finish round pressed');
+            end
+        end
+
+        function onKey(obj, e)
+            if strcmp(e.Key, 'escape'), obj.onStop(); end
+        end
+
+        function onAnswer(obj, b)
+            obj.answer = b.UserData;
+        end
+
+        function showButtons(obj, labels, keys)
+            n = numel(labels);
+            obj.ui.sb.ColumnWidth{2} = ifelse(n == 0, 0, 260);
+            for k = 1:2
+                if k <= n
+                    set(obj.ui.q(k), 'Text', labels{k}, 'UserData', keys{k}, 'Visible', 'on');
+                else
+                    set(obj.ui.q(k), 'Visible', 'off');
+                end
+            end
+            obj.answer = '';
+        end
+
+        function setStatusColour(obj, c)
+            set([obj.ui.sb obj.ui.stGrid obj.ui.qGrid], 'BackgroundColor', c);
+        end
+
+        function onClose(obj)
+            if obj.busy
+                if ~obj.confirm('A run is going. Stop it and close the window?', 'Close'), return; end
+                obj.closeAfterRun = true;
+                obj.onStop();
+                return
+            end
+            if ~isempty(obj.mirrors.moving)
+                if ~obj.confirm('A mirror is moving. Stop it and close?', 'Close'), return; end
+                obj.stopMirrors();
+            end
+            obj.log('STED alignment window closed');
+            delete(obj);
+        end
+
+        function onSide(obj)
+            obj.ui.cg.ColumnWidth{3} = ifelse(obj.ui.side.Value, 360, 0);
+        end
+
+        % ---------------- run bar ----------------
+        function onRoutine(obj, keepValues)
+            % the run bar follows the routine picked: its defaults, and only the
+            % fields that mean something for it are on
+            if nargin < 2, keepValues = false; end
+            r = obj.ui.routine.Value;
+            o = stedgui.defaults(r);
+            if ~keepValues
+                obj.ui.pair.Value = o.pair;
+                if strcmp(r, 'axis'), obj.ui.axes.Items = {'x', 'y'}; obj.ui.axes.ItemsData = {'x', 'y'};
+                else, obj.ui.axes.Items = {'x and y', 'x', 'y'}; obj.ui.axes.ItemsData = {'xy', 'x', 'y'};
+                end
+                obj.ui.axes.Value = o.axes;
+                obj.ui.edge.Value = round(100 * (1 - o.edgeDrop));
+                obj.ui.done.Value = 100 * o.doneFrac;
+                obj.ui.rounds.Value = o.maxRounds;
+                obj.ui.ask.Value = o.ask;
+                obj.ui.greenFirst.Value = o.greenFirst || strcmp(r, 'align');
+                obj.ui.greenAfter.Value = o.greenAfter || strcmp(r, 'align');
+                obj.ui.save.Value = o.save;
+            end
+            if obj.busy, return; end
+            en = @(h, tf) set(h, 'Enable', ifelse(tf, 'on', 'off'));
+            en(obj.ui.pair, ~strcmp(r, 'greenOnRed'));
+            en(obj.ui.axes, ~any(strcmp(r, {'centre', 'greenOnRed'})));
+            en(obj.ui.edge, ~strcmp(r, 'centre'));
+            en(obj.ui.done, any(strcmp(r, {'align', 'check'})));
+            en(obj.ui.rounds, any(strcmp(r, {'align', 'axis', 'greenOnRed'})));
+            en(obj.ui.ask, any(strcmp(r, {'align', 'axis', 'greenOnRed'})));
+            sted = strcmp(obj.ui.pair.Value, 'sted') && strcmp(r, 'align');
+            en(obj.ui.greenFirst, sted);
+            en(obj.ui.greenAfter, sted);
+            obj.fillSettings();
+        end
+
+        function onPair(obj)
+            obj.onRoutine(true);
+        end
+
+        function t = routineLabel(obj)
+            t = obj.ROUTINE_LABELS{strcmp(obj.ROUTINES, obj.ui.routine.Value)};
+        end
+
+        % ---------------- settings tab ----------------
+        function fillSettings(obj)
+            [o, ~] = stedgui.defaults(obj.ui.routine.Value);
+            fn = setdiff(fieldnames(o), obj.RUNBAR, 'stable');
+            d = cell(numel(fn), 2);
+            changed = false(numel(fn), 1);
+            for k = 1:numel(fn)
+                v = o.(fn{k});
+                if isfield(obj.overrides, fn{k}), v = obj.overrides.(fn{k}); changed(k) = true; end
+                d(k, :) = {fn{k}, stedgui.Window.valueText(v)};
+            end
+            t = obj.ui.set;
+            t.Data = d;
+            removeStyle(t);
+            if any(changed), addStyle(t, uistyle('FontWeight', 'bold'), 'row', find(changed)); end
+        end
+
+        function onSettingPick(obj, e)
+            if isempty(e.Indices), return; end
+            [~, help] = stedgui.defaults(obj.ui.routine.Value);
+            nm = obj.ui.set.Data{e.Indices(1), 1};
+            obj.ui.setHelp.Text = sprintf('%s: %s', nm, help.(nm));
+        end
+
+        function onSettingEdit(obj, e)
+            nm = obj.ui.set.Data{e.Indices(1), 1};
+            o = stedgui.defaults(obj.ui.routine.Value);
+            [v, ok] = stedgui.Window.parseValue(e.NewData, o.(nm));
+            if ~ok
+                obj.alert(sprintf('%s: "%s" is not a valid value.', nm, e.NewData));
+            elseif isequal(v, o.(nm))
+                if isfield(obj.overrides, nm), obj.overrides = rmfield(obj.overrides, nm); end
+            else
+                obj.overrides.(nm) = v;
+                obj.log('Setting %s = %s (for every run until reset)', nm, stedgui.Window.valueText(v));
+            end
+            obj.fillSettings();
+        end
+
+        function onSettingsReset(obj)
+            obj.overrides = struct();
+            obj.fillSettings();
+            obj.log('Settings back to the defaults');
+        end
+
+        function addLog(obj, line)
+            if ~isfield(obj.ui, 'log') || ~isvalid(obj.ui.log), return; end
+            v = obj.ui.log.Value;
+            if isequal(v, {''}), v = {}; end
+            v = [{line}; v(:)];
+            if numel(v) > 1000, v = v(1:1000); end
+            obj.ui.log.Value = v;
+        end
+    end
+
+    methods (Static, Access = private)
+        function tf = located(q, c)
+            tf = ~isempty(q) && (q.ok || startsWith(q.msg, 'saturated')) && all(isfinite(c));
+        end
+
+        function t = valueText(v)
+            if islogical(v), t = ifelse(v, 'true', 'false');
+            elseif isempty(v), t = '';
+            elseif isnumeric(v), t = num2str(v);
+            else, t = char(v);
+            end
+        end
+
+        function [v, ok] = parseValue(txt, like)
+            txt = strtrim(char(txt));
+            ok = true;
+            if islogical(like)
+                switch lower(txt)
+                    case {'true', '1', 'yes', 'on'}, v = true;
+                    case {'false', '0', 'no', 'off'}, v = false;
+                    otherwise, v = like; ok = false;
+                end
+            elseif isnumeric(like)
+                if isempty(txt), v = []; return; end
+                v = str2double(txt);
+                ok = isfinite(v);
+            else
+                v = txt;
+            end
+        end
+    end
+end
+
+function v = ifelse(c, a, b)
+if c, v = a; else, v = b; end
+end

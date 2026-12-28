@@ -29,6 +29,8 @@ L = {
     'edgeMinStep',    20,       'the smallest step, close to an edge'
     'maxSteps',       20000,    'safety cap: a sweep never goes further than this many steps from where it started (the camera edge normally ends it first)'
     'camMargin_px',   120,      'a sweep pass ends when the spot comes this close to the camera edge (camera px)'
+    'stuckSteps',     1500,     'stuck mirror: after this many steps in a sweep the spot must have moved stuckPx (else the run stops)'
+    'stuckPx',        5,        'stuck mirror: the spot must move at least this far (camera px) in stuckSteps steps'
     'edgeBeyond',     0.1,      'continuous scan: past an edge it goes on until this much darker again (0.1 = 10 points), so the fit sees the fall'
     'edgeFrames',     2,        'continuous scan: an edge needs this many pictures in a row below it (noise)'
     'testSteps',      600,      'recording test: how far the far mirror moves out (and back)'

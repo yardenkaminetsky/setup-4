@@ -757,11 +757,11 @@ classdef Aligner < handle
                     {'go', 'back'}, {['Go to ' goName], 'Back to the round''s start'});
                 if strcmp(a, 'back'), R.answer = 'back'; end
             end
-            if obj.stopping('now'), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
+            if obj.halted(), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
             obj.say([hdr '  |  to ' goName], {midTxt});
             if ~strcmp(R.answer, 'back')
                 obj.goAlong(sGo, ['to ' goName]);
-                if obj.stopping('now'), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
+                if obj.halted(), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
                 R.lightMiddle = obj.measureLight();
                 gm = R.lightMiddle.b / R.lightBefore.b - 1;
                 nm = hypot(R.lightBefore.sigma, R.lightMiddle.sigma) / R.lightBefore.b;
@@ -778,7 +778,7 @@ classdef Aligner < handle
             else
                 obj.goAlong(0, 'back to where the sweep started');
             end
-            if obj.stopping('now'), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
+            if obj.halted(), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
 
             % 6. the near mirror re-centres (after the round's last axis, or
             % when Finish round was pressed); 7. brightness after
@@ -786,7 +786,7 @@ classdef Aligner < handle
                 obj.say(hdrC, {sprintf('%s puts the spot back on the camera centre (x and y).', obj.near.name)});
                 rc = obj.recentre();
                 R.centreSteps = rc.moved;
-                if obj.stopping('now'), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
+                if obj.halted(), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
                 obj.say([hdrC '  |  brightness after'], {'Measuring the brightness after the round.'});
                 obj.stage('measuring the light');
                 R.lightAfter = obj.measureLight();
@@ -821,6 +821,7 @@ classdef Aligner < handle
             stepName = ifelse(pass == 1, 'to the first edge', 'across to the other edge');
             obj.stage(sprintf('%s %s steps %s %s', obj.far.name, obj.ax, sg, stepName));
             dCam0 = obj.camEdgeDist(obj.lastC);
+            k0 = numel(obj.rec.t);                            % (this pass's pictures come after)
             while true
                 if obj.stopping(), E.why = ifelse(strcmp(obj.stopNow, 'now'), 'STOP', 'Finish round'); break; end
                 if abs(obj.counter() + dirn * S - obj.cnt0) > obj.o.maxSteps
@@ -831,6 +832,7 @@ classdef Aligner < handle
                 if ~isempty(obj.fatal), E.why = obj.fatal; break; end
                 where = sprintf('%s %s moved %+d steps; %+d from where the round started.', obj.far.name, obj.ax, ...
                     fr.moved, obj.rec.cnt(end) - obj.cnt0);
+                if obj.farStuck(k0), E.why = obj.fatal; break; end      % (the counter runs, the spot does not move)
                 dCam = obj.camEdgeDist(fr.c);
                 if fr.located && dCam < obj.o.camMargin_px && dCam < dCam0 - 5
                     E.atCam = true;
@@ -976,6 +978,9 @@ classdef Aligner < handle
                         obj.cam.setExposure(was / 2);
                         if obj.cam.exposure_ms < was, E.darker = E.darker + 1; else, obj.atShortest(); end
                     end
+                    if mod(numel(obj.rec.t) - k0, 10) == 0 && obj.farStuck(k0)   % (the counter runs, the spot does not move)
+                        obj.far.stop(); E.why = obj.fatal; break
+                    end
                     if fixed
                         if fr.located, nGone = 0; else, nGone = nGone + 1; end
                         if nGone >= 15
@@ -1021,7 +1026,7 @@ classdef Aligner < handle
                         else
                             if ~fr.located || deep, nLow = nLow + 1; else, nLow = 0; end
                             beyond = abs(obj.rec.cnt(end) - edgeAt);
-                            if nLow >= obj.o.edgeFrames || beyond >= extraMax
+                            if nLow >= 1 || beyond >= extraMax          % (the first picture that far down: never lose the spot)
                                 obj.far.stop();
                                 E.why = sprintf('%s; on %d steps past it (%.0f%% below the best)', edgeWhy, beyond, ...
                                     100 * (1 - obj.rec.b(end) / obj.best));
@@ -1251,6 +1256,30 @@ classdef Aligner < handle
             end
         end
 
+        function tf = farStuck(obj, k0)
+            % The far mirror's counter moved stuckSteps or more in this pass
+            % (pictures k0+1 on) but the spot moved less than stuckPx: the
+            % actuator steps without moving the mirror (loose, not touching
+            % it, at the end of its travel). Sets fatal: the run stops, and
+            % nothing is moved back (back would move the mirror for real).
+            tf = false;
+            r = obj.rec;
+            k = find((1:numel(r.t))' > k0 & r.ok & isfinite(r.cx));
+            if numel(k) < 2, return; end
+            nSteps = abs(r.cnt(k(end)) - r.cnt(k(1)));
+            if nSteps < obj.o.stuckSteps, return; end
+            c = [r.cx(k) r.cy(k)];
+            dPx = max(sqrt(sum((c - c(1, :)).^2, 2)));
+            if dPx >= obj.o.stuckPx, return; end
+            tf = true;
+            obj.fatal = sprintf(['%s %s is not moving the spot: its counter went %+d steps but the spot moved only %.1f px ' ...
+                '(it shakes in place). The actuator is probably not pushing the mirror (a loose screw, or not touching ' ...
+                'the mount). Stopped; nothing was moved back'], obj.far.name, obj.ax, r.cnt(k(end)) - r.cnt(k(1)), dPx);
+            obj.say(sprintf('%s %s IS NOT MOVING THE SPOT: STOPPED', upper(obj.far.name), upper(obj.ax)), ...
+                {[upper(obj.fatal(1)) obj.fatal(2:end) '.'], ...
+                sprintf('Its counter is now off by about that many steps (the mirror did not follow).')});
+        end
+
         function d = camEdgeDist(obj, c)
             % camera px from the spot c to the nearest edge of the camera (Inf if unknown)
             d = Inf;
@@ -1320,7 +1349,22 @@ classdef Aligner < handle
                 if ~any(good), return; end
                 obj.u = obj.lineDir(good);
             end
-            cNow = obj.cam.spot(obj.o.nAvg);
+            [cNow, qNow] = obj.cam.spotAuto(obj.o.nAvg);
+            if ~obj.usable(cNow, qNow)
+                % no usable spot here (past an edge, too dim): first by the
+                % counter to where the recording had the spot at sTarget,
+                % then by the camera
+                nGo = obj.counterAt(sTarget) - obj.counter();
+                if isfinite(nGo) && nGo ~= 0
+                    obj.note('%s %s %s: no usable spot here (%s): %+d steps by the counter first', obj.far.name, ...
+                        obj.ax, what, qNow.msg, nGo);
+                    d = [0 0]; d(obj.axi) = nGo;
+                    obj.moveLive(obj.far, d);
+                    obj.settle(obj.o.settle_s);
+                    if obj.halted(), return; end
+                end
+                cNow = obj.cam.spotAuto(obj.o.nAvg);
+            end
             if ~all(isfinite(cNow)), cNow = obj.lastC; end
             v = [-obj.u(2) obj.u(1)];
             tgt = obj.cRef + sTarget * obj.u + ((cNow - obj.cRef) * v') * v;
@@ -1328,6 +1372,19 @@ classdef Aligner < handle
             r = obj.steer(obj.far, tgt, obj.ax);
             obj.note('%s %s %s: moved %s steps, spot %.2f px from where it should be', obj.far.name, obj.ax, what, ...
                 mat2str(r.moved), r.finalDist);
+        end
+
+        function n = counterAt(obj, sTarget)
+            % the far mirror's counter where this round's recording had the
+            % spot at sTarget along the sweep (0 = where the round started)
+            n = NaN;
+            if sTarget == 0, n = obj.cnt0; return; end
+            r = obj.rec;
+            if ~isfield(r, 's') || numel(r.s) ~= numel(r.cnt), return; end
+            k = find(r.ok & isfinite(r.s));
+            if isempty(k), return; end
+            [~, j] = min(abs(r.s(k) - sTarget));
+            n = r.cnt(k(j));
         end
 
         function r = recentre(obj)
@@ -1373,6 +1430,12 @@ classdef Aligner < handle
             obj.models.(key) = M;
             r = struct('ok', obj.usable(c, q) && d <= tol, 'finalDist', d, 'reason', reason, 'moved', m.getPosition() - start, ...
                 'spot', c);
+            r.stuck = contains(reason, 'moves the spot as expected') || contains(reason, 'does not move the spot');
+            if r.stuck && isempty(obj.fatal)
+                obj.fatal = sprintf(['%s: it moved %s steps without moving the spot. The actuator is probably not pushing ' ...
+                    'the mirror (a loose screw, or not touching the mount). Stopped'], reason, mat2str(r.moved));
+                obj.say(sprintf('%s IS NOT MOVING THE SPOT: STOPPED', upper(m.name)), {[upper(obj.fatal(1)) obj.fatal(2:end) '.']});
+            end
 
             function [why, stopAll] = searchAxis(a, cap)
                 why = ''; stopAll = false;
@@ -1402,7 +1465,7 @@ classdef Aligner < handle
                     if abs(expected) >= 1 && moved / expected < 0.2
                         odd = odd + 1;
                         if odd >= 3
-                            why = 'the mirror no longer moves the spot as expected (3 moves in a row)';
+                            why = sprintf('%s %s no longer moves the spot as expected (3 moves in a row)', m.name, ifelse(a == 1, 'x', 'y'));
                             stopAll = true; return
                         end
                     else
@@ -1434,7 +1497,7 @@ classdef Aligner < handle
                         return
                     end
                 end
-                why = 'this axis does not move the spot';
+                why = sprintf('%s %s does not move the spot (3 probe moves of 200 steps)', m.name, ifelse(a == 1, 'x', 'y'));
                 stopAll = true;
             end
 
@@ -1735,6 +1798,11 @@ classdef Aligner < handle
             line = sprintf(fmt, varargin{:});
             obj.summaryLines{end + 1} = sprintf('%s  %s', datestr(now, 'HH:MM:SS'), line);
             obj.ui.logLine(line);
+        end
+
+        function tf = halted(obj)
+            % STOP, or something that stops everything (a stuck mirror, ...)
+            tf = obj.stopping('now') || ~isempty(obj.fatal);
         end
 
         function tf = stopping(obj, kind)

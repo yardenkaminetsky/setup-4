@@ -254,20 +254,25 @@ classdef MirrorPanel < handle
         end
 
         function checkMoveDone(obj)
-            if isempty(obj.moving), return; end
+            % (a local copy: the timer's tick can run inside isMoving and
+            % finish the same move first)
+            m = obj.moving;
+            if isempty(m), return; end
+            msg = '';
             try
-                if ~isvalid(obj.moving)
-                    obj.moving = [];
-                elseif ~obj.moving.isMoving()
-                    obj.win.log('%s: done, at %s', obj.moving.name, mat2str(obj.moving.getPosition()));
-                    obj.moving = [];
+                if ~isvalid(m)
+                    % gone: nothing to say
+                elseif ~m.isMoving()
+                    msg = sprintf('%s: done, at %s', m.name, mat2str(m.getPosition()));
                 else
                     return
                 end
             catch err
-                obj.win.log('%s: cannot read its state (%s): treated as stopped', obj.moving.name, err.message);
-                obj.moving = [];
+                msg = sprintf('%s: cannot read its state (%s): treated as stopped', m.name, err.message);
             end
+            if isempty(obj.moving) || obj.moving ~= m, return; end      % (already finished meanwhile)
+            if ~isempty(msg), obj.win.log('%s', msg); end
+            obj.moving = [];
             obj.setEnable();
         end
 

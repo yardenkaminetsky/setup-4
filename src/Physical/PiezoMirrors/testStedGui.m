@@ -39,6 +39,7 @@ laserLog = {};
 fakeL = struct('set', @setLaser, 'isOn', @isOnLaser, 'fresh', false);
 nPoll = 0; askAnswer = 'middle'; confirmAnswer = 'yes';
 irisW = 30; boost = 1;                % the iris's width (px at the iris); brightness x boost (saturation test)
+deadCh = 0;                           % a channel whose steps do not move its mirror (a loose actuator)
 
 cfg.positionFile = '';
 cfg.controllers = {struct('nickname', 'sted', 'serial', 'simSted', 'dummy', true, 'stepRate', 2000), ...
@@ -319,6 +320,30 @@ check(~contains(res.stopReason, 'no usable spot') && ~isempty(res.rounds) && any
 w.snapshot(fullfile(outDir, '15_saturated.png'));
 boost = 1;
 
+% ---------------- 18. a stuck far mirror (sted2 y steps, the mirror does not follow): the run stops ----------------
+deadCh = 4;
+for scanKind = {'continuous', 'steps'}
+    pY = PiezoMirrors.get('sted2').getPosition();
+    res = w.start('axis', mergeS(fast, struct('scan', scanKind{1}, 'axes', 'y', 'maxRounds', 3)));
+    dY = PiezoMirrors.get('sted2').getPosition() - pY;
+    check(~res.ok && contains(res.stopReason, 'sted2 y is not moving the spot') && abs(dY(2)) >= 1500 && abs(dY(2)) < 4000 ...
+        && numel(res.rounds) == 1, sprintf('stuck far mirror (%s): stopped after %+d steps: "%s"', scanKind{1}, dY(2), ...
+        res.stopReason));
+end
+w.snapshot(fullfile(outDir, '16_stuck_far.png'));
+deadCh = 0;
+
+% ---------------- 19. a stuck near mirror while it centres (sted1 y): the run stops ----------------
+w.mirrors.selectMirror('sted1');
+w.mirrors.moveBy([0 300]);
+waitMove();
+deadCh = 2;
+res = w.start('centre', fast);
+deadCh = 0;
+check(~res.ok && contains(res.stopReason, 'sted1 y') && contains(res.stopReason, 'not pushing the mirror'), ...
+    sprintf('stuck near mirror: "%s"', res.stopReason));
+res = w.start('centre', fast);                            % (working again: back on the target)
+
 w.snapshot(fullfile(outDir, '11_end.png'));
 delete(w);
 delete(cam);
@@ -364,6 +389,7 @@ if ok, fprintf('ALL CHECKS PASSED\n'); end
     function out = spot()
         cnt = [ctrlS.getPosition(1:4) ctrlG.getPosition(1:4)];
         dlt = cnt - last;
+        if deadCh > 0, dlt(deadCh) = 0; end
         tilt = tilt + max(dlt, 0) .* kUp + min(dlt, 0) .* kDown;
         last = cnt;
         if LS.sted

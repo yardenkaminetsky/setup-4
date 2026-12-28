@@ -47,7 +47,10 @@ classdef Window < handle
         ui = struct()
         tmr = []
         tShown = []                     % tic of the last picture drawn
-        tFpsLabel; tMirrors
+        tFpsLabel; tMirrors; tFrame
+        streaming = false               % between runs the camera records (streamStart)
+        skipFrames = 0                  % frames to drop (taken before an exposure change)
+        tm = struct('mean', [], 'mirrors', 0, 'tLog', [], 'tSlowSince', [], 'tSlowLog', [])   % live timing
         stopFlag = ''
         answer = ''
         answerFcn = []
@@ -95,7 +98,7 @@ classdef Window < handle
                 try, a.liveFps = getpref('stedGui', 'liveFps', 10); catch, a.liveFps = 10; end
             end
             obj.liveFps = min(max(round(double(a.liveFps)), 1), obj.FPS_MAX);
-            obj.tFpsLabel = tic; obj.tMirrors = tic;
+            obj.tFpsLabel = tic; obj.tMirrors = tic; obj.tFrame = tic;
             obj.lasers = a.lasers;
             obj.answerFcn = a.answers;
             obj.outDir = a.outDir;
@@ -458,18 +461,19 @@ classdef Window < handle
             obj.ui.fps = uispinner(r, 'Value', obj.liveFps, 'Limits', [1 obj.FPS_MAX], 'Step', 1, ...
                 'RoundFractionalValues', 'on', 'Tooltip', liveTip, 'ValueChangedFcn', @(~, ~) obj.onLiveFps());
             obj.ui.fpsSeen = uilabel(r, 'Text', '/s', 'FontColor', [0.4 0.4 0.4], 'Tooltip', liveTip);
-            obj.ui.pause = uibutton(r, 'state', 'Text', 'Pause', 'Tooltip', 'Between runs: no new pictures');
+            obj.ui.pause = uibutton(r, 'state', 'Text', 'Pause', 'Tooltip', 'Between runs: no new pictures', ...
+                'ValueChangedFcn', @(~, ~) obj.onPause());
+        end
+
+        function onPause(obj)
+            if obj.ui.pause.Value, obj.stopStream(); end   % paused: the camera stops recording
         end
 
         function onLiveFps(obj)
-            % new live rate: the timer runs at it, pictures are drawn at it
+            % new live rate (the timer ticks fast; onTick takes a picture when one is due)
             obj.liveFps = obj.ui.fps.Value;
             obj.fpsSeen = NaN; obj.tShown = [];
             try, setpref('stedGui', 'liveFps', obj.liveFps); catch, end
-            if ~isempty(obj.tmr) && isvalid(obj.tmr)
-                obj.killTimer();
-                obj.startTimer();
-            end
         end
 
         function countShown(obj)
@@ -485,6 +489,51 @@ classdef Window < handle
             if toc(obj.tFpsLabel) > 1 && ~isnan(obj.fpsSeen)
                 obj.tFpsLabel = tic;
                 obj.ui.fpsSeen.Text = sprintf('/s (%.1f)', obj.fpsSeen);
+                slow = obj.fpsSeen < 0.7 * obj.liveFps;
+                obj.ui.fpsSeen.FontColor = ifelse(slow, [0.85 0.35 0], [0.4 0.4 0.4]);
+                why = obj.timingText();
+                obj.ui.fpsSeen.Tooltip = why;
+                % slower than asked for 5 s between runs: say why in the Log (once a minute at most)
+                if slow && ~obj.busy && ~isempty(why)
+                    if isempty(obj.tm.tSlowSince), obj.tm.tSlowSince = tic; end
+                    if toc(obj.tm.tSlowSince) > 5 && (isempty(obj.tm.tSlowLog) || toc(obj.tm.tSlowLog) > 60)
+                        obj.tm.tSlowLog = tic;
+                        obj.log('Live view: %.1f of %d pictures/s. %s', obj.fpsSeen, obj.liveFps, why);
+                    end
+                else
+                    obj.tm.tSlowSince = [];
+                end
+            end
+        end
+
+        function noteTiming(obj, v, expoWhy)
+            % one live picture between runs: v = [camera spot drawing
+            % exposure-change mirrors] in s; a picture much slower than
+            % the rate asked for is written to the Log (once in 10 s at most)
+            v(5) = obj.tm.mirrors; obj.tm.mirrors = 0;
+            if isempty(obj.tm.mean), obj.tm.mean = v; else, obj.tm.mean = 0.9 * obj.tm.mean + 0.1 * v; end
+            tot = sum(v);
+            if tot > max(0.3, 3 / obj.liveFps) && (isempty(obj.tm.tLog) || toc(obj.tm.tLog) > 10)
+                obj.tm.tLog = tic;
+                names = {'waiting for the camera', 'finding the spot', 'drawing', 'changing the exposure', ...
+                    'reading the mirror counters'};
+                [~, k] = max(v);
+                extra = '';
+                if k == 4 && ~isempty(expoWhy), extra = [': ' expoWhy]; end
+                obj.log('Live view: one picture took %.2f s, mostly %s (%.2f s)%s', tot, names{k}, v(k), extra);
+            end
+        end
+
+        function t = timingText(obj)
+            % the average time per live picture, by part (the tooltip after "/s")
+            t = '';
+            if isempty(obj.tm.mean) || isempty(obj.cam), return; end
+            m = 1000 * obj.tm.mean;
+            t = sprintf(['Per picture (average): waiting for the camera %.0f ms, finding the spot %.0f ms, ' ...
+                'drawing %.0f ms, exposure changes %.0f ms, mirror counters %.0f ms.'], m);
+            ex = obj.cam.exposure_ms;
+            if ex > 500 / obj.liveFps        % the exposure alone allows fewer pictures than asked for
+                t = sprintf('%s Exposure %.3g ms: the camera can take at most about %.0f pictures/s.', t, ex, 1000 / ex);
             end
         end
 
@@ -527,6 +576,7 @@ classdef Window < handle
 
         function releaseCamera(obj)
             if isempty(obj.cam) || ~isvalid(obj.cam), return; end
+            obj.stopStream();
             try, obj.cam.onSpot = obj.oldOnSpot; catch, end
             if obj.ownCam, try, delete(obj.cam); catch, end, end
             obj.cam = [];
@@ -535,29 +585,21 @@ classdef Window < handle
         function onFrame(obj, img, c, q)
             obj.img = img; obj.spotC = c; obj.spotQ = q;
             if obj.busy && obj.located(q, c), obj.path(end + 1, :) = c; end
-            if toc(obj.tDraw) >= 0.9 / obj.liveFps
+            if ~obj.busy || toc(obj.tDraw) >= 0.9 / obj.liveFps     % between runs onTick paces the pictures
                 obj.tDraw = tic;
                 obj.redraw();
-                drawnow limitrate;
+                if obj.busy
+                    drawnow limitrate;                % during a run: also lets STOP through
+                elseif obj.liveFps > 20
+                    drawnow nocallbacks;              % limitrate would cap it at 20 /s
+                else
+                    drawnow limitrate nocallbacks;
+                end
                 obj.countShown();
             end
             if obj.busy && toc(obj.tCounters) > 0.7
                 obj.tCounters = tic;
                 obj.mirrors.counters();
-            end
-        end
-
-        function liveFrame(obj)
-            % one camera frame now, if the camera is free
-            if isempty(obj.cam) || obj.cam.inUse(), return; end
-            try
-                if ~obj.busy && obj.ui.autoIdle.Value
-                    obj.cam.spotAuto(1);
-                else
-                    obj.cam.spot(1);
-                end
-            catch err
-                obj.ui.camInfo.String = ['Camera: ' err.message];
             end
         end
 
@@ -608,7 +650,7 @@ classdef Window < handle
             end
             xs = cr(1) + 0.5 + [0, 2 * (size(rgb, 2) - 1)];
             ys = cr(3) + 0.5 + [0, 2 * (size(rgb, 1) - 1)];
-            set(obj.ui.img, 'CData', rgb, 'XData', xs, 'YData', ys);
+            set(obj.ui.img, 'CData', uint8(255 * rgb), 'XData', xs, 'YData', ys);   % uint8: 8x less to send to the screen
             set(obj.ui.ax, 'XLim', [cr(1) - 0.5, cr(2) + 0.5], 'YLim', [cr(3) - 0.5, cr(4) + 0.5]);
             set(obj.ui.tgtH, 'XData', cr(1:2), 'YData', tgt([2 2]));
             set(obj.ui.tgtV, 'XData', tgt([1 1]), 'YData', cr(3:4));
@@ -634,20 +676,106 @@ classdef Window < handle
         function onExposure(obj)
             if isempty(obj.cam) || obj.busy, return; end
             obj.cam.setExposure(obj.ui.expo.Value);
+            obj.skipFrames = 1;
             obj.ui.autoIdle.Value = false;
         end
 
         function onAutoExpose(obj)
             if isempty(obj.cam) || obj.busy, return; end
+            obj.stopStream();                         % autoExpose takes its own frames
             obj.cam.autoExpose(0.5);
             obj.ui.expo.Value = obj.cam.exposure_ms;
         end
 
+        function liveFrame(obj)
+            % between runs: the camera records, and each tick takes its
+            % newest frame (no frame waited for twice or thrown away), finds
+            % the spot near where it was, corrects the exposure (auto when
+            % idle: the same rule as ThorlabsCamera.spotAuto, one step per
+            % picture) and draws it
+            if isempty(obj.cam), return; end
+            if ~obj.streaming
+                if obj.cam.inUse(), return; end       % another part is taking a frame
+                obj.cam.streamStart(4);
+                obj.streaming = true;
+                obj.skipFrames = 1;
+            end
+            t0 = tic;
+            try
+                [img, info] = obj.cam.streamNext();
+                while info.queued > 0                 % older frames waiting: go to the newest
+                    [img, info] = obj.cam.streamNext();
+                end
+            catch err
+                obj.stopStream();
+                obj.ui.camInfo.String = ['Camera: ' err.message];
+                return
+            end
+            tGrab = toc(t0);
+            if obj.skipFrames > 0, obj.skipFrames = obj.skipFrames - 1; return; end
+            t0 = tic;
+            img = double(img);
+            [c, q] = obj.findSpot(img);
+            q.exposure_ms = obj.cam.exposure_ms;
+            q.bayer = obj.cam.bayer;
+            tSpot = toc(t0);
+            tExpo = 0; expoWhy = '';
+            if obj.ui.autoIdle.Value
+                was = obj.cam.exposure_ms; want = was;
+                if q.peakFrac >= 0.9
+                    want = was * 0.5;
+                elseif q.peakFrac < 0.15 || q.snr < 10
+                    want = min(was * 3, obj.cam.maxAutoExposure_ms);
+                end
+                if want ~= was
+                    t0 = tic;
+                    obj.cam.setExposure(want);
+                    tExpo = toc(t0);
+                    if obj.cam.exposure_ms ~= was
+                        obj.skipFrames = 1;           % the next frame may be from before
+                        expoWhy = sprintf('exposure %.3g -> %.3g ms', was, obj.cam.exposure_ms);
+                    end
+                end
+            end
+            t0 = tic;
+            obj.onFrame(img, c, q);
+            obj.noteTiming([tGrab, tSpot, toc(t0), tExpo, 0], expoWhy);
+        end
+
+        function [c, q] = findSpot(obj, img)
+            % the spot: first in a 480 x 480 px cut-out around where it was
+            % (about 20x faster than the whole sensor); the whole sensor
+            % when it was not found there or lies near the cut-out's edge
+            full = 2^obj.cam.bitDepth - 1;
+            [h, w] = size(img);
+            hw = 240;
+            if obj.located(obj.spotQ, obj.spotC) && w > 4 * hw && h > 4 * hw
+                cc = obj.spotC;
+                x1 = min(max(1, 2 * floor((cc(1) - hw) / 2) + 1), 2 * floor((w - 2 * hw) / 2) + 1);   % odd: the
+                y1 = min(max(1, 2 * floor((cc(2) - hw) / 2) + 1), 2 * floor((h - 2 * hw) / 2) + 1);   % colour pattern stays
+                x2 = x1 + 2 * hw - 1; y2 = y1 + 2 * hw - 1;
+                [c, q] = ThorlabsCamera.spotCentroid(img(y1:y2, x1:x2), obj.cam.isColor, full);
+                c = c + [x1 - 1, y1 - 1];
+                inner = [ifelse(x1 > 1, c(1) - x1, Inf), ifelse(x2 < w, x2 - c(1), Inf), ...
+                    ifelse(y1 > 1, c(2) - y1, Inf), ifelse(y2 < h, y2 - c(2), Inf)];
+                if q.ok && min(inner) >= 100, return; end
+            end
+            [c, q] = ThorlabsCamera.spotCentroid(img, obj.cam.isColor, full);
+        end
+
+        function stopStream(obj)
+            % back to single frames (before a run, Auto now, Pause, closing)
+            if ~obj.streaming, return; end
+            obj.streaming = false;
+            try, obj.cam.streamStop(); catch, end
+        end
+
         % ---------------- timer ----------------
         function startTimer(obj)
-            % fixedRate + drop: a new picture every 1/liveFps s, or as soon
-            % as the last one is done when that takes longer
-            obj.tmr = timer('Name', 'stedGuiTimer', 'Period', round(1000 / obj.liveFps) / 1000, 'ExecutionMode', 'fixedRate', ...
+            % a fast tick (Windows rounds timer periods up to 15.6 ms steps,
+            % so a period of 1/liveFps gave 16 /s for 20); onTick takes a
+            % picture when one is due
+            obj.tmr = timer('Name', 'stedGuiTimer', 'Period', 0.01, 'ExecutionMode', 'fixedRate', ...
                 'BusyMode', 'drop', 'TimerFcn', @(~, ~) obj.onTick(), 'ErrorFcn', @(~, ~) obj.restartTimer());
             start(obj.tmr);
         end
@@ -674,8 +802,12 @@ classdef Window < handle
                 if toc(obj.tMirrors) >= ifelse(isempty(obj.mirrors.moving), 1, 0.2)
                     obj.tMirrors = tic;
                     obj.mirrors.tick();
+                    obj.tm.mirrors = toc(obj.tMirrors);
                 end
-                if ~obj.ui.pause.Value, obj.liveFrame(); end
+                if ~obj.ui.pause.Value && toc(obj.tFrame) >= 0.9 / obj.liveFps
+                    obj.tFrame = tic;
+                    obj.liveFrame();
+                end
             catch err
                 if ~strcmp(err.message, obj.lastTickErr)
                     obj.lastTickErr = err.message;
@@ -697,6 +829,7 @@ classdef Window < handle
             [farName, nearName] = stedgui.Aligner.pairNames(o.pair);
             obj.stopFlag = ''; obj.answer = '';
             obj.runTarget = [];
+            obj.stopStream();                         % the run takes single frames (cam.spot)
             obj.busy = true;
             obj.setRunning(true);
             obj.graphs.reset(routine, o);

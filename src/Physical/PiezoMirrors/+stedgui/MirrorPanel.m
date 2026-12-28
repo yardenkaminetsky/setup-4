@@ -106,7 +106,9 @@ classdef MirrorPanel < handle
                 if ~isempty(obj.moving) && obj.moving == m, mv = 'moving'; end
                 d(k, :) = {m.name, p(1), p(2), mv};
             end
-            obj.ui.table.Data = d;
+            % only when something changed: redrawing a table is slow (it
+            % made the live camera picture stall once a second)
+            if ~isequaln(d, obj.ui.table.Data), obj.ui.table.Data = d; end
         end
 
         function tick(obj)

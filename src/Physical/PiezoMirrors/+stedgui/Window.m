@@ -25,6 +25,7 @@ classdef Window < handle
 
     properties (Constant)
         FPS_MAX = 20                    % the "Live" box goes up to this (the screen takes at most 20 /s: drawnow limitrate)
+        EXPOSURE_START_MS = 1           % the exposure when the window opens ("auto when idle" starts off)
     end
 
     properties
@@ -459,8 +460,9 @@ classdef Window < handle
                 'ValueChangedFcn', @(~, ~) obj.onExposure());
             uilabel(r, 'Text', 'ms');
             obj.ui.autoNow = uibutton(r, 'Text', 'Auto now', 'ButtonPushedFcn', @(~, ~) obj.onAutoExpose());
-            obj.ui.autoIdle = uicheckbox(r, 'Text', 'auto when idle', 'Value', true, ...
-                'Tooltip', 'Between runs the exposure follows the spot (shorter when saturated, longer when dim)');
+            obj.ui.autoIdle = uicheckbox(r, 'Text', 'auto when idle', 'Value', false, ...
+                'Tooltip', ['Between runs the exposure follows the spot (shorter when saturated, longer when dim). ' ...
+                'Off when the window opens.']);
             uilabel(r, 'Text', '');
             liveTip = ['Live pictures per second (between runs: pictures taken; during a run: pictures drawn). ' ...
                 'The number after /s is the rate reached: finding the spot and drawing take time, so a higher ' ...
@@ -572,6 +574,7 @@ classdef Window < handle
                 obj.oldOnSpot = obj.cam.onSpot;
                 obj.cam.onSpot = @(img, cc, q) obj.onFrame(img, cc, q);
                 obj.target = [(obj.cam.width + 1) / 2, (obj.cam.height + 1) / 2];
+                obj.cam.setExposure(obj.EXPOSURE_START_MS);   % not what the camera had last
                 obj.ui.expo.Value = obj.cam.exposure_ms;
                 obj.log('Camera %s (%d x %d px), target = the sensor centre (%.1f, %.1f)', obj.cam.serial, ...
                     obj.cam.width, obj.cam.height, obj.target);

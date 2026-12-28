@@ -52,7 +52,8 @@ function res = sweepAxis(ax, opts)
 % where it was (nothing changes); sted1 does not move. Then the verdict.
 %
 % When it ends:
-%   'x' or 'y':  again on that axis while the spot gets brighter (minGain).
+%   'x' or 'y':  again on that axis while the spot gets brighter (minGain);
+%                with donePx: until the middle is within donePx px, or maxRounds.
 %   'xy':        x, y, x, y, ... until the last x round and the last y round
 %                both found the middle within doneFrac (10%) of the
 %                edge-to-edge distance from where the round started, or maxRounds.
@@ -80,7 +81,7 @@ function res = sweepAxis(ax, opts)
 %   edgeDrop 0.3   edgeBy 'brightness' ('both': also the ring symmetry edgeDrop below its best)
 %   edgeStep 100   edgeMinStep 20   firstDir +1   scanFrac 0   stopFrames 2   maxSteps 6000
 %   maxRounds 5    minGain 0.02 (brighter by more = improved; also: darker by more = go back)
-%   doneFrac 0.1   checkCentre_px 2
+%   doneFrac 0.1   donePx [] (a number: aligned = middle within that many camera px, doneFrac unused)   checkCentre_px 2
 %   ask true       answerFcn [] = @(info) 'B'|'A'|'back' (tests)   useFit 'B'   withB true
 %   fitDrop 0.05   exposure_ms [] (automatic)   exposurePeak 0.5   nLight 10
 %   chunk []       nQueue 64   cropHalf 80   centreFirst true   centreTol_px 0.5
@@ -252,7 +253,15 @@ for r = 1:nRun
         break
     end
     if numel(axList) == 1
-        if ~R.improved
+        if ~isempty(o.donePx)
+            % one axis with donePx: done only when the middle is within donePx
+            if R.done
+                stopReason = sprintf('round %d: middle %.2f px from the start, within %.2f px', r, R.offFrac * R.width, o.donePx);
+                fprintf('\nDone: %s.\n', stopReason);
+                say(6, [R.resultLines; {['Done: ' stopReason '.']}]);
+                break
+            end
+        elseif ~R.improved
             stopReason = sprintf('round %d did not make the spot brighter (%+.1f%%)', r, 100 * R.gain);
             fprintf('\n%s: done with %s %s.\n', stopReason, mS.name, ax);
             say(6, [R.resultLines; {['Done: ' stopReason '.']}]);
@@ -703,7 +712,7 @@ end
 
         % ---- check: back to where it was, nothing changes ----
         if checkMode
-            R.aligned = isfinite(R.offFrac) && R.offFrac <= o.doneFrac;
+            R.aligned = withinDone(R);
             R.answer = 'back (check)';
             say(4, {midTxt, sprintf('%s. Now back to where it was.', ...
                 ifelse(R.aligned, sprintf('Within %.0f%%: aligned on %s', 100 * o.doneFrac, ax), ...
@@ -762,7 +771,10 @@ end
         R.gain = R.lightAfter.b / R.lightBefore.b - 1;
         noise = hypot(R.lightBefore.sigma, R.lightAfter.sigma) / R.lightBefore.b;
         R.improved = any(strcmp(R.answer, {'A', 'B'})) && ~R.wentBack && R.gain > max(o.minGain, 3 * noise);
-        R.done = isfinite(R.offFrac) && R.offFrac <= o.doneFrac;
+        R.done = withinDone(R);
+        if ~isempty(o.donePx) && isfinite(R.offFrac)
+            fprintf('   middle %.2f px from the start (limit %.2f px): %s\n', R.offFrac * R.width, o.donePx, ifelse(R.done, 'aligned', 'not aligned'));
+        end
         fprintf('STEP 6 - light after the round: %s  ->  %+.1f%% (noise %.1f%%): %s\n', lightText(R.lightAfter), ...
             100 * R.gain, 100 * noise, ifelse(R.improved, 'BRIGHTER', 'not brighter'));
         if isfinite(R.offFrac)
@@ -1252,6 +1264,15 @@ end
         n = round(n);
     end
 
+    function tf = withinDone(Rk)
+        % aligned: middle within donePx camera px (absolute) or, without
+        % donePx, within doneFrac of the edge-to-edge distance
+        if ~isfinite(Rk.offFrac), tf = false;
+        elseif ~isempty(o.donePx), tf = Rk.offFrac * Rk.width <= o.donePx;
+        else, tf = Rk.offFrac <= o.doneFrac;
+        end
+    end
+
     function [g, offFrac, nSteps, width] = assess(mid, A)
         % How far the middle is from where the round started: as a share of
         % the edge-to-edge distance and in steps; and how much brighter the
@@ -1722,7 +1743,7 @@ end
 function o = defaults(opts)
 o = struct('mode', 'align', 'sweepMirror', 'sted2', 'centreMirror', 'sted1', 'target', [], 'edgeDrop', 0.3, ...
     'edgeBy', 'brightness', 'edgeStep', 100, 'edgeMinStep', 20, 'firstDir', 1, 'scanFrac', 0, 'stopFrames', 2, ...
-    'maxSteps', 6000, 'maxRounds', 5, 'minGain', 0.02, 'doneFrac', 0.1, 'checkCentre_px', 2, ...
+    'maxSteps', 6000, 'maxRounds', 5, 'minGain', 0.02, 'doneFrac', 0.1, 'donePx', [], 'checkCentre_px', 2, ...
     'ask', true, 'answerFcn', [], 'useFit', 'B', 'withB', true, 'fitDrop', 0.05, ...
     'exposure_ms', [], 'exposurePeak', 0.5, 'nLight', 10, 'chunk', [], 'nQueue', 64, 'cropHalf', 80, ...
     'centreFirst', true, 'centreTol_px', 0.5, 'settle_s', 0.3, 'nAvg', 3, 'camera', [], ...

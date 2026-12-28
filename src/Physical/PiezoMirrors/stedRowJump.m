@@ -42,9 +42,13 @@ cand = find(ok & abs(dev) >= max(0.6 * abs(da), 0.08) & abs(dev) >= 4 * max(spre
 if isempty(cand), return; end
 [~, m] = max(abs(dev(cand))); k = cand(m);
 J.found = true; J.row = k; J.shift = dev(k); J.b = [b(k) b(k + 1)];
-bgv = median(img(:));
+% the pixels shifted in at the scan's edge were never measured: they take the
+% row's own edge value (not a made-up level, which would draw a false dip and
+% rise at the edge - 24 Dec, scan 10:15:40)
 for r = k + 1:size(img, 1)
-    J.img(r, :) = interp1(a, img(r, :), a + J.shift, 'linear', bgv);
+    x = a + J.shift; v = interp1(a, img(r, :), x, 'linear');
+    v(x < min(a)) = img(r, find(a == min(a), 1)); v(x > max(a)) = img(r, find(a == max(a), 1));
+    J.img(r, :) = v;
 end
 end
 

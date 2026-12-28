@@ -136,6 +136,7 @@ hist = zeros(0, 4);          % [n tilt lean axis(1 x, 2 y)]
 if o.live, V = makeView(); end
 userStop = false;
 zoom = false;                % true = close-up window (2 x 2 um, edge tilt, small steps)
+leanLock = 0;                % close-up: the side of a one-sided dip first seen (-1 left, +1 right)
 
 % ================= the run =================
 say(sprintf('<strong>alignStedShape</strong>: bead at (%.2f, %.2f), z %.2f; tilt -> %s, lean -> %s; steps of %d.', ...
@@ -146,7 +147,7 @@ for iRound = 1:o.maxRounds
         if userStop, break; end
         kind = [ax 'z']; lat = 1 + (ax == 'y'); mAx = o.mirrorAxes(lat);
         say(sprintf('\n<strong>== round %d, %s: %s scans ==</strong>', iRound, upper(ax), kind));
-        zoom = false;
+        zoom = false; leanLock = 0;
         if ~xyCentre(), finish('STOPPED: no bead in the xy scan (twice).'); return; end
         [M, ~] = shapeScan(kind, lat);
         if ~M.ok, finish(['STOPPED: ' M.why]); return; end
@@ -162,7 +163,7 @@ for iRound = 1:o.maxRounds
                     M.width, o.closeWidth, M.length50, o.closeMaxLength, M.zSym, o.closeZSym, 100 * M.topLevel, 100 * o.closeTopMax, ...
                     M.tilt, M.lean, o.closeTilt, o.closeLean, o.closeLatSpan, o.closeZSpan, ...
                     o.closeStep, o.closeTiltDone, o.closeLeanDone));
-                zoom = true; zRef = c(3); last = '';
+                zoom = true; zRef = c(3); last = ''; leanLock = 0;
                 [M, ~] = shapeScan(kind, lat);
                 if ~M.ok, finish(['STOPPED in the close-up: ' M.why]); return; end
             end
@@ -281,7 +282,7 @@ finish(sprintf('maxRounds (%d) reached.', o.maxRounds));
             end
             M = stedShapeMeasure(S.img, S.a, S.b);
             M.tiltBright = M.tilt;
-            if zoom, M.tilt = M.edgeTilt; end                          % close-up: tilt from the bead edges
+            if zoom, M.tilt = M.edgeTilt; M = closeLean(M); end        % close-up: tilt from the bead edges, lean by the dip rule
             p = getPower();
             if M.peak > o.peakHigh && p > o.powerMin
                 np = max(o.powerMin, p * o.powerDown);
@@ -309,6 +310,7 @@ finish(sprintf('maxRounds (%d) reached.', o.maxRounds));
         end
         res.lastScan = struct('S', S, 'M', M);
         showScan(S, M);
+        if zoom && isfield(M, 'leanWhy') && ~isempty(M.leanWhy), say(['  close-up lean: ' M.leanWhy]); end
         say(sprintf('  %s%s: tilt %+.3f (%d rows) | width %.2f um | lean %+.2f (darker R in %d rows, L in %d) | curve L %.2f R %.2f um | split %s | peak %.0f', ...
             kind, ifelse(zoom, ' close-up (tilt from the edges)', ''), M.tilt, M.nRows, M.width, M.lean, M.nR, M.nL, M.curveL, M.curveR, ifelse(M.split, 'YES', 'no'), M.peak));
     end
@@ -386,6 +388,34 @@ finish(sprintf('maxRounds (%d) reached.', o.maxRounds));
             [kind, n] = greenMoveBox(sprintf('%s\n\nMove: %+d steps (change it if you want).', q, n0), sprintf('%d', n0));
         end
         if strcmp(kind, 'move') && n ~= n0, say(sprintf('You changed the move to %+d.', n)); end
+    end
+
+    function M = closeLean(M)
+        % close-up lean (user, 24 Dec): dips on both sides -> computed from them;
+        % a dip on ONE side only -> lean -1 / +1 (that side darker), moved 100 at a
+        % time the same way until that dip is gone; no dips at all -> 0 (done).
+        % The side is kept: a one-sided dip on the OTHER side later is not
+        % chased back (overshoot) - the lean counts as done.
+        M.leanWhy = '';
+        if M.nBoth > 0
+            M.leanWhy = sprintf('dips on both sides in %d rows -> lean from them', M.nBoth);
+            return
+        end
+        if M.nOnlyL == 0 && M.nOnlyR == 0
+            M.lean = 0; M.leanWhy = 'no dips at all -> lean 0';
+            return
+        end
+        side = sign(M.nOnlyR - M.nOnlyL); if side == 0, side = leanLock; end
+        if leanLock ~= 0 && side ~= leanLock
+            M.lean = 0;
+            M.leanWhy = sprintf(['the one-sided dip is now on the %s (it was on the %s): not chased back ' ...
+                '(overshoot) -> lean counted as done'], lr(side), lr(leanLock));
+            return
+        end
+        if leanLock == 0, leanLock = side; end
+        M.lean = side;
+        M.leanWhy = sprintf('a dip on the %s only (%d rows) -> lean %+d, moving %d steps at a time until it is gone', ...
+            lr(side), max(M.nOnlyL, M.nOnlyR), side, o.closeStep);
     end
 
     function [tOk, lOk] = closeEnough(M)
@@ -500,6 +530,10 @@ plot(h, M.dipL, M.dipZ, 'cv-', 'MarkerFaceColor', 'c', 'MarkerSize', 5);
 plot(h, M.dipR, M.dipZ, 'cv-', 'MarkerFaceColor', 'c', 'MarkerSize', 5);
 if isfield(M, 'edgeMid') && numel(M.edgeMid) >= 2, plot(h, M.edgeMid, M.edgeZ, 'g-', 'LineWidth', 2); end
 if ~isempty(M.splitAt), plot(h, M.trace(M.splitAt), M.b(M.splitAt), 'go', 'MarkerSize', 13, 'LineWidth', 2); end
+end
+
+function s = lr(sd)
+if sd > 0, s = 'RIGHT'; else, s = 'LEFT'; end
 end
 
 function s = pm(e)

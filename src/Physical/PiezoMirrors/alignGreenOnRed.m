@@ -25,6 +25,9 @@ function res = alignGreenOnRed(opts)
 %   sweepOpts struct() (any sweepAxis / alignStedBeam option, e.g. maxRounds,
 %   edgeDrop (here 0.15: edges at 85% of the best), doneFrac), tol_px 1 (only reported: the walk always runs), nAvg 3,
 %   exposurePeak 0.5, maxExposure_ms 200, (greenMinRatio, redMaxRatio: accepted, no longer used), settle_s 0.5, camera [],
+%   axes 'xy' ('x' or 'y': only that axis),
+%   checkRed true (false: the red spot is never looked at, before or after; the target is
+%   redSpot [x y] px, or the camera centre when redSpot is []),
 %   json, outDir 'C:\lab\piezoMirrorCalibration', lookFcn / steerFcn (tests).
 % res: ok, why, red, green, steer (sweepAxis's result), redAfter, greenAfter,
 %   dist_px (final), dxy_px, counterStart, counterEnd (of the re-centring mirror).
@@ -35,7 +38,7 @@ if nargin < 1, opts = struct(); end
 o = struct('mirror', 'green2', 'axes', 'xy', 'tol_px', 1, 'maxNetSteps', 4000, 'maxStep', 500, 'startStep', 100, ...
     'nAvg', 3, 'exposurePeak', 0.5, 'greenMinRatio', 2, 'redMaxRatio', 1, 'settle_s', 0.5, 'ask', true, ...
     'camera', [], 'json', PiezoMirrorGui.DEFAULT_JSON, 'outDir', 'C:\lab\piezoMirrorCalibration', ...
-    'maxExposure_ms', 200, 'lookFcn', [], 'steerFcn', [], 'answerFcn', [], 'walkMirror', 'green1', 'sweepOpts', struct());
+    'maxExposure_ms', 200, 'lookFcn', [], 'steerFcn', [], 'answerFcn', [], 'walkMirror', 'green1', 'sweepOpts', struct(), 'checkRed', true, 'redSpot', []);
 fn = fieldnames(opts);
 for k = 1:numel(fn)
     if ~isfield(o, fn{k}), error('alignGreenOnRed:opts', 'Unknown option "%s".', fn{k}); end
@@ -94,7 +97,15 @@ fprintf(['\nalignGreenOnRed: the green spot onto the red one on the camera - the
     mat2str(PiezoMirrors.get(o.walkMirror).getPosition()), o.mirror, mat2str(res.counterStart));
 
 % ---- 1. red, 2. green ----
-R = look('red');
+if o.checkRed
+    R = look('red');
+else
+    if ~isempty(o.redSpot), sp = double(o.redSpot(:)');
+    elseif ~isempty(cam), sp = [(cam.width + 1) / 2, (cam.height + 1) / 2];
+    else, error('alignGreenOnRed:opts', 'checkRed false: give redSpot [x y].'); end
+    R = struct('ok', true, 'spot', sp, 'msg', 'not looked at (checkRed false)');
+    fprintf('   red not looked at (checkRed false): target (%.1f, %.1f) px\n', sp);
+end
 res.red = R;
 if ~R.ok, res = done(res, ['red: ' R.msg]); return; end
 G = look('green');
@@ -113,7 +124,7 @@ end
 % the walked mirror = green1, the re-centring mirror = green2, and the target
 % = the red spot instead of the camera centre.
 sw = struct('ask', false, 'useFit', 'A', 'withB', false, 'scanFrac', 0, 'maxRounds', 20, ...
-    'minGain', 0.01, 'doneFrac', 0.05, 'edgeDrop', 0.15, 'plot', false, 'greenFirst', false, 'greenAfter', false, ...
+    'minGain', 0.01, 'doneFrac', 0.05, 'donePx', 2.5, 'edgeDrop', 0.15, 'plot', false, 'greenFirst', false, 'greenAfter', false, ...
     'sweepMirror', o.walkMirror, 'centreMirror', o.mirror, 'target', R.spot, 'live', true, ...
     'outDir', o.outDir, 'json', o.json, 'liveView', live);
 f2 = fieldnames(o.sweepOpts);
@@ -123,7 +134,7 @@ fprintf('   now the red alignment on green: %s walks, %s brings the green spot b
 if isempty(o.steerFcn)
     L.set('sted', false); L.set('green', true); pause(o.settle_s);
     sw.camera = cam;
-    res.steer = sweepAxis('xy', sw);
+    res.steer = sweepAxis(o.axes, sw);
 else
     res.steer = o.steerFcn(o.mirror, R.spot, sw);
 end
@@ -132,7 +143,8 @@ fprintf('   alignment: %s\n', why0);
 res.steer.reason = why0;
 
 % ---- 5. red again (drift), green again ----
-R2 = look('red'); res.redAfter = R2;
+if o.checkRed, R2 = look('red'); else, R2 = R; end
+res.redAfter = R2;
 G2 = look('green'); res.greenAfter = G2;
 res.counterEnd = m.getPosition();
 if ~(R2.ok && G2.ok)

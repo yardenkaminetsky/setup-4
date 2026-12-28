@@ -87,18 +87,6 @@ old = tt.getDeadtime('Stage - MCS2')
 tt.setDeadtime('Stage - MCS2', 2e6)        % 2 us filter (lost on MATLAB restart)
 tt.setDeadtime('Stage - MCS2', old)        % undo
 
-%% ========== the sideways jump: forced-slip test (17 Dec) ==========
-% Needs a fresh start first (quit MATLAB, start it, main): the switch is new.
-% The same yz scan 5 times, the window fixed on the bead (no mirror moves).
-% Each line says JUMP (size, line) or no jump, and the bead's y before / after.
-c = [3324.59 734.58 4905];                 % <- the bead: x y z (um)
-s = getObjByName(ClassMCS2.NAME);
-s.scanForcedSlipOff = true;                % 1. as always (control)
-R1 = repeatStageScan(c, 5);
-s.scanForcedSlipOff = false;               % 2. the test: the scan axis may slip before each target
-R2 = repeatStageScan(c, 5);
-s.scanForcedSlipOff = true;                % back to as always (also back after every restart)
-
 %% ========== offline tests (no hardware; figures hidden) ==========
 set(groot, 'DefaultFigureVisible', 'off');
 testAlignStedLine; testAlignStedBead; testCentreStedBead; testMaximizeStedBead; testAlignStedBeam

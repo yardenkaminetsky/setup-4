@@ -686,8 +686,7 @@ classdef Window < handle
 
         function onExposure(obj)
             if isempty(obj.cam) || obj.busy, return; end
-            obj.cam.setExposure(obj.ui.expo.Value);
-            obj.skipFrames = 1;
+            obj.cam.setExposure(obj.ui.expo.Value);   % frames from before it come marked stale
             obj.ui.autoIdle.Value = false;
         end
 
@@ -739,7 +738,10 @@ classdef Window < handle
                 return
             end
             tGrab = toc(t0);
-            if obj.skipFrames > 0, obj.skipFrames = obj.skipFrames - 1; return; end
+            if obj.skipFrames > 0 || info.stale       % from before the stream start or the last exposure change
+                obj.skipFrames = max(obj.skipFrames - 1, 0);
+                return
+            end
             t0 = tic;
             img = double(img);
             [c, q] = obj.findSpot(img);
@@ -758,8 +760,7 @@ classdef Window < handle
                     t0 = tic;
                     obj.cam.setExposure(want);
                     tExpo = toc(t0);
-                    if obj.cam.exposure_ms ~= was
-                        obj.skipFrames = 1;           % the next frame may be from before
+                    if obj.cam.exposure_ms ~= was    % (frames from before it come marked stale)
                         expoWhy = sprintf('exposure %.3g -> %.3g ms', was, obj.cam.exposure_ms);
                     end
                 end

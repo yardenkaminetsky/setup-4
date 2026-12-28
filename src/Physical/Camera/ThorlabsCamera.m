@@ -67,6 +67,20 @@ classdef ThorlabsCamera < handle
         dummyCfg = struct()
         regKey = ''             % this object's entry in the shared-camera registry ('' = none)
         strm = []               % while recording (streamStart): struct t0, n
+        armT = []               % tic of the last start (Arm): the camera is not stopped within ARM_GUARD_S of it
+        expoT = []              % tic of the last exposure change made while the camera ran ([] = its frames are all new)
+        expoPrev_ms = NaN       % the exposure before that change
+        warnedStale = false     % warned once that frames kept the old exposure
+        liveExpo = true         % false: this camera ignored an exposure change while running: stop it for each
+    end
+
+    properties (Constant, Access = private)
+        % Both MATLAB crashes of 28 Dec 2026 (access violation in the camera
+        % library, on its own thread) came within a second of the camera
+        % being stopped right after it had been started. It is now stopped
+        % far less often (the exposure changes while it runs) and never
+        % within this long of starting it.
+        ARM_GUARD_S = 0.5
     end
 
     methods
@@ -91,6 +105,13 @@ classdef ThorlabsCamera < handle
                 fprintf('Camera: DUMMY mode, no hardware.\n');
                 return
             end
+            if isfield(cfg, 'testCam')                % tests only: a stand-in for the .NET camera object
+                obj.readInfo(cfg.testCam, 'test');
+                obj.cam.MaximumNumberOfFramesToQueue = int32(4);
+                obj.startStream();
+                obj.setExposure(exposure);
+                return
+            end
             obj.open(ThorlabsCamera.toChar(ThorlabsCamera.field(cfg, 'serial', '')));
             obj.setExposure(exposure);
         end
@@ -112,7 +133,11 @@ classdef ThorlabsCamera < handle
             if ~isempty(obj.regKey), ThorlabsCamera.registry('set', obj.regKey, {'busy', true}); end
             if obj.isDummy, return; end
             c = obj.cam;
-            try, if c.IsArmed, c.Disarm(); end, catch, end
+            if obj.isArmed() && double(c.MaximumNumberOfFramesToQueue) == nQueue
+                obj.dropQueued();                     % the same queue: no stop and restart needed
+                return
+            end
+            obj.disarm();
             c.MaximumNumberOfFramesToQueue = int32(nQueue);
             obj.startStream();
         end
@@ -123,9 +148,12 @@ classdef ThorlabsCamera < handle
             % (the camera's frame counter: gaps = frames lost), t (s since
             % streamStart when this call got it), tCam (the camera's own time
             % stamp, s, NaN if it gives none), queued (frames still waiting:
-            % growing = this caller is slower than the camera).
+            % growing = this caller is slower than the camera), stale (true =
+            % taken, or maybe taken, before the last setExposure: its
+            % brightness is for the old exposure), exposure_ms (the frame's
+            % own exposure if the camera says, else NaN).
             if isempty(obj.strm), error('ThorlabsCamera:stream', 'streamNext needs streamStart first.'); end
-            info = struct('frameNo', NaN, 't', NaN, 'tCam', NaN, 'queued', 0);
+            info = struct('frameNo', NaN, 't', NaN, 'tCam', NaN, 'queued', 0, 'stale', false, 'exposure_ms', NaN);
             if obj.isDummy
                 img = obj.dummyFrame();
                 obj.strm.n = obj.strm.n + 1;
@@ -135,11 +163,8 @@ classdef ThorlabsCamera < handle
                 d = f.ImageData;
                 img = reshape(uint16(d.ImageData_monoOrBGR), [double(d.Width_pixels) double(d.Height_pixels)])';
                 try, info.frameNo = double(f.FrameNumber); catch, end
-                try
-                    ts = f.TimeStampRelative_ns_or_null;
-                    if ~isempty(ts), info.tCam = double(ts) / 1e9; end
-                catch
-                end
+                try, info.tCam = ThorlabsCamera.nullable(f.TimeStampRelative_ns_OrNull) / 1e9; catch, end
+                [info.stale, info.exposure_ms] = obj.frameStale(f);
                 try, info.queued = double(obj.cam.NumberOfQueuedFrames); catch, end
             end
             info.t = toc(obj.strm.t0);
@@ -156,7 +181,8 @@ classdef ThorlabsCamera < handle
             if ~isempty(obj.regKey), ThorlabsCamera.registry('set', obj.regKey, {'busy', false}); end
             if obj.isDummy || isempty(obj.cam), return; end
             c = obj.cam;
-            try, if c.IsArmed, c.Disarm(); end, catch, end
+            if obj.isArmed() && double(c.MaximumNumberOfFramesToQueue) == 4, return; end   % already as normal
+            obj.disarm();
             c.MaximumNumberOfFramesToQueue = int32(4);
             obj.startStream();
         end
@@ -172,6 +198,10 @@ classdef ThorlabsCamera < handle
         end
 
         function setExposure(obj, ms)
+            % The exposure (ms). Changed while the camera runs: it is not
+            % stopped and restarted for it any more (see ARM_GUARD_S); only
+            % if the camera refuses that. Frames taken before the change are
+            % skipped by snap / spot and marked stale by streamNext.
             if obj.isDummy
                 obj.exposure_ms = ms;
                 return
@@ -183,11 +213,28 @@ classdef ThorlabsCamera < handle
             catch
                 us = max(us, 1);
             end
-            armed = obj.cam.IsArmed;
-            if armed, obj.cam.Disarm(); end
-            obj.cam.ExposureTime_us = uint32(us);
+            was = double(obj.cam.ExposureTime_us);
+            if us == was, obj.exposure_ms = was / 1000; return; end   % no change: nothing to do
+            if obj.isArmed()
+                ok = obj.liveExpo;
+                if ok
+                    try
+                        obj.cam.ExposureTime_us = uint32(us);
+                    catch                              % this camera wants to be stopped for it
+                        ok = false;
+                    end
+                end
+                if ~ok
+                    obj.disarm();
+                    obj.cam.ExposureTime_us = uint32(us);
+                    obj.startStream();
+                end
+                obj.expoT = tic;
+                obj.expoPrev_ms = was / 1000;
+            else
+                obj.cam.ExposureTime_us = uint32(us);
+            end
             obj.exposure_ms = double(obj.cam.ExposureTime_us) / 1000;
-            if armed, obj.startStream(); end
         end
 
         function ms = autoExpose(obj, target)
@@ -383,7 +430,7 @@ classdef ThorlabsCamera < handle
             end
             if ~isempty(obj.cam)
                 if left == 0                          % the last one: really close it
-                    try, if obj.cam.IsArmed, obj.cam.Disarm(); end, catch, end
+                    try, obj.disarm(); catch, end
                     try, obj.cam.Dispose(); catch, end
                 end
                 obj.cam = [];
@@ -396,7 +443,55 @@ classdef ThorlabsCamera < handle
 
         function startStream(obj)
             obj.cam.Arm();
+            obj.armT = tic;
+            obj.expoT = [];                           % a restart drops the frames taken before it
             obj.cam.IssueSoftwareTrigger();
+        end
+
+        function disarm(obj)
+            % Stops the camera, but not within ARM_GUARD_S of starting it
+            % (waits without letting timers or buttons run in between).
+            if ~obj.isArmed(), return; end
+            if ~isempty(obj.armT)
+                t0 = tic;
+                while toc(obj.armT) < obj.ARM_GUARD_S && toc(t0) < obj.ARM_GUARD_S
+                    java.lang.Thread.sleep(5);
+                end
+            end
+            obj.cam.Disarm();
+        end
+
+        function tf = isArmed(obj)
+            tf = false;
+            try, tf = logical(obj.cam.IsArmed); catch, end
+        end
+
+        function dropQueued(obj)
+            % frames already waiting in the camera's queue are thrown away
+            c = obj.cam;
+            for k = 1:100
+                if c.NumberOfQueuedFrames <= 0, break; end
+                c.GetPendingFrameOrNull();
+            end
+        end
+
+        function [tf, fe] = frameStale(obj, f)
+            % tf = true: frame f was (or may have been) taken before the last
+            % exposure change made while the camera ran. fe = the frame's own
+            % exposure (ms) if the camera says, else NaN. Frames come in
+            % order: once one with the new exposure is seen, the rest are new.
+            tf = false; fe = NaN;
+            try, fe = ThorlabsCamera.nullable(f.ExposureTime_us_orNull) / 1000; catch, end
+            if isempty(obj.expoT), return; end
+            if isfinite(fe)
+                tf = abs(fe - obj.exposure_ms) > 0.02 * obj.exposure_ms + 0.002;
+            else
+                % no exposure in the frame: new once it arrives later than a
+                % frame started before the change can (both exposures plus
+                % two read-outs of ~35 ms, and a margin)
+                tf = toc(obj.expoT) < (obj.expoPrev_ms + obj.exposure_ms) / 1000 + 0.12;
+            end
+            if ~tf, obj.expoT = []; end
         end
 
         function img = grabOne(obj)
@@ -417,14 +512,27 @@ classdef ThorlabsCamera < handle
         end
 
         function img = grabHw(obj)
-            c = obj.cam;
-            while c.NumberOfQueuedFrames > 0          % drop frames already taken
-                c.GetPendingFrameOrNull();
-            end
+            obj.dropQueued();                         % drop frames already taken
             % The next frame may have started exposing before this call:
-            % drop it too and keep the one after.
+            % drop it too and keep the one after - and after it, any frame
+            % still taken with the exposure from before the last change.
             obj.nextFrame();
             f = obj.nextFrame();
+            for k = 1:8
+                if ~obj.frameStale(f), break; end
+                if k == 8
+                    if ~obj.warnedStale
+                        obj.warnedStale = true;
+                        warning('ThorlabsCamera:stale', ['Camera %s: frames still come with the exposure ' ...
+                            'from before the last change; restarting the camera for it (and for every change from now on).'], ...
+                            obj.serial);
+                    end
+                    obj.liveExpo = false;
+                    obj.restartStream();
+                    obj.nextFrame();
+                end
+                f = obj.nextFrame();
+            end
             d = f.ImageData;
             w = double(d.Width_pixels);
             h = double(d.Height_pixels);
@@ -456,7 +564,7 @@ classdef ThorlabsCamera < handle
         end
 
         function restartStream(obj)
-            try, if obj.cam.IsArmed, obj.cam.Disarm(); end, catch, end
+            try, obj.disarm(); catch, end
             pause(0.3);
             obj.startStream();
         end
@@ -749,6 +857,17 @@ classdef ThorlabsCamera < handle
                         try, sdk.Dispose(); catch, end
                         sdk = [];
                     end
+            end
+        end
+
+        function v = nullable(x)
+            % a number the camera library may leave empty (.NET Nullable): NaN if empty
+            v = NaN;
+            try
+                if isempty(x), return; end
+                if isnumeric(x), v = double(x); return; end
+                if x.HasValue, v = double(x.Value); end
+            catch
             end
         end
 

@@ -20,9 +20,11 @@ classdef Window < handle
     %   'answers'  @(kind, text, choices) -> choice: answers questions and
     %              confirmations instead of the buttons (tests)
     %   'outDir', 'logDir'
+    %   'liveFps'  live pictures per second (default: the last value set
+    %              in the window, saved with setpref; first time 10)
 
     properties (Constant)
-        TICK_S = 0.25
+        FPS_MAX = 30                    % the "Live" box goes up to this
     end
 
     properties
@@ -37,12 +39,15 @@ classdef Window < handle
         lastResult = []
         graphs
         mirrors                         % stedgui.MirrorPanel
+        liveFps = 10                    % live pictures per second asked for
+        fpsSeen = NaN                   % pictures per second reached (smoothed)
     end
 
     properties (Access = private)
         ui = struct()
         tmr = []
-        tickN = 0
+        tShown = []                     % tic of the last picture drawn
+        tFpsLabel; tMirrors
         stopFlag = ''
         answer = ''
         answerFcn = []
@@ -83,8 +88,14 @@ classdef Window < handle
             p.addParameter('answers', []);
             p.addParameter('outDir', '');
             p.addParameter('logDir', 'C:\lab');
+            p.addParameter('liveFps', []);
             p.parse(varargin{:});
             a = p.Results;
+            if isempty(a.liveFps)
+                try, a.liveFps = getpref('stedGui', 'liveFps', 10); catch, a.liveFps = 10; end
+            end
+            obj.liveFps = min(max(round(double(a.liveFps)), 1), obj.FPS_MAX);
+            obj.tFpsLabel = tic; obj.tMirrors = tic;
             obj.lasers = a.lasers;
             obj.answerFcn = a.answers;
             obj.outDir = a.outDir;
@@ -424,8 +435,8 @@ classdef Window < handle
             % the spot line: text in the picture's top-left corner (drawn with the picture)
             obj.ui.camInfo = text(ax, 0.012, 0.988, 'No camera', 'Units', 'normalized', 'VerticalAlignment', 'top', ...
                 'FontSize', 12, 'Color', [1 1 1], 'BackgroundColor', [0 0 0], 'Margin', 3, 'Interpreter', 'none');
-            r = uigridlayout(cgr, [1 9], 'ColumnWidth', {40, 110, 64, 70, 24, 80, 120, '1x', 100}, 'Padding', 0, ...
-                'ColumnSpacing', 6, 'BackgroundColor', [1 1 1]);
+            r = uigridlayout(cgr, [1 12], 'ColumnWidth', {38, 96, 56, 56, 18, 66, 106, '1x', 28, 52, 64, 56}, ...
+                'Padding', 0, 'ColumnSpacing', 5, 'BackgroundColor', [1 1 1]);
             r.Layout.Row = 1;
             uilabel(r, 'Text', 'Zoom');
             pm = char(177);
@@ -440,7 +451,41 @@ classdef Window < handle
             obj.ui.autoIdle = uicheckbox(r, 'Text', 'auto when idle', 'Value', true, ...
                 'Tooltip', 'Between runs the exposure follows the spot (shorter when saturated, longer when dim)');
             uilabel(r, 'Text', '');
-            obj.ui.pause = uibutton(r, 'state', 'Text', 'Pause camera', 'Tooltip', 'Between runs: no new pictures');
+            liveTip = ['Live pictures per second (between runs: pictures taken; during a run: pictures drawn). ' ...
+                'The number after /s is the rate reached: finding the spot and drawing take time, so a higher ' ...
+                'setting may not be reached. Kept for the next time the window opens.'];
+            uilabel(r, 'Text', 'Live', 'HorizontalAlignment', 'right', 'Tooltip', liveTip);
+            obj.ui.fps = uispinner(r, 'Value', obj.liveFps, 'Limits', [1 obj.FPS_MAX], 'Step', 1, ...
+                'RoundFractionalValues', 'on', 'Tooltip', liveTip, 'ValueChangedFcn', @(~, ~) obj.onLiveFps());
+            obj.ui.fpsSeen = uilabel(r, 'Text', '/s', 'FontColor', [0.4 0.4 0.4], 'Tooltip', liveTip);
+            obj.ui.pause = uibutton(r, 'state', 'Text', 'Pause', 'Tooltip', 'Between runs: no new pictures');
+        end
+
+        function onLiveFps(obj)
+            % new live rate: the timer runs at it, pictures are drawn at it
+            obj.liveFps = obj.ui.fps.Value;
+            obj.fpsSeen = NaN; obj.tShown = [];
+            try, setpref('stedGui', 'liveFps', obj.liveFps); catch, end
+            if ~isempty(obj.tmr) && isvalid(obj.tmr)
+                obj.killTimer();
+                obj.startTimer();
+            end
+        end
+
+        function countShown(obj)
+            % the rate pictures are drawn at (smoothed), shown after "/s"
+            if ~isempty(obj.tShown)
+                dt = toc(obj.tShown);
+                if dt < 3
+                    if isnan(obj.fpsSeen), obj.fpsSeen = 1 / dt;
+                    else, obj.fpsSeen = 0.8 * obj.fpsSeen + 0.2 / dt; end
+                end
+            end
+            obj.tShown = tic;
+            if toc(obj.tFpsLabel) > 1 && ~isnan(obj.fpsSeen)
+                obj.tFpsLabel = tic;
+                obj.ui.fpsSeen.Text = sprintf('/s (%.1f)', obj.fpsSeen);
+            end
         end
 
         function buildSettings(obj, parent)
@@ -490,10 +535,11 @@ classdef Window < handle
         function onFrame(obj, img, c, q)
             obj.img = img; obj.spotC = c; obj.spotQ = q;
             if obj.busy && obj.located(q, c), obj.path(end + 1, :) = c; end
-            if toc(obj.tDraw) >= 0.1
+            if toc(obj.tDraw) >= 0.9 / obj.liveFps
                 obj.tDraw = tic;
                 obj.redraw();
                 drawnow limitrate;
+                obj.countShown();
             end
             if obj.busy && toc(obj.tCounters) > 0.7
                 obj.tCounters = tic;
@@ -599,7 +645,9 @@ classdef Window < handle
 
         % ---------------- timer ----------------
         function startTimer(obj)
-            obj.tmr = timer('Name', 'stedGuiTimer', 'Period', obj.TICK_S, 'ExecutionMode', 'fixedSpacing', ...
+            % fixedRate + drop: a new picture every 1/liveFps s, or as soon
+            % as the last one is done when that takes longer
+            obj.tmr = timer('Name', 'stedGuiTimer', 'Period', round(1000 / obj.liveFps) / 1000, 'ExecutionMode', 'fixedRate', ...
                 'BusyMode', 'drop', 'TimerFcn', @(~, ~) obj.onTick(), 'ErrorFcn', @(~, ~) obj.restartTimer());
             start(obj.tmr);
         end
@@ -621,8 +669,10 @@ classdef Window < handle
             try
                 if isempty(obj.fig) || ~isvalid(obj.fig), obj.killTimer(); return; end
                 if obj.busy, return; end
-                obj.tickN = obj.tickN + 1;
-                if ~isempty(obj.mirrors.moving) || mod(obj.tickN, 4) == 0
+                % the mirrors: every 0.2 s while one moves, else every second
+                % (not every picture: each look asks the controller)
+                if toc(obj.tMirrors) >= ifelse(isempty(obj.mirrors.moving), 1, 0.2)
+                    obj.tMirrors = tic;
                     obj.mirrors.tick();
                 end
                 if ~obj.ui.pause.Value, obj.liveFrame(); end

@@ -50,6 +50,7 @@ classdef Window < handle
         tFpsLabel; tMirrors; tFrame
         streaming = false               % between runs the camera records (streamStart)
         skipFrames = 0                  % frames to drop (taken before an exposure change)
+        tInUse = []                     % tic since the camera has been marked in use by another part
         tm = struct('mean', [], 'mirrors', 0, 'tLog', [], 'tSlowSince', [], 'tSlowLog', [])   % live timing
         stopFlag = ''
         answer = ''
@@ -118,6 +119,13 @@ classdef Window < handle
             obj.killTimer();
             obj.releaseCamera();
             if ~isempty(obj.fig) && isvalid(obj.fig), delete(obj.fig); end
+        end
+
+        function tf = isHealthy(obj)
+            % the window works: its figure is there and its timer (the live
+            % picture, the counters) runs (stedGui opens a new window if not)
+            tf = isvalid(obj) && ~isempty(obj.fig) && isvalid(obj.fig) && ~isempty(obj.tmr) && ...
+                isvalid(obj.tmr) && strcmp(obj.tmr.Running, 'on');
         end
 
         % ---------------- what the buttons do (also for tests) ----------------
@@ -695,7 +703,19 @@ classdef Window < handle
             % picture) and draws it
             if isempty(obj.cam), return; end
             if ~obj.streaming
-                if obj.cam.inUse(), return; end       % another part is taking a frame
+                if obj.cam.inUse()
+                    % another part is taking a frame: wait. Marked in use for
+                    % 2 s with no frame taken by anyone for 2 s: the mark was
+                    % left by something that is gone (a window that broke
+                    % off while recording): take the camera over
+                    if isempty(obj.tInUse), obj.tInUse = tic; end
+                    [~, age] = obj.cam.lastFrame();
+                    if toc(obj.tInUse) < 2 || age < 2, return; end
+                    obj.log('Camera: marked in use for %.0f s with no frames taken: left by something that is gone; taking it over', ...
+                        toc(obj.tInUse));
+                    obj.cam.freeStale();
+                end
+                obj.tInUse = [];
                 obj.cam.streamStart(4);
                 obj.streaming = true;
                 obj.skipFrames = 1;

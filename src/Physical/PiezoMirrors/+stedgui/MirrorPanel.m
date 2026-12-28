@@ -230,9 +230,12 @@ classdef MirrorPanel < handle
 
         function setEnable(obj)
             on = obj.ready() && ~obj.busyRun;
-            st = ifelse(on, 'on', 'off');
+            % while a move by hand runs, nothing that starts another move (one
+            % move at a time) or saves a position from the middle of it
+            free = on && isempty(obj.moving);
             set([obj.ui.up obj.ui.down obj.ui.left obj.ui.right obj.ui.undoBtn obj.ui.go obj.ui.zero obj.ui.goSaved ...
-                obj.ui.mirror obj.ui.store obj.ui.delSaved], 'Enable', st);
+                obj.ui.mirror obj.ui.store], 'Enable', ifelse(free, 'on', 'off'));
+            obj.ui.delSaved.Enable = ifelse(on, 'on', 'off');
             obj.ui.disconnect.Enable = ifelse(obj.ready() && ~obj.busyRun, 'on', 'off');
             obj.ui.connect.Enable = ifelse(~obj.busyRun, 'on', 'off');
         end

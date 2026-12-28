@@ -274,6 +274,13 @@ classdef ThorlabsCamera < handle
             end
         end
 
+        function freeStale(obj)
+            % Clears the "in use" mark (inUse) that another object sharing
+            % this camera left behind when it was deleted or broke off while
+            % recording or taking a frame. Only when nothing is taking frames.
+            if ~isempty(obj.regKey), ThorlabsCamera.registry('set', obj.regKey, {'busy', false}); end
+        end
+
         function ms = readExposure(obj)
             % The exposure set on the camera now (another object sharing it
             % may have changed it since this one did).

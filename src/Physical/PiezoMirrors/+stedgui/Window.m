@@ -59,6 +59,8 @@ classdef Window < handle
         lasers = []
         outDir = ''
         ownCam = false
+        camChoice = false               % true: the window opened the real camera itself (the Camera list offers the others)
+        switchingCam = false            % another camera is being opened: no live pictures meanwhile
         oldOnSpot = []
         tDraw; tDrawnow; tCounters
         img = []
@@ -74,10 +76,10 @@ classdef Window < handle
     end
 
     properties (Constant, Access = private)
-        ROUTINES = {'align', 'axis', 'check', 'steps', 'greenOnRed', 'centre'}
+        ROUTINES = {'align', 'axis', 'check', 'steps', 'greenOnRed', 'centre', 'record'}
         ROUTINE_LABELS = {'Align (x and y rounds)', 'One axis', 'Check (nothing changes)', ...
-            'Brightness steps', 'Green onto red', 'Centre the spot'}
-        RUNBAR = {'routine', 'pair', 'axes', 'edgeDrop', 'doneFrac', 'maxRounds', 'ask', 'greenFirst', 'greenAfter', 'save'}
+            'Brightness steps', 'Green onto red', 'Centre the spot', 'Recording test'}
+        RUNBAR = {'routine', 'pair', 'axes', 'scan', 'edgeDrop', 'doneFrac', 'maxRounds', 'ask', 'greenFirst', 'greenAfter', 'save'}
         C_IDLE = [0.95 0.95 0.95]; C_RUN = [0.90 0.94 1.00]; C_ASK = [1.00 0.95 0.82]
         C_OK = [0.88 0.96 0.89]; C_BAD = [1.00 0.90 0.89]
     end
@@ -153,11 +155,18 @@ classdef Window < handle
             obj.onRoutine();
         end
 
+        function [items, enabled] = cameraChoices(obj)
+            % the Camera list as shown, and whether it can be changed (tests)
+            items = obj.ui.camSel.Items;
+            enabled = strcmp(obj.ui.camSel.Enable, 'on');
+        end
+
         function setRunBar(obj, name, value)
             % one field of the run bar, as if typed (tests)
             switch name
                 case 'pair', obj.ui.pair.Value = value;
                 case 'axes', obj.ui.axes.Value = value;
+                case 'scan', obj.ui.scan.Value = value;
                 case 'edgeDrop', obj.ui.edge.Value = round(100 * (1 - value));
                 case 'doneFrac', obj.ui.done.Value = 100 * value;
                 case 'maxRounds', obj.ui.rounds.Value = value;
@@ -262,12 +271,20 @@ classdef Window < handle
             drawnow limitrate;
         end
 
+        function recorded(obj, S)
+            obj.graphs.recorded(S);
+            drawnow limitrate;
+        end
+
         function setTarget(obj, c)
             obj.runTarget = c;
         end
 
-        function k = stopKind(obj)
-            if toc(obj.tDrawnow) > 0.1
+        function k = stopKind(obj, quick)
+            % '' / 'finish' / 'now'; quick = true: without letting the window
+            % catch up first (the caller draws pictures meanwhile)
+            if nargin < 2, quick = false; end
+            if ~quick && toc(obj.tDrawnow) > 0.1
                 drawnow;
                 obj.tDrawnow = tic;
             end
@@ -373,7 +390,7 @@ classdef Window < handle
                 'Tooltip', 'Stops every mirror at once; a run ends where it is', 'ButtonPushedFcn', @(~, ~) obj.onStop());
 
             % ---- run bar ----
-            w = {54, 190, 44, 175, 36, 76, 54, 60, 62, 92, 58, 70, 50, 56, 82, 100, 116, 52, '1x', 130, 104};
+            w = {54, 190, 44, 175, 36, 76, 36, 104, 54, 60, 62, 92, 58, 70, 50, 56, 82, 100, 116, 52, '1x', 130, 104};
             rb = uigridlayout(g, [1 numel(w)], 'ColumnWidth', w, 'Padding', [8 4 8 4], 'ColumnSpacing', 4, ...
                 'BackgroundColor', [1 1 1]);
             obj.ui.rb = rb;
@@ -386,6 +403,11 @@ classdef Window < handle
                 'Tooltip', 'The first mirror walks the beam through the iris, the second keeps the spot on the target');
             uilabel(rb, 'Text', 'Axes', 'HorizontalAlignment', 'right');
             obj.ui.axes = uidropdown(rb, 'Items', {'x and y', 'x', 'y'}, 'ItemsData', {'xy', 'x', 'y'});
+            scanTip = ['In steps: a move, a picture, the next move. Continuous: one move per pass, every camera ' ...
+                'picture recorded, the mirror stopped at the edge (try the Recording test first). Kept until changed.'];
+            uilabel(rb, 'Text', 'Scan', 'HorizontalAlignment', 'right', 'Tooltip', scanTip);
+            obj.ui.scan = uidropdown(rb, 'Items', {'in steps', 'continuous'}, 'ItemsData', {'steps', 'continuous'}, ...
+                'Tooltip', scanTip);
             uilabel(rb, 'Text', 'Edge at', 'HorizontalAlignment', 'right');
             obj.ui.edge = uispinner(rb, 'Value', 85, 'Limits', [50 98], 'Step', 5, ...
                 'Tooltip', 'An edge = where the spot has this much of the round''s best brightness');
@@ -398,6 +420,8 @@ classdef Window < handle
             obj.ui.rounds = uispinner(rb, 'Value', 20, 'Limits', [1 100], 'Step', 1, 'RoundFractionalValues', 'on', ...
                 'Tooltip', 'At most this many rounds');
             obj.ui.ask = uicheckbox(rb, 'Text', 'Ask first', 'Tooltip', 'Ask before the far mirror goes to the middle');
+            try, obj.ui.scan.Value = getpref('stedGui', 'scan', 'steps'); catch, end
+            obj.ui.scan.ValueChangedFcn = @(~, ~) obj.onScanPick();
             obj.ui.greenFirst = uicheckbox(rb, 'Text', 'Green check', 'Value', true, ...
                 'Tooltip', 'STED: before the rounds, check that the green spot is on the target');
             obj.ui.greenAfter = uicheckbox(rb, 'Text', 'Green vs STED', 'Value', true, ...
@@ -429,10 +453,10 @@ classdef Window < handle
         function buildCamera(obj, parent)
             % buttons and the spot line on top, the picture below (no panel: the
             % window picture (exportapp) then matches the window)
-            cgr = uigridlayout(parent, [2 1], 'RowHeight', {30, '1x'}, 'Padding', [6 4 6 4], 'RowSpacing', 4, ...
+            cgr = uigridlayout(parent, [3 1], 'RowHeight', {28, 28, '1x'}, 'Padding', [6 4 6 4], 'RowSpacing', 4, ...
                 'BackgroundColor', [1 1 1]);
             ax = uiaxes(cgr);
-            ax.Layout.Row = 2;
+            ax.Layout.Row = 3;
             ax.Toolbar.Visible = 'off';
             disableDefaultInteractivity(ax);
             set(ax, 'XTick', [], 'YTick', [], 'YDir', 'reverse', 'DataAspectRatio', [1 1 1], 'Color', [0 0 0], ...
@@ -447,23 +471,33 @@ classdef Window < handle
             % the spot line: text in the picture's top-left corner (drawn with the picture)
             obj.ui.camInfo = text(ax, 0.012, 0.988, 'No camera', 'Units', 'normalized', 'VerticalAlignment', 'top', ...
                 'FontSize', 12, 'Color', [1 1 1], 'BackgroundColor', [0 0 0], 'Margin', 3, 'Interpreter', 'none');
-            r = uigridlayout(cgr, [1 12], 'ColumnWidth', {38, 96, 56, 56, 18, 66, 106, '1x', 28, 52, 64, 56}, ...
+            % row 1: which camera, zoom, live rate, pause; row 2: exposure
+            r = uigridlayout(cgr, [1 9], 'ColumnWidth', {50, 110, 38, 96, '1x', 28, 52, 64, 56}, ...
                 'Padding', 0, 'ColumnSpacing', 5, 'BackgroundColor', [1 1 1]);
             r.Layout.Row = 1;
+            r2 = uigridlayout(cgr, [1 6], 'ColumnWidth', {56, 56, 18, 66, 106, '1x'}, ...
+                'Padding', 0, 'ColumnSpacing', 5, 'BackgroundColor', [1 1 1]);
+            r2.Layout.Row = 2;
+            camTip = ['The camera shown and used (serial number). The list is read again each time it opens; ' ...
+                'the one picked is opened at once and next time the window opens.'];
+            uilabel(r, 'Text', 'Camera', 'Tooltip', camTip);
+            obj.ui.camSel = uidropdown(r, 'Items', {'none'}, 'ItemsData', {''}, 'Tooltip', camTip, ...
+                'DropDownOpeningFcn', @(~, ~) obj.fillCameraList(), 'ValueChangedFcn', @(~, ~) obj.onCameraPick());
             uilabel(r, 'Text', 'Zoom');
             pm = char(177);
             obj.ui.zoom = uidropdown(r, 'Items', {[pm '40 px'], [pm '80 px'], [pm '160 px'], [pm '320 px'], ...
                 'whole camera'}, 'ItemsData', {40, 80, 160, 320, Inf}, 'Value', 160, ...
                 'ValueChangedFcn', @(~, ~) obj.redraw());
-            uilabel(r, 'Text', 'Exposure', 'HorizontalAlignment', 'right');
-            obj.ui.expo = uieditfield(r, 'numeric', 'Value', 1, 'Limits', [0.01 5000], 'ValueDisplayFormat', '%.3g', ...
+            uilabel(r, 'Text', '');
+            uilabel(r2, 'Text', 'Exposure');
+            obj.ui.expo = uieditfield(r2, 'numeric', 'Value', 1, 'Limits', [0.01 5000], 'ValueDisplayFormat', '%.3g', ...
                 'ValueChangedFcn', @(~, ~) obj.onExposure());
-            uilabel(r, 'Text', 'ms');
-            obj.ui.autoNow = uibutton(r, 'Text', 'Auto now', 'ButtonPushedFcn', @(~, ~) obj.onAutoExpose());
-            obj.ui.autoIdle = uicheckbox(r, 'Text', 'auto when idle', 'Value', false, ...
+            uilabel(r2, 'Text', 'ms');
+            obj.ui.autoNow = uibutton(r2, 'Text', 'Auto now', 'ButtonPushedFcn', @(~, ~) obj.onAutoExpose());
+            obj.ui.autoIdle = uicheckbox(r2, 'Text', 'auto when idle', 'Value', false, ...
                 'Tooltip', ['Between runs the exposure follows the spot (shorter when saturated, longer when dim). ' ...
                 'Off when the window opens.']);
-            uilabel(r, 'Text', '');
+            uilabel(r2, 'Text', '');
             liveTip = ['Live pictures per second (between runs: pictures taken; during a run: pictures drawn). ' ...
                 'The number after /s is the rate reached: finding the spot and drawing take time, so a higher ' ...
                 'setting may not be reached. Kept for the next time the window opens.'];
@@ -561,28 +595,107 @@ classdef Window < handle
 
         % ---------------- camera ----------------
         function openCamera(obj, c)
+            % c: a ThorlabsCamera, a struct for ThorlabsCamera(struct), or []:
+            % the real camera picked last time if it is connected, else the
+            % first one found (then the Camera list offers the others)
             if exist('ThorlabsCamera', 'class') ~= 8
                 addpath(fullfile(fileparts(fileparts(fileparts(mfilename('fullpath')))), 'Camera'));
             end
+            obj.camChoice = isempty(c);
             try
                 if isa(c, 'ThorlabsCamera')
                     obj.cam = c;
+                elseif isempty(c)
+                    obj.cam = obj.openPreferred();
+                    obj.ownCam = true;
                 else
                     obj.cam = ThorlabsCamera(c);
                     obj.ownCam = true;
                 end
-                obj.oldOnSpot = obj.cam.onSpot;
-                obj.cam.onSpot = @(img, cc, q) obj.onFrame(img, cc, q);
-                obj.target = [(obj.cam.width + 1) / 2, (obj.cam.height + 1) / 2];
-                obj.cam.setExposure(obj.EXPOSURE_START_MS);   % not what the camera had last
-                obj.ui.expo.Value = obj.cam.exposure_ms;
-                obj.log('Camera %s (%d x %d px), target = the sensor centre (%.1f, %.1f)', obj.cam.serial, ...
-                    obj.cam.width, obj.cam.height, obj.target);
+                obj.attachCamera();
             catch err
                 obj.cam = [];
                 obj.ui.camInfo.String = ['No camera: ' err.message];
                 obj.log('Camera not opened: %s', err.message);
             end
+            obj.fillCameraList();
+        end
+
+        function c = openPreferred(obj)
+            pref = '';
+            try, pref = getpref('stedGui', 'camera', ''); catch, end
+            if ~isempty(pref)
+                try
+                    c = ThorlabsCamera(struct('serial', pref, 'exposure_ms', obj.EXPOSURE_START_MS));
+                    return
+                catch err
+                    if ~strcmp(err.identifier, 'ThorlabsCamera:notFound'), rethrow(err); end
+                    obj.log('Camera %s (picked last time) is not connected: opening the first camera found', pref);
+                end
+            end
+            c = ThorlabsCamera(struct('exposure_ms', obj.EXPOSURE_START_MS));
+        end
+
+        function attachCamera(obj)
+            % the window shows and uses obj.cam from now on
+            obj.oldOnSpot = obj.cam.onSpot;
+            obj.cam.onSpot = @(img, cc, q) obj.onFrame(img, cc, q);
+            obj.target = [(obj.cam.width + 1) / 2, (obj.cam.height + 1) / 2];
+            obj.cam.setExposure(obj.EXPOSURE_START_MS);   % not what the camera had last
+            obj.ui.expo.Value = obj.cam.exposure_ms;
+            obj.spotC = [NaN NaN]; obj.spotQ = []; obj.img = [];
+            obj.streaming = false;
+            obj.log('Camera %s (%d x %d px), target = the sensor centre (%.1f, %.1f)', obj.cam.serial, ...
+                obj.cam.width, obj.cam.height, obj.target);
+            if obj.camChoice, try, setpref('stedGui', 'camera', obj.cam.serial); catch, end, end
+        end
+
+        function fillCameraList(obj)
+            % the Camera list: the cameras connected (read again each time
+            % it opens), the one in use picked
+            dd = obj.ui.camSel;
+            cur = '';
+            if ~isempty(obj.cam) && isvalid(obj.cam), cur = obj.cam.serial; end
+            L = {};
+            if obj.camChoice
+                try, L = ThorlabsCamera.list(); catch, end
+            end
+            if ~isempty(cur) && ~any(strcmp(L, cur)), L = [{cur} L]; end
+            if isempty(cur)
+                dd.Items = [{'none open'} L]; dd.ItemsData = [{''} L]; dd.Value = '';
+            else
+                dd.Items = L; dd.ItemsData = L; dd.Value = cur;
+            end
+            dd.Enable = ifelse(obj.camChoice && ~obj.busy, 'on', 'off');   % on with one camera too: opening it reads the list again
+            if ~obj.camChoice, dd.Tooltip = 'The camera given when the window was opened'; end
+        end
+
+        function onCameraPick(obj)
+            % another camera picked: the new one is opened first (the camera
+            % library stays open meanwhile), then the old one is let go
+            s = obj.ui.camSel.Value;
+            if obj.busy || isempty(s) || (~isempty(obj.cam) && isvalid(obj.cam) && strcmp(s, obj.cam.serial)), return; end
+            obj.switchingCam = true;
+            back = onCleanup(@() obj.endSwitch()); %#ok<NASGU>
+            obj.ui.camInfo.String = sprintf('Opening camera %s ...', s);
+            drawnow limitrate;
+            try
+                newCam = ThorlabsCamera(struct('serial', s, 'exposure_ms', obj.EXPOSURE_START_MS));
+            catch err
+                obj.alert(sprintf('Camera %s could not be opened: %s', s, err.message));
+                obj.log('Camera %s not opened: %s', s, err.message);
+                obj.fillCameraList();
+                return
+            end
+            obj.releaseCamera();
+            obj.cam = newCam;
+            obj.ownCam = true;
+            obj.attachCamera();
+            obj.fillCameraList();
+        end
+
+        function endSwitch(obj)
+            if isvalid(obj), obj.switchingCam = false; end
         end
 
         function releaseCamera(obj)
@@ -703,7 +816,7 @@ classdef Window < handle
             % the spot near where it was, corrects the exposure (auto when
             % idle: the same rule as ThorlabsCamera.spotAuto, one step per
             % picture) and draws it
-            if isempty(obj.cam), return; end
+            if isempty(obj.cam) || obj.switchingCam, return; end
             if ~obj.streaming
                 if obj.cam.inUse()
                     % another part is taking a frame: wait. Marked in use for
@@ -724,14 +837,7 @@ classdef Window < handle
             end
             t0 = tic;
             try
-                [img, info] = obj.cam.streamNext();
-                nRead = 1;
-                % older frames waiting: go to the newest (at most the queue's
-                % 4, so a camera faster than this loop cannot keep it going)
-                while info.queued > 0 && nRead < 5
-                    [img, info] = obj.cam.streamNext();
-                    nRead = nRead + 1;
-                end
+                [img, info] = obj.cam.streamNext(true);   % the newest frame (older ones waiting: dropped unread)
             catch err
                 obj.stopStream();
                 obj.ui.camInfo.String = ['Camera: ' err.message];
@@ -922,6 +1028,7 @@ classdef Window < handle
             for k = 1:numel(fn), o.(fn{k}) = obj.overrides.(fn{k}); end
             o.pair = obj.ui.pair.Value;
             o.axes = obj.ui.axes.Value;
+            if ~strcmp(routine, 'record'), o.scan = obj.ui.scan.Value; end   % the recording test is always continuous
             o.edgeDrop = 1 - obj.ui.edge.Value / 100;
             o.doneFrac = obj.ui.done.Value / 100;
             o.maxRounds = obj.ui.rounds.Value;
@@ -934,8 +1041,9 @@ classdef Window < handle
 
         function setRunning(obj, tf)
             on = ifelse(tf, 'off', 'on');
-            set([obj.ui.routine obj.ui.pair obj.ui.axes obj.ui.edge obj.ui.done obj.ui.rounds obj.ui.ask ...
+            set([obj.ui.routine obj.ui.pair obj.ui.axes obj.ui.scan obj.ui.edge obj.ui.done obj.ui.rounds obj.ui.ask ...
                 obj.ui.greenFirst obj.ui.greenAfter obj.ui.save obj.ui.start obj.ui.autoNow obj.ui.expo obj.ui.set], 'Enable', on);
+            obj.ui.camSel.Enable = ifelse(~tf && obj.camChoice, 'on', 'off');
             obj.ui.finish.Enable = ifelse(tf, 'on', 'off');
             obj.mirrors.setBusy(tf);
             if ~tf, obj.onRoutine(true); end
@@ -1028,7 +1136,8 @@ classdef Window < handle
             en = @(h, tf) set(h, 'Enable', ifelse(tf, 'on', 'off'));
             en(obj.ui.pair, ~strcmp(r, 'greenOnRed'));
             en(obj.ui.axes, ~any(strcmp(r, {'centre', 'greenOnRed'})));
-            en(obj.ui.edge, ~strcmp(r, 'centre'));
+            en(obj.ui.scan, ~any(strcmp(r, {'centre', 'record'})));   % (the scan choice stays as picked)
+            en(obj.ui.edge, ~any(strcmp(r, {'centre', 'record'})));
             en(obj.ui.done, any(strcmp(r, {'align', 'check'})));
             en(obj.ui.rounds, any(strcmp(r, {'align', 'axis', 'greenOnRed'})));
             en(obj.ui.ask, any(strcmp(r, {'align', 'axis', 'greenOnRed'})));
@@ -1040,6 +1149,10 @@ classdef Window < handle
 
         function onPair(obj)
             obj.onRoutine(true);
+        end
+
+        function onScanPick(obj)
+            try, setpref('stedGui', 'scan', obj.ui.scan.Value); catch, end
         end
 
         function t = routineLabel(obj)

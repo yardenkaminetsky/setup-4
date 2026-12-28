@@ -100,6 +100,7 @@ classdef Aligner < handle
                 case 'steps',      res = obj.brightnessSteps();
                 case 'greenOnRed', res = obj.greenOnRed();
                 case 'centre',     res = obj.centreOnly();
+                case 'record',     res = obj.recordTest();
                 otherwise, error('stedgui:routine', 'Unknown routine "%s".', routine);
             end
             res.routine = routine;
@@ -371,6 +372,128 @@ classdef Aligner < handle
             res = obj.endRun(res, sprintf('%s: the spot is %.2f px from the target', obj.near.name, r.finalDist));
         end
 
+        function res = recordTest(obj)
+            % The recording test, per axis: the far mirror moves testSteps
+            % out and back in one move each while every camera picture is
+            % recorded; then it goes back (camera-guided) to where the spot
+            % was. Says how many pictures per step a continuous scan gets.
+            res = obj.emptyResult();
+            if ~obj.prepare(), res = obj.endRun(res, obj.fatal); return; end
+            lines = {};
+            for i = 1:numel(obj.o.axes)
+                if obj.stopping(), break; end
+                R = obj.recordRound(i, obj.o.axes(i));
+                res.rounds = obj.addRound(res.rounds, R);
+                if ~isempty(R.record), lines = [lines, R.record.lines]; end %#ok<AGROW>
+            end
+            res.ok = isempty(obj.fatal) && ~strcmp(obj.stopNow, 'now') && ~isempty(res.rounds);
+            res.lines = lines;
+            res = obj.endRun(res, 'recording test done', lines);
+        end
+
+        function R = recordRound(obj, r, axr)
+            R = obj.emptyRound();
+            R.round = r; R.axis = axr; R.mode = 'record'; R.scan = 'continuous';
+            obj.ax = axr; obj.axi = 1 + (axr == 'y');
+            hdr = sprintf('RECORDING TEST  |  %s %s', obj.far.name, axr);
+            obj.ui.roundStart(struct('kind', 'record', 'round', r, 'axis', axr, 'far', obj.far.name, ...
+                'near', obj.near.name, 'edgePct', NaN, 'maxRounds', numel(obj.o.axes)));
+            obj.note('---- recording test: %s %s, %d steps out and back ----', obj.far.name, axr, obj.o.testSteps);
+            obj.say([hdr '  |  brightness at the start'], {'Measuring the brightness where the mirrors are now.'});
+            R.lightBefore = obj.measureLight();
+            obj.rec = stedgui.Aligner.newRec();
+            obj.u = [NaN NaN];
+            obj.cRef = R.lightBefore.c; obj.lastC = obj.cRef;
+            obj.cnt0 = obj.counter();
+            obj.best = R.lightBefore.b;
+            obj.startPt = [R.lightBefore.b R.lightBefore.ring];
+            E1 = obj.sweepToEdge(obj.o.firstDir, 1, hdr, obj.o.testSteps);
+            R.why = {E1.why};
+            E2 = [];
+            if ~obj.stopping('now') && isempty(obj.fatal) && obj.counter() ~= obj.cnt0
+                E2 = obj.sweepToEdge(-obj.o.firstDir, 2, hdr, abs(obj.counter() - obj.cnt0));
+                R.why{2} = E2.why;
+            end
+            R.nFrames = numel(obj.rec.t);
+            R.lightAfter = R.lightBefore;
+            if R.nFrames >= 3, obj.finishRec(); end
+            R.record = obj.recordStats(E1, E2);
+            obj.ui.recorded(R.record);
+            obj.say([hdr '  |  result'], [R.record.lines, R.record.details]);
+            obj.note('%s', strjoin([R.record.lines, R.record.details], ' '));
+            % back to where the spot was (the counter came back; the spot may not have exactly)
+            if ~obj.stopping('now') && isempty(obj.fatal) && R.nFrames >= 3
+                obj.goAlong(0, 'back to where it started');
+                R.lightAfter = obj.measureLight();
+            end
+            obj.ui.roundEnd(R);
+            obj.saveRound(R);
+        end
+
+        function S = recordStats(obj, E1, E2)
+            % per pass: pictures recorded / taken, steps per s, steps and px
+            % per picture; a verdict for the continuous scan
+            r = obj.rec;
+            S = struct('axis', obj.ax, 'far', obj.far.name, 'pass', [], 't', r.t, 'cnt', r.cnt - obj.cnt0, ...
+                'passOf', r.pass, 'dxy', [r.cx r.cy] - obj.cRef, 'ok', r.ok, 'lines', {{}}, 'stepsPerPicture', NaN);
+            Es = {E1};
+            if ~isempty(E2), Es{2} = E2; end
+            good = r.ok & ~r.sat;
+            spp = NaN(1, numel(Es));
+            for p = 1:numel(Es)
+                E = Es{p};
+                P = struct('steps', E.moved, 'tMove', E.tMove, 'stepsPerS', abs(E.moved) / max(E.tMove, eps), ...
+                    'recorded', E.frames, 'whileMoving', E.framesMoving, 'taken', E.camFrames, ...
+                    'lost', max(E.camFrames - E.frames - E.stale, 0), 'stale', E.stale, ...
+                    'picturesPerS', E.framesMoving / max(E.tMove, eps), 'stepsPerPicture', NaN, ...
+                    'pxPerStep', NaN, 'pxPerPicture', NaN, 'bRange', [NaN NaN], 'why', E.why);
+                P.stepsPerPicture = abs(E.moved) / max(E.framesMoving, 1);
+                kk = E.k(good(E.k));
+                if numel(kk) >= 3 && isfield(r, 's') && numel(r.s) >= max(kk)
+                    travel = max(r.s(kk)) - min(r.s(kk));
+                    P.pxPerStep = travel / max(abs(E.moved), 1);
+                    P.pxPerPicture = P.pxPerStep * P.stepsPerPicture;
+                    P.bRange = 100 * [min(r.b(kk)) max(r.b(kk))] / max(obj.startPt(1), eps);
+                end
+                spp(p) = P.stepsPerPicture;
+                S.pass = [S.pass P];
+            end
+            S.stepsPerPicture = max(spp);
+            S.details = {};
+            for p = 1:numel(S.pass)
+                P = S.pass(p);
+                S.details{end + 1} = sprintf(['%s %s pass %d: %+d steps in %.2f s (%.0f steps/s); %d pictures ' ...
+                    'while moving (%.1f /s), %d recorded of %d taken%s: %.1f steps and %.2f px per picture.'], ...
+                    obj.far.name, obj.ax, p, P.steps, P.tMove, P.stepsPerS, P.whileMoving, P.picturesPerS, ...
+                    P.recorded, P.taken, ifelse(P.lost > 0, sprintf(' (%d lost)', P.lost), ''), ...
+                    P.stepsPerPicture, P.pxPerPicture);
+            end
+            % one line: the numbers, then what they mean for the continuous scan
+            m = obj.o.edgeMinStep;
+            spp = S.stepsPerPicture;
+            if ~isfinite(spp)
+                S.lines = {sprintf('%s %s: no pictures recorded while the mirror moved.', obj.far.name, obj.ax)};
+                return
+            end
+            px = max([S.pass.pxPerPicture]);
+            lostAll = sum([S.pass.lost]); takenAll = sum([S.pass.taken]);
+            nums = sprintf('%s %s: %.0f steps%s between pictures (%.0f pictures/s at %.0f steps/s, %s)', ...
+                obj.far.name, obj.ax, spp, ifelse(isfinite(px), sprintf(' (%.1f px)', px), ''), ...
+                mean([S.pass.picturesPerS]), mean([S.pass.stepsPerS]), ...
+                ifelse(lostAll == 0, 'none lost', sprintf('%d of %d lost', lostAll, takenAll)));
+            if spp <= m
+                v = sprintf('finer than the step scan''s smallest step (%d): continuous is fine.', m);
+            elseif spp <= 2.5 * m
+                v = sprintf('about as fine as the step scan near an edge (%d): continuous is usable.', m);
+            else
+                v = sprintf('coarser than the step scan (%d near an edge): use steps, or a shorter exposure.', m);
+            end
+            if takenAll > 0 && lostAll > 0.1 * takenAll
+                v = [v ' Many pictures were lost: the computer did not keep up.'];
+            end
+            S.lines = {sprintf('%s - %s', nums, v)};
+        end
+
         % ---------------- start / end of a run ----------------
         function ok = prepare(obj)
             % exposure, and a usable spot to start from
@@ -457,16 +580,22 @@ classdef Aligner < handle
             obj.startPt = [R.lightBefore.b R.lightBefore.ring];
             obj.showPoints();
 
-            % 2. to the first edge
+            % 2. to the first edge (in steps, or in one move recording every picture)
             dirn = obj.o.firstDir;
-            E1 = obj.stepToEdge(dirn, 1, obj.o.edgeStep, hdr);
+            cont = strcmp(obj.o.scan, 'continuous');
+            R.scan = obj.o.scan;
+            if cont, E1 = obj.sweepToEdge(dirn, 1, hdr); else, E1 = obj.stepToEdge(dirn, 1, obj.o.edgeStep, hdr); end
             R.edgeSteps = abs(obj.counter() - obj.cnt0);
             % 3. across, to the same point on the other side
             if E1.reached && ~obj.stopping()
-                a1 = obj.far.angleForSteps(obj.axi, dirn * R.edgeSteps);
-                plan = abs(obj.far.stepsForAngle(obj.axi, -2 * a1));
-                S2 = min(obj.o.edgeStep, max(obj.o.edgeMinStep, round(plan / 20)));
-                E2 = obj.stepToEdge(-dirn, 2, S2, hdr);
+                if cont
+                    E2 = obj.sweepToEdge(-dirn, 2, hdr);
+                else
+                    a1 = obj.far.angleForSteps(obj.axi, dirn * R.edgeSteps);
+                    plan = abs(obj.far.stepsForAngle(obj.axi, -2 * a1));
+                    S2 = min(obj.o.edgeStep, max(obj.o.edgeMinStep, round(plan / 20)));
+                    E2 = obj.stepToEdge(-dirn, 2, S2, hdr);
+                end
                 R.why = {E1.why, E2.why};
             else
                 R.why = {E1.why};
@@ -656,6 +785,154 @@ classdef Aligner < handle
             obj.note('pass %d (%s): %d pictures so far, counter now %d: %s', pass, sg, numel(obj.rec.t), obj.counter(), E.why);
         end
 
+        function E = sweepToEdge(obj, dirn, pass, hdr, nFixed)
+            % The continuous scan: ONE move of the far mirror in direction
+            % dirn, every camera picture on the way recorded (the camera's
+            % stream), the mirror stopped as soon as edgeFrames pictures in a
+            % row are edgeDrop below the best of the round (pass 2: only once
+            % past where the round started) or the spot is gone; else the move
+            % ends maxSteps from the round's start. nFixed (the recording
+            % test): exactly that many steps, no edge looked for.
+            fixed = nargin >= 5 && ~isempty(nFixed);
+            E = struct('reached', false, 'why', '', 'frames', 0, 'framesMoving', 0, 'camFrames', NaN, ...
+                'stale', 0, 'seconds', 0, 'tMove', NaN, 'moved', 0, 'darker', 0, 'k', []);
+            lvl = 1 - obj.o.edgeDrop;
+            sg = ifelse(dirn > 0, '+', '-');
+            cur = obj.counter();
+            if fixed
+                n = dirn * abs(round(nFixed));
+                stepName = ifelse(pass == 1, 'out', 'back');
+            else
+                n = obj.cnt0 + dirn * obj.o.maxSteps - cur;
+                stepName = ifelse(pass == 1, 'to the first edge', 'across to the other edge');
+            end
+            if n == 0 || (~fixed && dirn * n <= 0)
+                E.why = sprintf('%d steps from the round''s start (the most allowed)', obj.o.maxSteps);
+                return
+            end
+            obj.stage(sprintf('%s %s %s %s: one move, every picture recorded', obj.far.name, obj.ax, sg, stepName));
+            obj.say([hdr '  |  ' stepName], {sprintf(['%s %s moves %+d steps in one go; every camera picture on ' ...
+                'the way is recorded%s.'], obj.far.name, obj.ax, n, ifelse(fixed, '', ', and it stops at the edge'))});
+            k0 = numel(obj.rec.t);
+            d = [0 0]; d(obj.axi) = n;
+            obj.cam.streamStart(16);
+            endStream = onCleanup(@() obj.cam.streamStop()); %#ok<NASGU>
+            tStart = tic;
+            t0 = toc(obj.T0);                                 % the move's start on the run's clock
+            obj.far.startMoveBy(d);
+            moving = true; tEnd = []; nLow = 0; nGone = 0; fn = [NaN NaN];
+            tShow = tic; tCheck = tic;
+            timeout = abs(n) / 20 + 15;                       % s; the cubes step at hundreds of steps per s
+            while true
+                % STOP: looked at every picture without redrawing (the
+                % pictures shown let the button through); a full look 1/s
+                if toc(tCheck) > 1, tCheck = tic; halt = obj.stopping('now'); else, halt = obj.stopAsked(); end
+                if halt
+                    obj.far.stop(); E.why = 'STOP'; break
+                end
+                [img, info] = obj.cam.streamNext();
+                if isnan(fn(1)), fn(1) = info.frameNo; end
+                fn(2) = info.frameNo;
+                if moving && ~obj.far.isMoving()
+                    moving = false; tEnd = tic; E.tMove = toc(tStart);
+                end
+                if info.stale
+                    E.stale = E.stale + 1;
+                else
+                    ex = info.exposure_ms;
+                    if ~isfinite(ex), ex = obj.cam.exposure_ms; end
+                    keepCrop = mod(numel(obj.rec.t) - k0, 10) == 0;    % (a cut-out kept for every 10th picture)
+                    fr = obj.addFrame(img, pass, dirn, ex, info.frameNo, keepCrop);   % (cutOut takes only the part it needs)
+                    if moving, E.framesMoving = E.framesMoving + 1; end
+                    if ~isempty(obj.cam.onSpot)                   % the live picture (the window draws a few per s)
+                        q = fr.q; q.exposure_ms = ex; q.bayer = obj.cam.bayer;
+                        try, obj.cam.onSpot(img, fr.c, q); catch, end
+                    end
+                    if fr.located && fr.sat                       % too bright: half the exposure (brightness is per ms)
+                        was = obj.cam.exposure_ms;
+                        obj.cam.setExposure(was / 2);
+                        if obj.cam.exposure_ms < was, E.darker = E.darker + 1; end
+                    end
+                    if fixed
+                        if fr.located, nGone = 0; else, nGone = nGone + 1; end
+                        if nGone >= 15
+                            obj.far.stop(); E.why = 'the spot was lost'; break
+                        end
+                    else
+                        past = pass == 1 || dirn * (obj.rec.cnt(end) - obj.cnt0) > 0;
+                        low = false;
+                        if fr.located && ~fr.sat
+                            obj.best = max(obj.best, fr.b);
+                            low = fr.b < lvl * obj.best;
+                        end
+                        if (~fr.located || low) && past, nLow = nLow + 1; else, nLow = 0; end
+                        if nLow >= obj.o.edgeFrames
+                            obj.far.stop();
+                            kk = k0 + 1:numel(obj.rec.t);
+                            E.reached = any(obj.rec.ok(kk) & ~obj.rec.sat(kk) & obj.rec.b(kk) < lvl * obj.best);
+                            E.why = ifelse(E.reached, sprintf('edge: %.0f%% below the best, %d steps from the round''s start', ...
+                                100 * obj.o.edgeDrop, abs(obj.rec.cnt(end) - obj.cnt0)), 'the spot was lost');
+                            break
+                        end
+                    end
+                    if toc(tShow) > 0.25, tShow = tic; obj.showPoints(); end
+                end
+                if ~moving && toc(tEnd) > 0.15                     % the move ended (and a picture or two after it)
+                    if fixed
+                        E.why = 'done';
+                    else
+                        E.why = sprintf('%d steps from the round''s start (the most allowed): no edge', obj.o.maxSteps);
+                    end
+                    break
+                end
+                if toc(tStart) > timeout
+                    obj.far.stop(); E.why = sprintf('the move took longer than %.0f s: stopped', timeout); break
+                end
+            end
+            if isnan(E.tMove), E.tMove = toc(tStart); end
+            % a stopped cube coasts for a moment, and the controller reports
+            % its counter only every 250 ms: a few more pictures, then the counter
+            dummy = obj.far.controller.isDummy;
+            t1 = tic;
+            while toc(t1) < ifelse(dummy, 0.15, 0.35) && ~strcmp(E.why, 'STOP')
+                [img, info] = obj.cam.streamNext();
+                fn(2) = info.frameNo;
+                if ~info.stale
+                    ex = info.exposure_ms; if ~isfinite(ex), ex = obj.cam.exposure_ms; end
+                    obj.addFrame(img, pass, dirn, ex, info.frameNo, false);
+                end
+            end
+            E.seconds = toc(tStart);
+            E.moved = obj.counter() - cur;
+            E.k = k0 + 1:numel(obj.rec.t);
+            % each picture's counter: the one read lags (it is reported every
+            % 250 ms), so it is spread evenly in time from the start of the
+            % move to when the counter first read its final value (less half
+            % the report period); the counter as read is kept in cntRead
+            if ~isempty(E.k)
+                kk = E.k;
+                obj.rec.cntRead(kk, 1) = obj.rec.cnt(kk);
+                tRow = obj.rec.t(kk);                         % (on the run's clock, as t0)
+                iFin = find(obj.rec.cnt(kk) == cur + E.moved, 1);
+                if isempty(iFin), tFin = tRow(end); else, tFin = tRow(iFin) - ifelse(dummy, 0, 0.125); end
+                if tFin > t0
+                    obj.rec.cnt(kk) = round(cur + E.moved * min(max((tRow - t0) / (tFin - t0), 0), 1));
+                end
+            end
+            E.frames = numel(E.k);
+            E.camFrames = fn(2) - fn(1) + 1;
+            obj.showPoints();
+            obj.note('pass %d (%s, one move): %+d steps in %.2f s, %d pictures recorded (%d while moving) of %d taken: %s', ...
+                pass, sg, E.moved, E.tMove, E.frames, E.framesMoving, E.camFrames, E.why);
+        end
+
+        function tf = stopAsked(obj)
+            % STOP pressed? (without redrawing the window)
+            k = obj.ui.stopKind(true);
+            if strcmp(k, 'now'), obj.stopNow = 'now'; end
+            tf = strcmp(obj.stopNow, 'now');
+        end
+
         function n = backSteps(obj, S, dirn)
             % steps in -dirn that tilt the mirror back as far as S steps in dirn did
             n = max(1, abs(obj.far.stepsForAngle(obj.axi, -obj.far.angleForSteps(obj.axi, dirn * S))));
@@ -693,7 +970,12 @@ classdef Aligner < handle
             obj.showPoints();
         end
 
-        function fr = addFrame(obj, img, pass, dirn)
+        function fr = addFrame(obj, img, pass, dirn, ex, frameNo, keepCrop)
+            % one row of the recording; ex = the picture's exposure (ms, default
+            % the camera's), frameNo = the camera's picture number (NaN)
+            if nargin < 5 || ~isfinite(ex), ex = obj.cam.exposure_ms; end
+            if nargin < 6, frameNo = NaN; end
+            if nargin < 7, keepCrop = true; end
             [crop, org, satRaw] = obj.cutOut(img, obj.lastC);
             [cq, q] = ThorlabsCamera.spotCentroid(crop, false, obj.fullRaw * obj.sc^2);
             if ~q.ok && startsWith(q.msg, 'spot within'), q.ok = true; end   % the cut-out's border, not the sensor's
@@ -701,15 +983,15 @@ classdef Aligner < handle
             sat = satRaw >= 0.98 * obj.fullRaw;
             ok = (q.ok || startsWith(q.msg, 'saturated')) && all(isfinite(c));
             if ok, obj.lastC = c; end
-            ex = obj.cam.exposure_ms;
             k = numel(obj.rec.t) + 1;
             obj.rec.t(k, 1) = toc(obj.T0);
             obj.rec.pass(k, 1) = pass;   obj.rec.dir(k, 1) = dirn;   obj.rec.cnt(k, 1) = obj.counter();
             obj.rec.cx(k, 1) = c(1);     obj.rec.cy(k, 1) = c(2);    obj.rec.ok(k, 1) = ok;
             obj.rec.sat(k, 1) = sat;     obj.rec.total(k, 1) = q.total;   obj.rec.b(k, 1) = q.total / ex;
-            obj.rec.ringEven(k, 1) = q.ringEven;   obj.rec.expo(k, 1) = ex;
-            obj.rec.crop{k, 1} = uint16(max(crop, 0));
-            fr = struct('located', ok, 'sat', sat, 'b', q.total / ex, 'ring', q.ringEven, 'c', c);
+            obj.rec.ringEven(k, 1) = q.ringEven;   obj.rec.expo(k, 1) = ex;   obj.rec.frameNo(k, 1) = frameNo;
+            obj.rec.cntRead(k, 1) = obj.rec.cnt(k);
+            if keepCrop, obj.rec.crop{k, 1} = uint16(max(crop, 0)); else, obj.rec.crop{k, 1} = []; end
+            fr = struct('located', ok, 'sat', sat, 'b', q.total / ex, 'ring', q.ringEven, 'c', c, 'q', q);
         end
 
         function [crop, org, satRaw] = cutOut(obj, img, cc)
@@ -1319,7 +1601,8 @@ classdef Aligner < handle
         function r = newRec()
             r = struct('t', zeros(0, 1), 'pass', zeros(0, 1), 'dir', zeros(0, 1), 'cnt', zeros(0, 1), ...
                 'cx', zeros(0, 1), 'cy', zeros(0, 1), 'ok', false(0, 1), 'sat', false(0, 1), 'total', zeros(0, 1), ...
-                'b', zeros(0, 1), 'ringEven', zeros(0, 1), 'expo', zeros(0, 1), 'crop', {cell(0, 1)}, 's', zeros(0, 1));
+                'b', zeros(0, 1), 'ringEven', zeros(0, 1), 'expo', zeros(0, 1), 'frameNo', zeros(0, 1), 'cntRead', zeros(0, 1), ...
+                'crop', {cell(0, 1)}, 's', zeros(0, 1));
         end
 
         function R = emptyRound()
@@ -1327,7 +1610,8 @@ classdef Aligner < handle
             R = struct('round', 0, 'axis', '', 'mode', '', 'lightBefore', L, 'lightMiddle', L, 'lightAfter', L, ...
                 'edgeSteps', NaN, 'why', {{}}, 'nFrames', 0, 'fit', [], 'middle', NaN, 'sigma', NaN, 'fitMsg', '', ...
                 'offFrac', NaN, 'width', NaN, 'offsetSteps', NaN, 'possibleGain', NaN, 'answer', '', ...
-                'wentBack', false, 'centreSteps', [NaN NaN], 'gain', 0, 'improved', false, 'done', false);
+                'wentBack', false, 'centreSteps', [NaN NaN], 'gain', 0, 'improved', false, 'done', false, ...
+                'scan', 'steps', 'record', []);
         end
 
         function list = addRound(list, R)

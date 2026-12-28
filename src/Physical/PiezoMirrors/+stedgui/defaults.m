@@ -10,6 +10,9 @@ function [o, help] = defaults(routine)
 %   'steps'       small steps towards more light (was alignByBrightnessSteps)
 %   'greenOnRed'  the green spot onto the red one (was alignGreenOnRed)
 %   'centre'      the near mirror puts the spot on the target
+%   'record'      recording test: the far mirror moves testSteps out and back
+%                 in one move each, every camera picture recorded; says how
+%                 many pictures per step a continuous scan gets
 %
 % help.(name) says in a few words what each setting does (the window's
 % Settings tab shows it).
@@ -19,10 +22,14 @@ L = {
     'routine',        routine,  'what is run'
     'pair',           'sted',   'sted: sted2 walks, sted1 re-centres; green: green1 walks, green2 re-centres'
     'axes',           'xy',     'xy = x and y rounds in turn; or only x / only y'
+    'scan',           'steps',  ['steps = a move, a picture, the next move (step sizes: edgeStep / edgeMinStep); ' ...
+                                 'continuous = one move per pass with every camera picture recorded, stopped at the edge']
     'edgeDrop',       0.15,     'an edge = where the spot is this much dimmer than the best of the round (0.15 = 15%)'
     'edgeStep',       100,      'steps per move while walking to an edge'
     'edgeMinStep',    20,       'the smallest step, close to an edge'
     'maxSteps',       6000,     'never further than this many steps from where the round started'
+    'edgeFrames',     2,        'continuous scan: an edge needs this many pictures in a row below it (noise)'
+    'testSteps',      600,      'recording test: how far the far mirror moves out (and back)'
     'firstDir',       1,        'the first edge is looked for in this direction (+1 / -1)'
     'fitDrop',        0.05,     'the middle is halfway between where the fit falls this much below its top'
     'doneFrac',       0.05,     'aligned: the middle within this share of the scan width (0.05 = 5%)'
@@ -73,6 +80,9 @@ switch routine
         o.settle_s = 0.5;
         o.greenFirst = false; o.greenAfter = false;
     case 'centre'
+        o.greenFirst = false; o.greenAfter = false;
+    case 'record'
+        o.scan = 'continuous';
         o.greenFirst = false; o.greenAfter = false;
     otherwise
         error('stedgui:routine', 'Unknown routine "%s".', routine);

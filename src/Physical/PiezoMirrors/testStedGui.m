@@ -49,7 +49,8 @@ cfg.mirrors = { ...
     struct('name', 'green1', 'group', 'green', 'controller', 'green', 'channels', [1 2], 'maxSingleMove', 20000, ...
         'uradPerStep', 10 * [kUp(5) kDown(5); kUp(6) kDown(6)]), ...
     struct('name', 'green2', 'group', 'green', 'controller', 'green', 'channels', [3 4], 'maxSingleMove', 20000)};
-cam = ThorlabsCamera(struct('dummy', true, 'spotFcn', @spot, 'exposure_ms', 1, 'width', 800, 'height', 600));
+cam = ThorlabsCamera(struct('dummy', true, 'spotFcn', @spot, 'exposure_ms', 1, 'width', 800, 'height', 600, ...
+    'realTime', true));                                   % (recordings at the camera's pace: exposure + 30 ms)
 c0 = [(cam.width + 1) / 2, (cam.height + 1) / 2];
 greenBase = c0 + [0.6 -0.4];
 
@@ -182,6 +183,55 @@ w.mirrors.moveBy([3000 0]);
 waitMove();
 confirmAnswer = 'yes';
 check(isequal(PiezoMirrors.get('green2').getPosition() - p0, [150 -80]), 'by hand: a 3000-step move asked first; "no" = no move');
+
+% ---------------- 12. the Camera list: a camera given = only that one, no list read ----------------
+[camItems, camOn] = w.cameraChoices();
+check(isequal(camItems, {cam.serial}) && ~camOn, sprintf('camera list: %s, can be changed: %d', ...
+    strjoin(camItems, ', '), camOn));
+
+% ---------------- 13. recording test (KIM101 at 500 steps/s, camera at its own pace) ----------------
+ctrlS.setDriveParameters(500, []);
+pS2 = PiezoMirrors.get('sted2').getPosition();
+[pR0, bR0] = model('red');
+res = w.start('record', mergeS(fast, struct('axes', 'xy', 'testSteps', 150)));   % (600 would take the model's spot out of the iris)
+[pR1, bR1] = model('red');
+S = [res.rounds.record];
+spp = [S.stepsPerPicture];
+nRec = arrayfun(@(s) sum([s.pass.recorded]), S);
+nTaken = arrayfun(@(s) sum([s.pass.taken]), S);
+check(res.ok && numel(res.rounds) == 2 && all(isfinite(spp)) && all(spp > 5 & spp < 40) && all(nRec >= 0.9 * nTaken), ...
+    sprintf('recording test: %.1f / %.1f steps per picture (x / y), %s of %s pictures recorded', spp, ...
+    mat2str(nRec), mat2str(nTaken)));
+check(norm(pR1 - pR0) < 1.5 && abs(bR1 / bR0 - 1) < 0.05, sprintf(['recording test: the spot ends %.2f px from where ' ...
+    'it was, brightness %.1f%% of before (sted2 %s steps net)'], norm(pR1 - pR0), 100 * bR1 / bR0, ...
+    mat2str(PiezoMirrors.get('sted2').getPosition() - pS2)));
+check(numel(res.lines) == 2 && all(contains(res.lines, 'between pictures')), sprintf('recording test says: %s', ...
+    strjoin(res.lines, ' | ')));
+w.snapshot(fullfile(outDir, '12_record.png'));
+
+% ---------------- 14. continuous align (one move per pass, every picture) ----------------
+irisR = irisR + [14 -11];
+[~, b0, d0] = model('red');
+t0 = tic;
+res = w.start('align', mergeS(fast, struct('scan', 'continuous', 'greenFirst', false, 'greenAfter', false)));
+[p1, b1, d1] = model('red');
+fr = arrayfun(@(R) R.nFrames, res.rounds);
+check(res.ok && norm(d1) < 0.25 * norm(d0) && b1 > b0 && all(strcmp({res.rounds.scan}, 'continuous')), ...
+    sprintf(['continuous align: %d rounds in %.0f s (%s pictures a round), beam at the iris %.1f -> %.1f, ' ...
+    'brightness %.3f -> %.3f (%s)'], numel(res.rounds), toc(t0), mat2str(fr), norm(d0), norm(d1), b0, b1, res.stopReason));
+check(norm(p1 - c0) < 1, sprintf('continuous align: the spot ends %.2f px from the target', norm(p1 - c0)));
+w.snapshot(fullfile(outDir, '13_continuous.png'));
+
+% ---------------- 15. STOP during a continuous pass ----------------
+irisR = irisR + [10 8];
+tm = timer('StartDelay', 2.5, 'TimerFcn', @(~, ~) w.pressStop());
+start(tm);
+res = w.start('align', mergeS(fast, struct('scan', 'continuous', 'greenFirst', false, 'greenAfter', false)));
+delete(tm);
+moving = any(ctrlS.isMoving(1:4));
+check(~res.ok && contains(res.stopReason, 'STOP') && ~moving && ~w.busy, ...
+    sprintf('STOP (continuous): "%s", nothing moving afterwards', res.stopReason));
+ctrlS.setDriveParameters(2000, []);
 
 w.snapshot(fullfile(outDir, '11_end.png'));
 delete(w);

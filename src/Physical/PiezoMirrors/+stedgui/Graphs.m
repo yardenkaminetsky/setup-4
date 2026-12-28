@@ -82,9 +82,9 @@ classdef Graphs < handle
             end
             obj.curAxis = info.axis;
             obj.clearSweep();
-            word = struct('align', 'Round', 'check', 'Check', 'curve', 'Which side is brighter');
-            title(obj.axSweep, sprintf('%s %d  ·  %s %s  ·  brightness along the sweep', word.(info.kind), ...
-                info.round, info.far, info.axis), 'FontWeight', 'normal');
+            word = struct('align', 'Round', 'check', 'Check', 'curve', 'Which side is brighter', 'record', 'Recording test');
+            title(obj.axSweep, sprintf('%s %d  ·  %s %s  ·  brightness along the %s', word.(info.kind), ...
+                info.round, info.far, info.axis, ifelse(strcmp(info.kind, 'record'), 'move', 'sweep')), 'FontWeight', 'normal');
             col = obj.axisColour(info.axis);
             set(obj.h.p1, 'MarkerEdgeColor', col);
             set(obj.h.p2, 'MarkerFaceColor', col);
@@ -92,9 +92,13 @@ classdef Graphs < handle
             set([obj.h.r1], 'MarkerEdgeColor', col);
             set([obj.h.r2], 'MarkerFaceColor', col);
             set([obj.h.rl1 obj.h.rl2], 'Color', obj.tint(col, 0.55));
-            obj.h.level.Value = info.edgePct;
-            obj.h.level.Label = sprintf('edge: %.0f%% of the best', info.edgePct);
-            obj.h.level.Visible = 'on';
+            if isfinite(info.edgePct)
+                obj.h.level.Value = info.edgePct;
+                obj.h.level.Label = sprintf('edge: %.0f%% of the best', info.edgePct);
+                obj.h.level.Visible = 'on';
+            else
+                obj.h.level.Visible = 'off';                % the recording test looks for no edge
+            end
             G = obj.ghosts.(info.axis);
             for k = 1:numel(obj.h.ghost)
                 if k <= numel(G)
@@ -179,7 +183,55 @@ classdef Graphs < handle
                 obj.rounds(end + 1, :) = [size(obj.rounds, 1) + 1, 1 + strcmp(R.axis, 'y'), v, R.done];
                 obj.drawProg();
             end
-            obj.statLine(R.lightAfter.b, sprintf('round %d of at most %d', R.round, obj.o.maxRounds), R.mode);
+            if strcmp(R.mode, 'record')
+                obj.statLine(R.lightAfter.b, sprintf('recording test: %s done', R.axis), R.mode);
+            else
+                obj.statLine(R.lightAfter.b, sprintf('round %d of at most %d', R.round, obj.o.maxRounds), R.mode);
+            end
+        end
+
+        function recorded(obj, S)
+            % recording test: bottom left the spot's path (camera px from
+            % where it started), bottom right the far mirror's counter at each
+            % picture against the time in the move (dots = pictures; hollow =
+            % out, filled = back)
+            ax = obj.axLand;
+            delete(obj.h.landTxt(isgraphics(obj.h.landTxt)));
+            obj.h.landTxt = gobjects(0);
+            title(ax, sprintf('The spot''s path during the test (%s %s)', S.far, S.axis), 'FontWeight', 'normal');
+            set([obj.h.landXk obj.h.landYk obj.h.landXb obj.h.landYb], 'XData', NaN, 'YData', NaN);
+            P = S.dxy(S.ok, :);
+            if isempty(P), P = [0 0]; end
+            set(obj.h.landPath, 'XData', P(:, 1), 'YData', P(:, 2));
+            set(obj.h.landLast, 'XData', P(end, 1), 'YData', P(end, 2));
+            m = max([4; abs(P(:))]) * 1.15;
+            set(ax, 'XLim', [-m m], 'YLim', [-m m]);
+            ax = obj.axProg;
+            title(ax, 'The far mirror''s counter at each picture', 'FontWeight', 'normal');
+            xlabel(ax, 's since the move started'); ylabel(ax, 'steps from the start');
+            ax.XTickMode = 'auto';
+            obj.h.progRef.Value = 0; obj.h.progRef.Label = 'start'; obj.h.progRef.Color = obj.INK2;
+            set(obj.h.progLine, 'XData', NaN, 'YData', NaN);
+            isY = strcmp(S.axis, 'y');
+            hOut = ifelse(isY, obj.h.progYb, obj.h.progXb); hBack = ifelse(isY, obj.h.progY, obj.h.progX);
+            for p = 1:2
+                k = S.passOf == p;
+                hh = ifelse(p == 1, hOut, hBack);
+                if ~any(k), set(hh, 'XData', NaN, 'YData', NaN); continue; end
+                t = S.t(k) - min(S.t(k));
+                set(hh, 'XData', t, 'YData', S.cnt(k), 'LineStyle', 'none');
+            end
+            allT = []; allC = [];
+            for hh = [obj.h.progX obj.h.progY obj.h.progXb obj.h.progYb]
+                allT = [allT, hh.XData(:)']; allC = [allC, hh.YData(:)']; %#ok<AGROW>
+            end
+            if any(isfinite(allT))
+                xlim(ax, [0, max(allT(isfinite(allT))) * 1.05 + 0.05]);
+                c = allC(isfinite(allC));
+                pad = max(10, 0.08 * (max(c) - min(c)));
+                ylim(ax, [min([c 0]) - pad, max([c 0]) + pad]);
+            end
+            obj.statLine(obj.light0, sprintf('recording test: %.0f steps between pictures', S.stepsPerPicture), 'record');
         end
 
         function stepDone(obj, S)
@@ -403,7 +455,7 @@ classdef Graphs < handle
 
         function statLine(obj, bNow, where, mode)
             if ~isfinite(obj.light0) || ~isfinite(bNow), return; end
-            if strcmp(mode, 'check') || strcmp(mode, 'curve')
+            if any(strcmp(mode, {'check', 'curve', 'record'}))
                 obj.stat.Text = sprintf('Brightness at the start %s /ms   ·   %s', obj.num(obj.light0), where);
             else
                 obj.stat.Text = sprintf('Brightness   at the start %s /ms   now %s /ms   (%+.1f%%)      ·      %s', ...

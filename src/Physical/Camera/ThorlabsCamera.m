@@ -81,6 +81,9 @@ classdef ThorlabsCamera < handle
         % far less often (the exposure changes while it runs) and never
         % within this long of starting it.
         ARM_GUARD_S = 0.5
+        % Frames the camera keeps for the reader (the oldest dropped beyond
+        % it). A recording (streamStart) of up to this many needs no restart.
+        QUEUE = 16
     end
 
     methods
@@ -107,7 +110,7 @@ classdef ThorlabsCamera < handle
             end
             if isfield(cfg, 'testCam')                % tests only: a stand-in for the .NET camera object
                 obj.readInfo(cfg.testCam, 'test');
-                obj.cam.MaximumNumberOfFramesToQueue = int32(4);
+                obj.cam.MaximumNumberOfFramesToQueue = int32(obj.QUEUE);
                 obj.startStream();
                 obj.setExposure(exposure);
                 return
@@ -129,12 +132,12 @@ classdef ThorlabsCamera < handle
             % frames instead of taking its own). End with streamStop; do not
             % call snap / spot in between (they skip queued frames).
             if nargin < 2 || isempty(nQueue), nQueue = 64; end
-            obj.strm = struct('t0', tic, 'n', 0, 'lastShown', -inf);
+            obj.strm = struct('t0', tic, 'n', 0, 'lastShown', -inf, 'tDummy', []);
             if ~isempty(obj.regKey), ThorlabsCamera.registry('set', obj.regKey, {'busy', true}); end
             if obj.isDummy, return; end
             c = obj.cam;
-            if obj.isArmed() && double(c.MaximumNumberOfFramesToQueue) == nQueue
-                obj.dropQueued();                     % the same queue: no stop and restart needed
+            if obj.isArmed() && double(c.MaximumNumberOfFramesToQueue) >= nQueue
+                obj.dropQueued();                     % the queue is big enough: no stop and restart needed
                 return
             end
             obj.disarm();
@@ -142,8 +145,10 @@ classdef ThorlabsCamera < handle
             obj.startStream();
         end
 
-        function [img, info] = streamNext(obj)
-            % The next frame of a recording (streamStart). img: raw counts
+        function [img, info] = streamNext(obj, newest)
+            % The next frame of a recording (streamStart); newest = true: the
+            % newest one, the older ones waiting are thrown away unread
+            % (info.dropped = how many; for a live view). img: raw counts
             % (uint16 from the camera, double in dummy mode). info: frameNo
             % (the camera's frame counter: gaps = frames lost), t (s since
             % streamStart when this call got it), tCam (the camera's own time
@@ -153,12 +158,38 @@ classdef ThorlabsCamera < handle
             % brightness is for the old exposure), exposure_ms (the frame's
             % own exposure if the camera says, else NaN).
             if isempty(obj.strm), error('ThorlabsCamera:stream', 'streamNext needs streamStart first.'); end
-            info = struct('frameNo', NaN, 't', NaN, 'tCam', NaN, 'queued', 0, 'stale', false, 'exposure_ms', NaN);
+            if nargin < 2, newest = false; end
+            info = struct('frameNo', NaN, 't', NaN, 'tCam', NaN, 'queued', 0, 'stale', false, 'exposure_ms', NaN, ...
+                'dropped', 0);
             if obj.isDummy
+                % dummyCfg.realTime: frames come at the camera's pace
+                % (exposure + 30 ms read-out), not as fast as asked for
+                if ThorlabsCamera.field(obj.dummyCfg, 'realTime', false)
+                    period = (obj.exposure_ms + 30) / 1000;
+                    if isempty(obj.strm.tDummy), obj.strm.tDummy = tic; obj.strm.nDue = 0; end
+                    obj.strm.nDue = obj.strm.nDue + 1;
+                    late = toc(obj.strm.tDummy) - obj.strm.nDue * period;
+                    if late < 0
+                        java.lang.Thread.sleep(round(-1000 * late));
+                    elseif late > 0.5 * period                 % a slow reader: frames were lost meanwhile
+                        k = floor(late / period);
+                        obj.strm.nDue = obj.strm.nDue + k;
+                        obj.strm.n = obj.strm.n + k;
+                    end
+                    info.tCam = obj.strm.nDue * period;
+                end
                 img = obj.dummyFrame();
                 obj.strm.n = obj.strm.n + 1;
                 info.frameNo = obj.strm.n;
+                info.exposure_ms = obj.exposure_ms;
             else
+                if newest
+                    c = obj.cam;
+                    while c.NumberOfQueuedFrames > 1 && info.dropped < 100
+                        c.GetPendingFrameOrNull();
+                        info.dropped = info.dropped + 1;
+                    end
+                end
                 f = obj.nextFrame();
                 d = f.ImageData;
                 img = reshape(uint16(d.ImageData_monoOrBGR), [double(d.Width_pixels) double(d.Height_pixels)])';
@@ -181,9 +212,9 @@ classdef ThorlabsCamera < handle
             if ~isempty(obj.regKey), ThorlabsCamera.registry('set', obj.regKey, {'busy', false}); end
             if obj.isDummy || isempty(obj.cam), return; end
             c = obj.cam;
-            if obj.isArmed() && double(c.MaximumNumberOfFramesToQueue) == 4, return; end   % already as normal
+            if obj.isArmed() && double(c.MaximumNumberOfFramesToQueue) == obj.QUEUE, return; end   % already as normal
             obj.disarm();
-            c.MaximumNumberOfFramesToQueue = int32(4);
+            c.MaximumNumberOfFramesToQueue = int32(obj.QUEUE);
             obj.startStream();
         end
 
@@ -386,7 +417,7 @@ classdef ThorlabsCamera < handle
                 try, c.Gain = c.ConvertDecibelsToGain(0); catch, end   % no gain: linear, least noise
                 c.OperationMode = Thorlabs.TSI.TLCameraInterfaces.OperationMode.SoftwareTriggered;
                 c.FramesPerTrigger_zeroForUnlimited = uint32(0);       % free-running after one trigger
-                c.MaximumNumberOfFramesToQueue = int32(4);
+                c.MaximumNumberOfFramesToQueue = int32(obj.QUEUE);
                 obj.startStream();
                 ThorlabsCamera.registry('add', serial, c);
                 obj.regKey = serial;
@@ -627,6 +658,30 @@ classdef ThorlabsCamera < handle
     end
 
     methods (Static)
+        function serials = list()
+            % The serial numbers of the Thorlabs cameras connected: those
+            % open in this MATLAB first, then those found on USB. Best with a
+            % camera already open (the SDK then stays open meanwhile).
+            serials = ThorlabsCamera.registry('openKeys');
+            d = ThorlabsCamera.THORCAM_DIR;
+            if ~isfile([d 'Thorlabs.TSI.TLCamera.dll']), return; end
+            if ~contains(lower(getenv('PATH')), lower(d))
+                setenv('PATH', [d ';' getenv('PATH')]);
+            end
+            old = cd(d);
+            back = onCleanup(@() cd(old)); %#ok<NASGU>
+            NET.addAssembly([d 'Thorlabs.TSI.TLCamera.dll']);
+            NET.addAssembly([d 'Thorlabs.TSI.TLCameraInterfaces.dll']);
+            sdk = ThorlabsCamera.sdkRef('acquire');
+            try
+                L = sdk.DiscoverAvailableCameras();
+                for k = 1:L.Count, serials{end + 1} = char(L.Item(k - 1)); end %#ok<AGROW>
+            catch
+            end
+            ThorlabsCamera.sdkRef('release');
+            serials = unique(serials, 'stable');
+        end
+
         function col = spotColour(img, bayer, c, rPx)
             % The colour of a spot on a colour (Bayer) camera: the mean signal
             % per pixel of the red, green and blue pixels within rPx of c
@@ -793,6 +848,7 @@ classdef ThorlabsCamera < handle
             %   n = registry('release', key)  one less; returns how many are left
             %       registry('set', key, {field, value, ...})
             %   e = registry('get', key)
+            %   c = registry('openKeys')      serials of the real cameras open here
             persistent m
             if isempty(m), m = containers.Map('KeyType', 'char', 'ValueType', 'any'); end
             out = [];
@@ -834,6 +890,13 @@ classdef ThorlabsCamera < handle
                     m(key) = e;
                 case 'get'
                     if ~isempty(key) && m.isKey(key), out = m(key); end
+                case 'openKeys'                               % real cameras open in this MATLAB
+                    ks = m.keys;
+                    out = {};
+                    for k = 1:numel(ks)
+                        e = m(ks{k});
+                        if ~isempty(e.cam), out{end + 1} = ks{k}; end %#ok<AGROW>
+                    end
             end
         end
     end

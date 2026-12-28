@@ -24,7 +24,7 @@ classdef Window < handle
     %              in the window, saved with setpref; first time 10)
 
     properties (Constant)
-        FPS_MAX = 30                    % the "Live" box goes up to this
+        FPS_MAX = 20                    % the "Live" box goes up to this (the screen takes at most 20 /s: drawnow limitrate)
     end
 
     properties
@@ -590,9 +590,9 @@ classdef Window < handle
                 obj.redraw();
                 if obj.busy
                     drawnow limitrate;                % during a run: also lets STOP through
-                elseif obj.liveFps > 20
-                    drawnow nocallbacks;              % limitrate would cap it at 20 /s
                 else
+                    % never a full drawnow here: it waits for the screen
+                    % (70-100 ms a picture on the lab PC, once 3 s)
                     drawnow limitrate nocallbacks;
                 end
                 obj.countShown();
@@ -703,8 +703,12 @@ classdef Window < handle
             t0 = tic;
             try
                 [img, info] = obj.cam.streamNext();
-                while info.queued > 0                 % older frames waiting: go to the newest
+                nRead = 1;
+                % older frames waiting: go to the newest (at most the queue's
+                % 4, so a camera faster than this loop cannot keep it going)
+                while info.queued > 0 && nRead < 5
                     [img, info] = obj.cam.streamNext();
+                    nRead = nRead + 1;
                 end
             catch err
                 obj.stopStream();
@@ -772,10 +776,17 @@ classdef Window < handle
 
         % ---------------- timer ----------------
         function startTimer(obj)
-            % a fast tick (Windows rounds timer periods up to 15.6 ms steps,
-            % so a period of 1/liveFps gave 16 /s for 20); onTick takes a
-            % picture when one is due
-            obj.tmr = timer('Name', 'stedGuiTimer', 'Period', 0.01, 'ExecutionMode', 'fixedRate', ...
+            % A short tick; onTick takes a picture when one is due (Windows
+            % rounds timer periods up to 15.6 ms steps, so a period of
+            % 1/liveFps gave 16 /s for 20).
+            % fixedSpacing, NOT fixedRate: the next tick is queued only a
+            % period after this one has ended, so MATLAB always gets moments
+            % with no timer event waiting. With fixedRate a tick was always
+            % waiting (a picture takes longer than 10 ms), and a click on a
+            % state button (Pause, Side panel), which runs every waiting
+            % event before it finishes, never finished: the window froze
+            % with MATLAB at 100% (28 Dec).
+            obj.tmr = timer('Name', 'stedGuiTimer', 'Period', 0.01, 'ExecutionMode', 'fixedSpacing', ...
                 'BusyMode', 'drop', 'TimerFcn', @(~, ~) obj.onTick(), 'ErrorFcn', @(~, ~) obj.restartTimer());
             start(obj.tmr);
         end
@@ -788,7 +799,24 @@ classdef Window < handle
         end
 
         function restartTimer(obj)
-            try, if isvalid(obj.tmr) && strcmp(obj.tmr.Running, 'off'), start(obj.tmr); end, catch, end
+            % the tick stopped on an error (or Ctrl+C): start it again a
+            % second later (inside this ErrorFcn it still counts as running)
+            obj.log('Live view: the timer stopped; restarting it');
+            try
+                t = timer('Name', 'stedGuiTimerRestart', 'StartDelay', 1, 'ExecutionMode', 'singleShot', ...
+                    'TimerFcn', @(~, ~) restart(), 'StopFcn', @(t, ~) delete(t));   % deleted once it has stopped
+                start(t);
+            catch
+            end
+            function restart()
+                try
+                    if isvalid(obj) && ~isempty(obj.tmr) && isvalid(obj.tmr) && strcmp(obj.tmr.Running, 'off') ...
+                            && ~isempty(obj.fig) && isvalid(obj.fig)
+                        start(obj.tmr);
+                    end
+                catch
+                end
+            end
         end
 
         function onTick(obj)
@@ -811,7 +839,9 @@ classdef Window < handle
             catch err
                 if ~strcmp(err.message, obj.lastTickErr)
                     obj.lastTickErr = err.message;
-                    obj.log('Timer: %s', err.message);
+                    where = '';
+                    if ~isempty(err.stack), where = sprintf(' (%s, line %d)', err.stack(1).name, err.stack(1).line); end
+                    obj.log('Timer: %s%s', err.message, where);
                 end
             end
         end

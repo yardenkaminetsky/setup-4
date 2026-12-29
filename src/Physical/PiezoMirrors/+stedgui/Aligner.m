@@ -13,9 +13,13 @@ classdef Aligner < handle
     %   Then the NEAR mirror (sted1 / green2) puts the spot back on the target.
     %
     % Routines (run(name)):
-    %   'align'       rounds of x and y in turn until, in the last x and the last
-    %                 y round, the middle was within doneFrac of the scan width
-    %                 (or donePx camera px) from where the round started
+    %   'align'       rounds of x and y in turn until the middle is within
+    %                 doneFrac of the scan width (or donePx camera px) from
+    %                 where the round started; an axis within it rests while
+    %                 the other goes on, and is looked at once more at the end.
+    %                 Overshoot (o.overshoot): when the middle drifts the same
+    %                 way round after round, the far mirror goes past it by
+    %                 what the drift says is still to come
     %   'axis'        one axis, again while a round makes the spot brighter
     %   'check'       one round per axis, but back to where it was: nothing changes
     %   'steps'       per axis: a check round says which side is brighter, then the
@@ -77,6 +81,7 @@ classdef Aligner < handle
         stepNo = [0 0]          % align rounds: [step, steps in the round] (for the headings)
         chips = []              % the status bar's step chips (stedgui.Window.showSteps), [] = none
         walkedAt = struct('x', -Inf, 'y', -Inf)   % the round after which each axis last walked
+        drift = struct('x', [], 'y', [])          % per axis, the last round: its middle (m) and where the far went (g), px
     end
 
     methods
@@ -98,7 +103,7 @@ classdef Aligner < handle
             obj.T0 = tic;
             obj.stopNow = ''; obj.fatal = '';
             obj.satAccept = false; obj.satWarn = ''; obj.stepNo = [0 0];
-            obj.chips = []; obj.walkedAt = struct('x', -Inf, 'y', -Inf);
+            obj.chips = []; obj.walkedAt = struct('x', -Inf, 'y', -Inf); obj.drift = struct('x', [], 'y', []);
             obj.summaryLines = {};
             if obj.o.save && ~isempty(obj.o.outDir)
                 obj.runDir = fullfile(obj.o.outDir, sprintf('stedGui_%s_%s_%s', routine, obj.o.pair, ...
@@ -166,47 +171,81 @@ classdef Aligner < handle
             % every axis - the far mirror then had (almost) nothing to do.
             % Walk ticked: after a round, an axis that closes in too slowly
             % walks (far and near together), then the rounds go on.
+            % An axis whose brightest point is at the centre (within
+            % "aligned below") rests while the others go on. When none is
+            % left, every axis not looked at since the last round in which
+            % some axis was off is checked again, in a round of its own (an
+            % axis found off again goes back into the rounds). Aligned when
+            % every axis was within the limit after the last round in which
+            % one was not.
             stopReason = '';
             axTxt = strjoin(cellstr(axList(:))', ' and ');
+            sweep = axList;                               % the axes of the next round
+            lastDone = -Inf(1, numel(axList));            % the round in which each axis was last within the limit
+            lastBad = 0;                                  % the last round in which a swept axis was not
+            checking = false;
             for r = 1:obj.o.maxRounds
-                obj.chipsRound(r, axList);
-                allDone = true; anyMoved = false;
-                for i = 1:numel(axList)
-                    obj.stepNo = [i, numel(axList) + 1];
+                obj.chipsRound(r, sweep, checking);
+                anyMoved = false;
+                doneNow = false(1, numel(sweep));
+                for i = 1:numel(sweep)
+                    obj.stepNo = [i, numel(sweep) + 1];
                     obj.chipAt(i);
-                    R = obj.sweepRound(r, axList(i), 'align', i == numel(axList));
+                    R = obj.sweepRound(r, sweep(i), 'align', i == numel(sweep));
                     res.rounds = obj.addRound(res.rounds, R);
-                    allDone = allDone && R.done;
+                    j = find(axList == sweep(i), 1);
+                    doneNow(i) = R.done;
+                    if R.done, lastDone(j) = r; else, lastBad = r; end
                     anyMoved = anyMoved || (~strcmp(R.answer, 'back') && ~R.wentBack);
                     if obj.stopping(), break; end
                 end
                 obj.stepNo = [0 0];
                 if ~obj.stopping(), obj.chipAt(0); end
                 if obj.stopping(), break; end
-                if ~allDone && ~anyMoved
+                if ~all(doneNow) && ~anyMoved
                     % the far mirror went back on every axis (nothing brighter
                     % found, or "back" chosen): another round would do the same
                     stopReason = sprintf(['round %d: on %s the far mirror found nowhere brighter to go (or "back" was ' ...
-                        'chosen), so it stayed; not aligned'], r, axTxt);
+                        'chosen), so it stayed; not aligned'], r, strjoin(cellstr(sweep(:))', ' and '));
                     break
                 end
-                if allDone
-                    res.aligned = true;
-                    stopReason = sprintf(['aligned: in round %d the brightest point was at the camera centre on %s ' ...
-                        '(within %s)'], r, axTxt, obj.doneText());
-                    break
+                still = sweep(~doneNow);
+                if isempty(still)
+                    recheck = axList(lastDone <= lastBad);
+                    if isempty(recheck)
+                        res.aligned = true;
+                        if all(lastDone == r)
+                            stopReason = sprintf(['aligned: in round %d the brightest point was at the camera centre on %s ' ...
+                                '(within %s)'], r, axTxt, obj.doneText());
+                        else
+                            when = arrayfun(@(k) sprintf('%s in round %d', axList(k), lastDone(k)), 1:numel(axList), ...
+                                'UniformOutput', false);
+                            stopReason = sprintf(['aligned: the brightest point was at the camera centre on %s (within %s; ' ...
+                                '%s)'], axTxt, obj.doneText(), strjoin(when, ', '));
+                        end
+                        break
+                    end
+                    obj.note('---- %s at the centre; %s rested meanwhile: looked at once more ----', ...
+                        strjoin(cellstr(sweep(:))', ' and '), strjoin(cellstr(recheck(:))', ' and '));
+                    sweep = recheck; checking = true;
+                else
+                    if any(doneNow)
+                        obj.note('---- %s at the centre (within %s): it rests while %s goes on ----', ...
+                            strjoin(cellstr(sweep(doneNow))', ' and '), obj.doneText(), strjoin(cellstr(still(:))', ' and '));
+                    end
+                    sweep = still; checking = false;
                 end
                 if r == obj.o.maxRounds
                     stopReason = sprintf(['%d rounds done (the most allowed), not aligned yet: the brightest point ' ...
-                        'is not at the centre on %s'], r, axTxt);
+                        'is not at the centre on %s'], r, strjoin(cellstr(sweep(:))', ' and '));
                     break
                 end
-                % slow on an axis (Walk ticked): far and near walk together
-                if obj.o.walk
-                    for i = 1:numel(axList)
-                        W = obj.walkWanted(res.rounds, axList(i), r);
+                % slow on an axis still in the rounds (Walk ticked): far and near walk together
+                if obj.o.walk && ~checking
+                    for i = 1:numel(sweep)
+                        W = obj.walkWanted(res.rounds, sweep(i), r);
                         if isempty(W), continue; end
-                        Wk = obj.walkAxis(axList(i), W, r);
+                        Wk = obj.walkAxis(sweep(i), W, r);
                         if isempty(res.walks), res.walks = Wk; else, res.walks(end + 1) = Wk; end
                         if obj.stopping(), break; end
                     end
@@ -804,6 +843,18 @@ classdef Aligner < handle
                 if strcmp(a, 'back'), R.answer = 'back'; end
             end
             if obj.halted(), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
+            % overshoot (Overshoot ticked): when the middle drifts the same
+            % way round after round (the near mirror's re-centring pulls it
+            % back each time), go past it by what that drift says is still
+            % to come - never past where this sweep saw the spot
+            sMid = sGo;
+            if ~strcmp(R.answer, 'back')
+                ex = obj.overshootFor(R, axr, r, sMid);
+                if ex ~= 0
+                    sGo = sMid + ex; R.overshoot = ex;
+                    goName = sprintf('%+.1f px past the middle (the drift)', ex);
+                end
+            end
             obj.say([hdr '  |  to ' goName], {midTxt});
             if ~strcmp(R.answer, 'back')
                 obj.goAlong(sGo, ['to ' goName]);
@@ -811,7 +862,9 @@ classdef Aligner < handle
                 R.lightMiddle = obj.measureLight();
                 gm = R.lightMiddle.b / R.lightBefore.b - 1;
                 nm = hypot(R.lightBefore.sigma, R.lightMiddle.sigma) / R.lightBefore.b;
-                R.wentBack = gm < -max(obj.o.minGain, 3 * nm);
+                % (past the middle on purpose it is darker there: the near
+                % mirror's re-centring brings the light back)
+                R.wentBack = gm < -max(obj.o.minGain, 3 * nm) && R.overshoot == 0;
                 obj.ui.landed(struct('kind', 'middle', 'n', r, 'axis', axr, 'spot', R.lightMiddle.c, ...
                     'ok', R.lightMiddle.ok, 'target', obj.target, 'kept', ~R.wentBack, 'b', R.lightMiddle.b, ...
                     'offFrac', R.offFrac));
@@ -830,13 +883,18 @@ classdef Aligner < handle
             % steps differ and the sweep went out and back), and the
             % brightest point's distance as a share of the scan width (for
             % the walk)
+            if strcmp(R.answer, 'middle') && ~R.wentBack
+                obj.drift.(axr) = struct('m', sMid, 'g', sGo, 'round', r);   % (for the next round's overshoot)
+            else
+                obj.drift.(axr) = [];
+            end
             if ~strcmp(R.answer, 'back') && ~R.wentBack
-                R.farGo = obj.stepsFor(sGo);
+                R.farGo = obj.stepsFor(sMid);
                 if strcmp(R.answer, 'middle')
                     R.goFrac = R.offFrac;
                 else
                     good = obj.rec.ok & ~obj.rec.sat & isfinite(obj.rec.s);
-                    if nnz(good) >= 3, R.goFrac = abs(sGo) / max(max(obj.rec.s(good)) - min(obj.rec.s(good)), eps); end
+                    if nnz(good) >= 3, R.goFrac = abs(sMid) / max(max(obj.rec.s(good)) - min(obj.rec.s(good)), eps); end
                 end
             end
 
@@ -1654,6 +1712,44 @@ classdef Aligner < handle
             try, obj.cam.onSpot(img, c, q); catch, end
         end
 
+        % ---------------- the overshoot of a round ----------------
+        function ex = overshootFor(obj, R, axr, r, m)
+            % How far past this round's middle m (px along the sweep) the far
+            % mirror goes. Each round closes a share q of the way that is
+            % still to go (the near mirror's re-centring pulls the middle
+            % back): last round the middle was m1 and the far went g1 (past
+            % it too, if it overshot), so q = (|m1| - |m|) / |g1| and the
+            % whole way still to go is |m| / q. The far goes overshootDamp of
+            % the part past the middle, at most overshootMax x |m|, and never
+            % past where this sweep saw the spot (less 5% of its width).
+            % Only on a middle (not "brightest"), the same way as last round,
+            % in the round right after it, and not when already aligned.
+            ex = 0;
+            if ~obj.o.overshoot || ~strcmp(R.answer, 'middle') || R.done || ~isfinite(m) || m == 0, return; end
+            P = obj.drift.(axr);
+            if isempty(P) || P.round ~= r - 1 || sign(P.m) ~= sign(m) || P.g == 0, return; end
+            a1 = abs(P.m); a2 = abs(m); g1 = abs(P.g);
+            q = (a1 - a2) / g1;                       % the share of the way one round closes
+            if q >= 1, return; end                    % (closing fast, or last round went too far)
+            if q <= 0
+                want = obj.o.overshootMax * a2;       % not closing at all: the most
+            else
+                want = obj.o.overshootDamp * (a2 / q - a2);
+            end
+            extra = min(want, obj.o.overshootMax * a2);
+            good = obj.rec.ok & ~obj.rec.sat & isfinite(obj.rec.s);
+            if nnz(good) < 3, return; end
+            s = obj.rec.s(good);
+            w = max(s) - min(s);
+            if m > 0, lim = max(s) - 0.05 * w; else, lim = -min(s) - 0.05 * w; end
+            extra = min(extra, lim - a2);
+            if extra < 0.5, return; end
+            ex = sign(m) * extra;
+            obj.note(['overshoot %s: the middle was %+.1f px last round (the far went %+.1f px), %+.1f px now: ' ...
+                'each round closes %.0f%% of the way, about %.1f px still to come; going %+.1f px past the middle'], ...
+                axr, P.m, P.g, m, 100 * max(q, 0), ifelse(q > 0, a2 / max(q, eps) - a2, Inf), ex);
+        end
+
         % ---------------- the walk: far and near of one axis together ----------------
         function W = walkWanted(obj, rounds, axr, r)
             % After round r: does axis axr close in too slowly? Yes when in
@@ -1691,12 +1787,15 @@ classdef Aligner < handle
                 nLeft = log(obj.o.doneFrac / g) / log(rho);
             end
             if nLeft <= obj.o.walkRounds, return; end
-            W = struct('farDir', sign(fB), 'farStep', min(obj.o.walkMaxStep, max(obj.o.walkMinStep, round(abs(fB)))), ...
-                'rho', rho, 'nLeft', nLeft, 'why', '');
+            % the way still to go (far steps): each round closes 1 - rho of
+            % it; the walk takes it in about four moves, then goes on past
+            if rho < 0.95, T = abs(fB) * rho / (1 - rho); else, T = 19 * abs(fB); end
+            W = struct('farDir', sign(fB), 'farStep', min(obj.o.walkMaxStep, max(obj.o.walkMinStep, round(T / 4))), ...
+                'rho', rho, 'nLeft', nLeft, 'T', T, 'why', '');
             W.why = sprintf(['the rounds close in slowly on %s: %s went %+d, then %+d steps, and %s %s, then %s back - ' ...
-                'only %.0f%% closer a round, %s more rounds at this pace'], axr, obj.far.name, fA, fB, obj.near.name, ...
-                mat2str(nA), mat2str(nB), 100 * (1 - min(rho, 1)), ifelse(isinf(nLeft), 'no end in', ...
-                sprintf('about %d', ceil(nLeft))));
+                'only %.0f%% closer a round, %s more rounds at this pace (about %d steps still to go)'], axr, obj.far.name, ...
+                fA, fB, obj.near.name, mat2str(nA), mat2str(nB), 100 * (1 - min(rho, 1)), ifelse(isinf(nLeft), 'no end in', ...
+                sprintf('about %d', ceil(nLeft))), round(T));
 
             function n = centreOf(rr)
                 % the near mirror's re-centring steps [x y] in round rr
@@ -1713,16 +1812,17 @@ classdef Aligner < handle
             % The walk on axis axr: the far mirror moves W.farStep steps the
             % way the rounds kept going, then the near mirror puts the spot
             % back on the target in one move (from its camera model; the
-            % small moves only if that missed by more than walkTol_px); the
-            % brightness after each such pair says when to stop: darker than
-            % the brightest by more than the noise, or walkPatience moves
-            % without getting brighter. Then both back to the brightest
-            % point (the far by the same angle, the near re-centres) and the
-            % rounds go on.
+            % small moves only if that missed by more than walkTol_px). Like a
+            % sweep it goes on PAST the brightest point: it stops once two
+            % moves in a row are clearly darker than the brightest (walkDrop,
+            % or 3x the noise), or after walkPatience moves without getting
+            % brighter. Then both go back to the peak (a parabola through the
+            % points around the brightest; the far by the same angle, the
+            % near re-centres) and the rounds go on.
             ai = 1 + (axr == 'y');
             obj.ax = axr; obj.axi = ai;
-            Wk = struct('axis', axr, 'round', r, 'moves', 0, 'best', 0, 'gain', 0, 'farSteps', 0, ...
-                'why', W.why, 'endWhy', '');
+            Wk = struct('axis', axr, 'round', r, 'moves', 0, 'best', 0, 'peak', NaN, 'step', W.farDir * W.farStep, ...
+                'gain', 0, 'farSteps', 0, 'why', W.why, 'endWhy', '');
             keyN = matlab.lang.makeValidName([obj.near.name '_xy']);
             M = obj.modelOf(keyN);
             if any(isnan(M.u(:)))
@@ -1730,12 +1830,13 @@ classdef Aligner < handle
                 Wk.endWhy = 'not started'; return
             end
             obj.walkedAt.(axr) = r;
+            obj.drift.(axr) = [];                         % (the next round's overshoot starts afresh)
             hdr = sprintf('WALK %s', axr);
             F = W.farDir * W.farStep;
             obj.chipWalk(axr, 'now');
             obj.say(sprintf('%s  |  %s and %s walk together', hdr, obj.far.name, obj.near.name), ...
                 {sprintf('Switching to the walk: %s.', W.why), sprintf(['%s %s moves %+d steps at a time and %s puts ' ...
-                'the spot back after each, until it stops getting brighter; then back to the rounds.'], ...
+                'the spot back after each; past the brightest point until clearly darker, then back to the peak and on with the rounds.'], ...
                 obj.far.name, axr, F, obj.near.name)}, 'walk');
             obj.note('==== WALK %s (after round %d): %s ====', axr, r, W.why);
             obj.ui.walkStart(struct('axis', axr, 'far', obj.far.name, 'near', obj.near.name, 'round', r));
@@ -1745,8 +1846,8 @@ classdef Aligner < handle
                 Wk.endWhy = 'no usable spot to start from';
             else
                 best = L0.b; bestK = 0; nWorse = 0;
-                dropTol = max(obj.o.minGain, 3 * max(L0.sigma / L0.b, 0));
-                steps = zeros(0, 1); bPct = zeros(0, 1);
+                dropTol = max(obj.o.walkDrop, 3 * max(L0.sigma / L0.b, 0));
+                steps = zeros(0, 1); bPct = zeros(0, 1); bs = zeros(0, 1);
                 farSum = 0; pxSum = 0;
                 why = sprintf('%d moves (the most allowed)', obj.o.walkMaxMoves);
                 for k = 1:obj.o.walkMaxMoves
@@ -1788,15 +1889,16 @@ classdef Aligner < handle
                     end
                     if ~L.ok, why = 'the spot was lost'; break; end
                     b = L.b;
-                    steps(k, 1) = k * F; bPct(k, 1) = 100 * b / L0.b;
+                    steps(k, 1) = k * F; bPct(k, 1) = 100 * b / L0.b; bs(k, 1) = b;
                     Wk.moves = k;
                     if b > best * (1 + obj.o.minGain / 2), best = b; bestK = k; nWorse = 0; else, nWorse = nWorse + 1; end
                     obj.ui.walkPoints(struct('steps', steps, 'bPct', bPct, 'best', bestK, 'n', k, 'axis', axr, 'b', b));
                     obj.note('walk %s move %d: %s %s %+d, %s %s: brightness %.5g (%+.2f%% of the start; brightest %+.2f%% at move %d)', ...
                         axr, k, obj.far.name, axr, F, obj.near.name, mat2str(nn), b, 100 * (b / L0.b - 1), ...
                         100 * (best / L0.b - 1), bestK);
-                    if b < best * (1 - dropTol)
-                        why = sprintf('%.1f%% darker than at move %d: past the brightest point', 100 * (1 - b / best), bestK);
+                    if k >= 2 && all(bs(k - 1:k) < best * (1 - dropTol))   % (two in a row: not one noisy picture)
+                        why = sprintf('%.1f%% darker than at move %d (two moves in a row): past the brightest point', ...
+                            100 * (1 - mean(bs(k - 1:k)) / best), bestK);
                         break
                     end
                     if nWorse >= obj.o.walkPatience
@@ -1804,11 +1906,15 @@ classdef Aligner < handle
                         break
                     end
                 end
-                % back to the brightest point: the far by the same angle, then the near re-centres
-                if ~obj.halted() && Wk.moves > bestK
-                    nBack = (Wk.moves - bestK) * F;
-                    back = [0 0]; back(ai) = obj.far.stepsForAngle(ai, -obj.far.angleForSteps(ai, nBack));
-                    obj.say(sprintf('%s  |  back to the brightest point (move %d)', hdr, bestK), {});
+                % back to the peak: the far by the same angle, then the near re-centres
+                xPeak = obj.walkPeak([0; steps], [L0.b; bs], bestK + 1);
+                nBack = Wk.moves * F - xPeak;
+                Wk.peak = xPeak;
+                if ~obj.halted() && abs(nBack) >= 1
+                    back = [0 0]; back(ai) = obj.far.stepsForAngle(ai, -obj.far.angleForSteps(ai, round(nBack)));
+                    obj.note('walk %s: the peak is at %+d far steps (brightest measured: move %d, %+d): back %+d steps', ...
+                        axr, round(xPeak), bestK, bestK * F, back(ai));
+                    obj.say(sprintf('%s  |  back to the peak (%+d steps from the start)', hdr, round(xPeak)), {});
                     obj.stage(sprintf('walk %s: %s %s %+d steps back', axr, obj.far.name, axr, back(ai)));
                     if ~obj.moveLive(obj.far, back)
                         obj.settle(obj.o.settle_s);
@@ -1831,6 +1937,20 @@ classdef Aligner < handle
                 obj.say(sprintf('%s  |  done: back to the rounds', hdr), {sprintf(['Walk %s ended (%s): brightness ' ...
                     '%+.1f%% after %d moves. Back to the rounds.'], axr, Wk.endWhy, 100 * Wk.gain, Wk.moves)}, 'run');
             end
+        end
+
+        function xp = walkPeak(~, x, b, iBest)
+            % the walk's peak (far steps from its start): a parabola through
+            % the brightest point and up to two on each side; the brightest
+            % point itself if that has no top inside them
+            xp = x(iBest);
+            k = max(1, iBest - 2):min(numel(x), iBest + 2);
+            if numel(k) < 3 || numel(unique(x(k))) < 3, return; end
+            sc = max(abs(x(k))); if sc == 0, return; end
+            p = polyfit(x(k) / sc, b(k) / max(b(k)), 2);
+            if p(1) >= 0, return; end                     % (no top)
+            t = -p(2) / (2 * p(1)) * sc;
+            if t >= min(x(k)) && t <= max(x(k)), xp = t; end
         end
 
         function n = nearSteps(~, M, dpx)
@@ -2255,11 +2375,17 @@ classdef Aligner < handle
         end
 
         % ---------------- the step chips of the status bar ----------------
-        function chipsRound(obj, r, axList)
+        function chipsRound(obj, r, axList, checking)
             % round r: the far mirror per axis, then the near mirror
+            % (checking: the axes that rested, looked at once more)
+            if nargin < 4, checking = false; end
             labels = {}; kinds = {};
             for a = axList(:)'
-                labels{end + 1} = sprintf('FAR  %s %s  %s  brightest', obj.far.name, a, char(8594)); %#ok<AGROW>
+                if checking
+                    labels{end + 1} = sprintf('CHECK  %s %s  %s  still centred?', obj.far.name, a, char(8594)); %#ok<AGROW>
+                else
+                    labels{end + 1} = sprintf('FAR  %s %s  %s  brightest', obj.far.name, a, char(8594)); %#ok<AGROW>
+                end
                 kinds{end + 1} = 'far'; %#ok<AGROW>
             end
             labels{end + 1} = sprintf('NEAR  %s  %s  centre', obj.near.name, char(8594));
@@ -2379,7 +2505,7 @@ classdef Aligner < handle
                 'edgeSteps', NaN, 'why', {{}}, 'nFrames', 0, 'fit', [], 'middle', NaN, 'sigma', NaN, 'fitMsg', '', ...
                 'offFrac', NaN, 'width', NaN, 'offsetSteps', NaN, 'possibleGain', NaN, 'answer', '', ...
                 'wentBack', false, 'centreSteps', [NaN NaN], 'gain', 0, 'improved', false, 'done', false, ...
-                'scan', 'steps', 'record', [], 'brightest', NaN, 'farGo', NaN, 'goFrac', NaN);
+                'scan', 'steps', 'record', [], 'brightest', NaN, 'farGo', NaN, 'goFrac', NaN, 'overshoot', 0);
         end
 
         function list = addRound(list, R)

@@ -94,7 +94,7 @@ classdef Window < handle
         ROUTINES = {'align', 'axis', 'check', 'steps', 'greenOnRed', 'centre', 'record'}
         ROUTINE_LABELS = {'Align (x and y rounds)', 'One axis', 'Check (nothing changes)', ...
             'Brightness steps', 'Green onto red', 'Centre the spot', 'Recording test'}
-        RUNBAR = {'routine', 'pair', 'axes', 'scan', 'edgeDrop', 'doneFrac', 'maxRounds', 'ask', 'walk', 'greenFirst', ...
+        RUNBAR = {'routine', 'pair', 'axes', 'scan', 'edgeDrop', 'doneFrac', 'maxRounds', 'ask', 'overshoot', 'walk', 'greenFirst', ...
             'greenAfter', 'save'}
         C_IDLE = [0.95 0.95 0.95]; C_RUN = [0.92 0.95 1.00]; C_ASK = [1.00 0.95 0.82]
         C_OK = [0.88 0.96 0.89]; C_BAD = [1.00 0.90 0.89]; C_WALK = [1.00 0.92 0.82]
@@ -210,6 +210,7 @@ classdef Window < handle
                 case 'doneFrac', obj.ui.done.Value = 100 * value;
                 case 'maxRounds', obj.ui.rounds.Value = value;
                 case 'ask', obj.ui.ask.Value = value;
+                case 'overshoot', obj.ui.overshoot.Value = value;
                 case 'walk', obj.ui.walk.Value = value;
                 case 'greenFirst', obj.ui.greenFirst.Value = value;
                 case 'greenAfter', obj.ui.greenAfter.Value = value;
@@ -578,7 +579,7 @@ classdef Window < handle
                 'Tooltip', 'Stops every mirror at once; a run ends where it is', 'ButtonPushedFcn', @(~, ~) obj.onStop());
 
             % ---- run bar ----
-            w = {54, 170, 44, 160, 36, 76, 36, 104, 50, 60, 58, 86, 58, 64, 48, 56, 82, 58, 96, 110, 52, '1x', 110, 96};
+            w = {54, 160, 44, 150, 36, 72, 36, 96, 50, 56, 58, 80, 54, 64, 48, 52, 76, 84, 58, 90, 106, 52, '1x', 100, 90};
             rb = uigridlayout(g, [1 numel(w)], 'ColumnWidth', w, 'Padding', [8 4 8 4], 'ColumnSpacing', 4, ...
                 'BackgroundColor', [1 1 1]);
             obj.ui.rb = rb;
@@ -609,6 +610,11 @@ classdef Window < handle
             obj.ui.rounds = uispinner(rb, 'Value', 20, 'Limits', [1 100], 'Step', 1, 'RoundFractionalValues', 'on', ...
                 'Tooltip', 'At most this many rounds');
             obj.ui.ask = uicheckbox(rb, 'Text', 'Ask first', 'Tooltip', 'Ask before the far mirror goes to the middle');
+            obj.ui.overshoot = uicheckbox(rb, 'Text', 'Overshoot', 'Value', true, 'Tooltip', ['When the brightest point ' ...
+                'drifts the same way round after round (the near mirror pulls it back each time), the far mirror goes ' ...
+                'past it by what that drift says is still to come (never past where the sweep saw the spot). Kept until ' ...
+                'changed.'], 'ValueChangedFcn', @(~, ~) obj.onOvershootPick());
+            try, obj.ui.overshoot.Value = logical(getpref('stedGui', 'overshoot', true)); catch, end
             obj.ui.walk = uicheckbox(rb, 'Text', 'Walk', 'Value', false, 'Tooltip', ['When the rounds close in too slowly ' ...
                 'on an axis (far one way, near back, round after round), the far and near mirror of that axis move ' ...
                 'together towards more light (in turns), until it stops getting brighter; then the rounds go on. ' ...
@@ -1383,6 +1389,7 @@ classdef Window < handle
             o.doneFrac = obj.ui.done.Value / 100;
             o.maxRounds = obj.ui.rounds.Value;
             o.ask = obj.ui.ask.Value;
+            o.overshoot = obj.ui.overshoot.Value;
             o.walk = obj.ui.walk.Value;
             o.greenFirst = obj.ui.greenFirst.Value && strcmp(o.pair, 'sted');
             o.greenAfter = obj.ui.greenAfter.Value && strcmp(o.pair, 'sted');
@@ -1393,7 +1400,7 @@ classdef Window < handle
         function setRunning(obj, tf)
             on = ifelse(tf, 'off', 'on');
             set([obj.ui.routine obj.ui.pair obj.ui.axes obj.ui.scan obj.ui.edge obj.ui.done obj.ui.rounds obj.ui.ask ...
-                obj.ui.walk obj.ui.greenFirst obj.ui.greenAfter obj.ui.save obj.ui.start obj.ui.autoNow obj.ui.expo obj.ui.set], 'Enable', on);
+                obj.ui.overshoot obj.ui.walk obj.ui.greenFirst obj.ui.greenAfter obj.ui.save obj.ui.start obj.ui.autoNow obj.ui.expo obj.ui.set], 'Enable', on);
             set([obj.ui.camSel obj.ui.find], 'Enable', ifelse(~tf && obj.camChoice, 'on', 'off'));
             obj.ui.finish.Enable = ifelse(tf, 'on', 'off');
             obj.mirrors.setBusy(tf);
@@ -1461,6 +1468,10 @@ classdef Window < handle
             obj.ui.clock.Text = sprintf('%d:%02d', floor(s / 60), mod(s, 60));
         end
 
+        function onOvershootPick(obj)
+            try, setpref('stedGui', 'overshoot', obj.ui.overshoot.Value); catch, end
+        end
+
         function onWalkPick(obj)
             try, setpref('stedGui', 'walk', obj.ui.walk.Value); catch, end
         end
@@ -1517,6 +1528,7 @@ classdef Window < handle
             en(obj.ui.axes, ~any(strcmp(r, {'centre', 'greenOnRed'})));
             en(obj.ui.scan, ~strcmp(r, 'record'));       % (the scan choice stays as picked; centre: how the near mirror moves)
             en(obj.ui.walk, any(strcmp(r, {'align', 'axis', 'greenOnRed'})));   % (stays as picked)
+            en(obj.ui.overshoot, any(strcmp(r, {'align', 'axis', 'greenOnRed'})));
             en(obj.ui.edge, ~any(strcmp(r, {'centre', 'record'})));
             en(obj.ui.done, any(strcmp(r, {'align', 'check'})));
             en(obj.ui.rounds, any(strcmp(r, {'align', 'axis', 'greenOnRed'})));

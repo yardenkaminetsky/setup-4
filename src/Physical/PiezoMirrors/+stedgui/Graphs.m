@@ -26,7 +26,7 @@ classdef Graphs < handle
     end
 
     properties (SetAccess = private)
-        axSweep; axRing; axLand; axProg
+        axSweep; axRing; axSym; axLand; axProg
     end
 
     properties (Access = private)
@@ -42,22 +42,25 @@ classdef Graphs < handle
         light0 = NaN
         lastFit = []
         walkRounds = zeros(1, 0)        % where the walks are marked in the progress graph (round + 0.5)
+        sym = zeros(0, 3)               % ring evenness after each sweep: round, axis (1 x / 2 y; 0 = the start), evenness
     end
 
     methods
         function obj = Graphs(parent)
-            g = uigridlayout(parent, [4 2], 'RowHeight', {24, '1.55x', '0.6x', '1.15x'}, ...
+            g = uigridlayout(parent, [4 2], 'RowHeight', {24, '1.45x', '0.8x', '1.15x'}, ...
                 'ColumnWidth', {'1x', '1x'}, 'Padding', [4 2 4 2], 'RowSpacing', 4, 'ColumnSpacing', 8, ...
                 'BackgroundColor', [1 1 1]);
             obj.stat = uilabel(g, 'Text', '', 'FontSize', 13, 'FontColor', obj.INK);
             obj.stat.Layout.Row = 1; obj.stat.Layout.Column = [1 2];
             obj.axSweep = obj.newAxes(g, 2, [1 2]);
-            obj.axRing = obj.newAxes(g, 3, [1 2]);
+            obj.axRing = obj.newAxes(g, 3, 1);
+            obj.axSym = obj.newAxes(g, 3, 2);
             obj.axLand = obj.newAxes(g, 4, 1);
             obj.axProg = obj.newAxes(g, 4, 2);
             obj.buildSweep();
             obj.buildLand();
             obj.buildProg();
+            obj.buildSym();
             obj.reset('align', stedgui.defaults('align'));
         end
 
@@ -69,6 +72,8 @@ classdef Graphs < handle
             obj.light0 = NaN; obj.lastFit = [];
             delete(obj.h.walkMarks(isgraphics(obj.h.walkMarks)));
             obj.h.walkMarks = gobjects(0); obj.walkRounds = zeros(1, 0);
+            obj.sym = zeros(0, 3);
+            obj.drawSym();
             obj.clearSweep();
             obj.sweepLabels();
             title(obj.axSweep, 'Brightness along the sweep', 'FontWeight', 'normal', 'Color', obj.INK);
@@ -189,6 +194,13 @@ classdef Graphs < handle
                 end
                 obj.rounds(end + 1, :) = [R.round, 1 + strcmp(R.axis, 'y'), v, R.done];   % (x and y of one round above the same number)
                 obj.drawProg();
+                if isempty(obj.sym) && isfinite(R.lightBefore.ring)
+                    obj.sym(end + 1, :) = [0, 0, R.lightBefore.ring];      % (before the first sweep)
+                end
+                if isfinite(R.lightAfter.ring)
+                    obj.sym(end + 1, :) = [R.round, 1 + strcmp(R.axis, 'y'), R.lightAfter.ring];
+                end
+                obj.drawSym();
             end
             if strcmp(R.mode, 'record')
                 obj.statLine(R.lightAfter.b, sprintf('recording test: %s done', R.axis), R.mode);
@@ -283,22 +295,28 @@ classdef Graphs < handle
             % W: round, axis, gainPct: an orange mark in the progress graph
             % between this round and the next
             col = obj.WALK;
-            obj.h.walkMarks(end + 1) = xline(obj.axProg, W.round + 0.5, '-', sprintf('walk %s %+.1f%%', W.axis, W.gainPct), ...
-                'Color', col, 'LineWidth', 2, 'FontSize', 10, 'LabelVerticalAlignment', 'top', ...
-                'LabelOrientation', 'aligned', 'HandleVisibility', 'off');
+            for ax = [obj.axProg obj.axSym]
+                obj.h.walkMarks(end + 1) = xline(ax, W.round + 0.5, '-', sprintf('walk %s %+.1f%%', W.axis, W.gainPct), ...
+                    'Color', col, 'LineWidth', 2, 'FontSize', 10, 'LabelVerticalAlignment', 'top', ...
+                    'LabelOrientation', 'aligned', 'HandleVisibility', 'off');
+            end
             obj.walkRounds(end + 1) = W.round + 0.5;
             set(obj.h.now, 'XData', NaN, 'YData', NaN);
             obj.drawProg();
+            obj.drawSym();
         end
     end
 
     % =====================================================================
     methods (Access = private)
         function ax = newAxes(obj, g, row, col)
+            % a graph you can zoom (scroll / the + - buttons), pan (drag)
+            % and click for a point's values; each new point brings it back
+            % to showing everything (its limits are set again)
             ax = uiaxes(g);
             ax.Layout.Row = row; ax.Layout.Column = col;
-            ax.Toolbar.Visible = 'off';
-            disableDefaultInteractivity(ax);
+            axtoolbar(ax, {'datacursor', 'pan', 'zoomin', 'zoomout', 'restoreview'});
+            enableDefaultInteractivity(ax);
             set(ax, 'FontSize', 11, 'XColor', obj.INK2, 'YColor', obj.INK2, 'GridColor', obj.GRID, ...
                 'GridAlpha', 1, 'XGrid', 'on', 'YGrid', 'on', 'Box', 'off', 'TickDir', 'out', 'NextPlot', 'add');
             ax.Title.Color = obj.INK; ax.Title.FontSize = 12;
@@ -392,6 +410,40 @@ classdef Graphs < handle
                 'LabelHorizontalAlignment', 'left', 'HandleVisibility', 'off');
             obj.h.progLeg = legend(ax, [obj.h.progX obj.h.progY], 'Location', 'northoutside', 'Orientation', 'horizontal', ...
                 'Box', 'off', 'FontSize', 10, 'TextColor', obj.INK2);
+        end
+
+        function buildSym(obj)
+            % how even the rings were after each sweep, round by round
+            ax = obj.axSym;
+            obj.h.symX = line(ax, NaN, NaN, 'Color', obj.tint(obj.COL_X, 0.4), 'LineWidth', 1.5, 'Marker', 'o', ...
+                'MarkerSize', 7, 'MarkerFaceColor', obj.COL_X, 'MarkerEdgeColor', 'w', 'DisplayName', 'after x');
+            obj.h.symY = line(ax, NaN, NaN, 'Color', obj.tint(obj.COL_Y, 0.4), 'LineWidth', 1.5, 'Marker', 'o', ...
+                'MarkerSize', 7, 'MarkerFaceColor', obj.COL_Y, 'MarkerEdgeColor', 'w', 'DisplayName', 'after y');
+            obj.h.symStart = line(ax, NaN, NaN, 'LineStyle', 'none', 'Marker', 'd', 'MarkerSize', 8, ...
+                'MarkerFaceColor', obj.INK, 'MarkerEdgeColor', 'w', 'DisplayName', 'start');
+            yline(ax, 1, ':', 'Color', obj.INK2, 'HandleVisibility', 'off');
+            title(ax, 'How even the rings were, each round (1 = even all round)', 'FontWeight', 'normal', 'FontSize', 11);
+            xlabel(ax, 'round'); ylabel(ax, 'rings even');
+            legend(ax, [obj.h.symX obj.h.symY obj.h.symStart], 'Location', 'southeast', 'Orientation', 'horizontal', ...
+                'Box', 'off', 'FontSize', 9, 'TextColor', obj.INK2);
+        end
+
+        function drawSym(obj)
+            ax = obj.axSym;
+            S = obj.sym;
+            pick = @(a) S(S(:, 2) == a, :);
+            P = pick(1); if isempty(P), set(obj.h.symX, 'XData', NaN, 'YData', NaN); else, set(obj.h.symX, 'XData', P(:, 1), 'YData', P(:, 3)); end
+            P = pick(2); if isempty(P), set(obj.h.symY, 'XData', NaN, 'YData', NaN); else, set(obj.h.symY, 'XData', P(:, 1), 'YData', P(:, 3)); end
+            P = pick(0); if isempty(P), set(obj.h.symStart, 'XData', NaN, 'YData', NaN); else, set(obj.h.symStart, 'XData', P(:, 1), 'YData', P(:, 3)); end
+            nR = max([4; S(:, 1)]);
+            xlim(ax, [-0.5, nR + 0.5]);
+            ax.XTick = 0:nR;
+            if isempty(S)
+                ylim(ax, [0.8 1.02]);
+            else
+                lo = min(S(:, 3)); hi = max(S(:, 3)); pad = max(0.02, 0.1 * (hi - lo));
+                ylim(ax, [max(0, lo - pad), max(1.02, hi + pad)]);
+            end
         end
 
         function sweepLabels(obj)

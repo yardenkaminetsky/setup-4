@@ -65,6 +65,7 @@ ctrlS = PiezoMirrors.get('sted1').controller;
 ctrlG = PiezoMirrors.get('green1').controller;
 w.setRunBar('scan', 'steps');                             % (not the last choice kept in the preferences)
 w.setRunBar('walk', false);
+w.setRunBar('overshoot', true);
 resetOptics([18 -14], [0 0]);
 fast = struct('settle_s', 0, 'nAvg', 1, 'greenSettle_s', 0);
 pause(1.5);
@@ -81,11 +82,24 @@ res = w.start('align', fast);
 check(res.ok && norm(d1) < 0.25 * norm(d0) && b1 > b0, sprintf(['align: %d rounds in %.0f s, beam at the iris %.1f -> %.1f ' ...
     '(from its centre), brightness %.3f -> %.3f (%s)'], numel(res.rounds), toc(t0), norm(d0), norm(d1), b0, b1, res.stopReason));
 check(norm(p1 - c0) < 1, sprintf('align: the spot ends %.2f px from the target', norm(p1 - c0)));
-axs = [res.rounds.axis]; rn = [res.rounds.round];
+axs = [res.rounds.axis]; rn = [res.rounds.round]; dn = [res.rounds.done];
 cs = reshape([res.rounds.centreSteps], 2, [])';
-check(mod(numel(axs), 2) == 0 && all(axs(1:2:end) == 'x') && all(axs(2:2:end) == 'y') && isequal(rn(1:2:end), rn(2:2:end)) && ...
-    all(isnan(cs(axs == 'x', 1))) && all(isfinite(cs(axs == 'y', 1))) && startsWith(res.stopReason, 'aligned'), ...
-    sprintf('align: each round far x, far y, then the near mirror centres (%s, rounds %s); "%s"', axs, mat2str(rn), res.stopReason));
+okOrder = true; okRest = true;
+for rr = unique(rn)
+    k = find(rn == rr);                  % x before y; the near mirror centres after the round's last axis only
+    okOrder = okOrder && issorted(double(axs(k))) && all(isnan(cs(k(1:end - 1), 1))) && all(isfinite(cs(k(end), :)));
+end
+for i = find(dn)                         % an axis at the centre rests while the other goes on
+    nxt = find(rn == rn(i) + 1);
+    if any(axs(nxt) == axs(i)) && any(axs(nxt) ~= axs(i)), okRest = false; end
+end
+check(okOrder && okRest && startsWith(res.stopReason, 'aligned'), ...
+    sprintf(['align: each round far (x, y), then the near mirror centres; an axis at the centre rests (%s, rounds %s, ' ...
+    'done %s); "%s"'], axs, mat2str(rn), mat2str(dn), res.stopReason));
+check(strcmp(w.graphs.axSweep.Toolbar.Visible, 'on') && numel(w.graphs.axSweep.Toolbar.Children) >= 4, ...
+    'graphs: zoom / pan / data tips / restore buttons');
+symLines = findobj(w.graphs.axSym, 'Type', 'line');
+check(any(arrayfun(@(l) any(isfinite(l.XData)), symLines)), 'graphs: ring evenness drawn round by round');
 check(numel(laserLog) >= 8 && isequal(laserLog(1:4), {'sted off', 'green on', 'green off', 'sted on'}) && ...
     isequal(laserLog(5:8), {'sted off', 'green on', 'green off', 'sted on'}) && ~LS.green && LS.sted, ...
     sprintf('align: lasers %s; at the end green off, STED on', strjoin(laserLog, ', ')));
@@ -370,13 +384,28 @@ w.snapshot(fullfile(outDir, '17_centre_continuous.png'));
 res = w.start('centre', fast);
 lever = 1.2;
 resetOptics([10 -8], -irisG);
-cfgW = mergeS(fast, struct('greenFirst', false, 'greenAfter', false, 'maxRounds', 6));
+cfgW = mergeS(fast, struct('greenFirst', false, 'greenAfter', false, 'maxRounds', 6, 'overshoot', false));
 [~, b0, d0] = model('red');
 t0 = tic;
 res0 = w.start('align', cfgW);                            % without the walk
 [~, b1, d1] = model('red');
 check(~res0.aligned && isempty(res0.walks), sprintf(['no walk: %d rounds in %.0f s, not aligned: beam at the iris %.1f ' ...
     '-> %.1f, brightness %.3f -> %.3f (%s)'], max([res0.rounds.round]), toc(t0), norm(d0), norm(d1), b0, b1, res0.stopReason));
+rn0 = [res0.rounds.round]; ax0 = [res0.rounds.axis]; dn0 = [res0.rounds.done];
+yDone = find(ax0 == 'y' & dn0, 1);
+check(~isempty(yDone) && all(ax0(rn0 > rn0(yDone)) == 'x'), sprintf(['an axis at the centre rests: y within the limit in ' ...
+    'round %d, then only x (%s, rounds %s)'], rn0(max([yDone 1])), ax0, mat2str(rn0)));
+resetOptics([10 -8], -irisG);                             % the same start, with Overshoot
+t0 = tic;
+resO = w.start('align', mergeS(cfgW, struct('overshoot', true, 'maxRounds', 10)));
+[pO, bO, dO] = model('red');
+nOs = nnz([resO.rounds.overshoot] ~= 0);
+lastR = resO.rounds([resO.rounds.round] == max([resO.rounds.round]));
+check(resO.ok && resO.aligned && nOs >= 1 && norm(dO) < 0.3 * norm(d0) && norm(pO - c0) < 1 && any([lastR.axis] == 'y'), ...
+    sprintf(['overshoot: aligned after %d rounds in %.0f s (%d overshoots, the last round looked at %s again): beam at ' ...
+    'the iris %.1f -> %.1f, brightness %.3f -> %.3f (%s)'], max([resO.rounds.round]), toc(t0), nOs, [lastR.axis], ...
+    norm(d0), norm(dO), b0, bO, resO.stopReason));
+w.snapshot(fullfile(outDir, '18a_overshoot.png'));
 resetOptics([10 -8], -irisG);                             % the same start again
 t0 = tic;
 res1 = w.start('align', mergeS(cfgW, struct('walk', true, 'maxRounds', 10)));
@@ -386,6 +415,7 @@ wTxt = '';
 for k = 1:nW
     wTxt = sprintf('%s %s after round %d: %d moves %+.1f%% (%s);', wTxt, res1.walks(k).axis, res1.walks(k).round, ...
         res1.walks(k).moves, 100 * res1.walks(k).gain, res1.walks(k).endWhy);
+    wTxt = sprintf('%s step %+d, peak at %+.0f;', wTxt, res1.walks(k).step, res1.walks(k).peak);
 end
 gains = 0; if nW > 0, gains = [res1.walks.gain]; end
 check(res1.ok && res1.aligned && nW >= 1 && any(gains > 0.01) && norm(d2) < 0.3 * norm(d0) && norm(p2 - c0) < 1, ...

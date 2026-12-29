@@ -25,13 +25,18 @@ L = {
     'scan',           'steps',  ['steps = a move, a picture, the next move (step sizes: edgeStep / edgeMinStep); ' ...
                                  'continuous = one move per pass with every camera picture recorded, stopped at the edge; ' ...
                                  'the near mirror then also centres in one move per axis (stopped past the centre, then back)']
+    'overshoot',      true,     ['overshoot: when the middle drifts the same way round after round, the far mirror goes past it ' ...
+                                 'by what that drift says is still to come (never past where the sweep saw the spot)']
+    'overshootDamp',  0.7,      'overshoot: this share of the predicted way past the middle'
+    'overshootMax',   3,        'overshoot: at most this many times the middle''s distance past it'
     'walk',           false,    ['walk: when the rounds close in too slowly on an axis, the far and near mirror of that ' ...
                                  'axis move together (in turns) towards more light until it stops getting brighter; then the rounds go on']
     'walkRounds',     3,        'walk: starts when, at the pace of the last two rounds, more than this many rounds would still be needed'
-    'walkMinStep',    300,      'walk: far-mirror steps per move at least (else as many as it went in the last round)'
+    'walkMinStep',    300,      'walk: far-mirror steps per move at least (else a quarter of the way the rounds say is still to go)'
     'walkMaxStep',    3000,     'walk: far-mirror steps per move at most'
     'walkMaxMoves',   30,       'walk: at most this many moves'
-    'walkPatience',   2,        'walk: it ends after this many moves in a row without getting brighter'
+    'walkDrop',       0.02,     'walk: past the brightest point it goes on until two moves in a row are this much darker (or 3x the noise; 0.02 = 2%)'
+    'walkPatience',   4,        'walk: it also ends after this many moves in a row without getting brighter'
     'walkTol_px',     3,        'walk: if the near mirror''s one move leaves the spot further than this from the target (camera px), small moves follow'
     'edgeDrop',       0.15,     'an edge = where the spot is this much dimmer than the best of the round (0.15 = 15%)'
     'edgeStep',       100,      'steps per move while walking to an edge'

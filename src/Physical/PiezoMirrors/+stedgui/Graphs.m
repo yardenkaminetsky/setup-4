@@ -22,6 +22,7 @@ classdef Graphs < handle
         GRID = [0.906 0.906 0.906]      % #e7e7e7
         GO = [0.000 0.541 0.090]        % #008a17
         BAND = [0.890 0.949 0.898]
+        WALK = [0.86 0.43 0.04]         % a walk (far and near together), as its chip in the status bar
     end
 
     properties (SetAccess = private)
@@ -40,6 +41,7 @@ classdef Graphs < handle
         steps = zeros(0, 4)             % n, axis, % of start, kept
         light0 = NaN
         lastFit = []
+        walkRounds = zeros(1, 0)        % where the walks are marked in the progress graph (round + 0.5)
     end
 
     methods
@@ -65,8 +67,11 @@ classdef Graphs < handle
             obj.ghosts = struct('x', {{}}, 'y', {{}});
             obj.landings = zeros(0, 5); obj.rounds = zeros(0, 4); obj.steps = zeros(0, 4);
             obj.light0 = NaN; obj.lastFit = [];
+            delete(obj.h.walkMarks(isgraphics(obj.h.walkMarks)));
+            obj.h.walkMarks = gobjects(0); obj.walkRounds = zeros(1, 0);
             obj.clearSweep();
-            title(obj.axSweep, 'Brightness along the sweep', 'FontWeight', 'normal');
+            obj.sweepLabels();
+            title(obj.axSweep, 'Brightness along the sweep', 'FontWeight', 'normal', 'Color', obj.INK);
             obj.drawLand();
             obj.drawProg();
             obj.stat.Text = '';
@@ -82,9 +87,11 @@ classdef Graphs < handle
             end
             obj.curAxis = info.axis;
             obj.clearSweep();
+            obj.sweepLabels();
             word = struct('align', 'Round', 'check', 'Check', 'curve', 'Which side is brighter', 'record', 'Recording test');
             title(obj.axSweep, sprintf('%s %d  ·  %s %s  ·  brightness along the %s', word.(info.kind), ...
-                info.round, info.far, info.axis, ifelse(strcmp(info.kind, 'record'), 'move', 'sweep')), 'FontWeight', 'normal');
+                info.round, info.far, info.axis, ifelse(strcmp(info.kind, 'record'), 'move', 'sweep')), ...
+                'FontWeight', 'normal', 'Color', obj.INK);
             col = obj.axisColour(info.axis);
             set(obj.h.p1, 'MarkerEdgeColor', col);
             set(obj.h.p2, 'MarkerFaceColor', col);
@@ -241,6 +248,48 @@ classdef Graphs < handle
             obj.drawProg();
             obj.statLine(S.light, sprintf('pass %d, move %d', S.pass, S.n), 'steps');
         end
+
+        function walkStart(obj, info)
+            % a walk (far and near of one axis together): the big graph shows
+            % the brightness after each move against the far steps walked
+            % info: axis, far, near, round
+            obj.clearSweep();
+            title(obj.axSweep, sprintf('WALK %s  ·  %s and %s together  ·  brightness after each move', ...
+                info.axis, info.far, info.near), 'FontWeight', 'bold', 'Color', obj.WALK);
+            xlabel(obj.axSweep, sprintf('%s %s steps walked', info.far, info.axis));
+            ylabel(obj.axSweep, 'brightness (% of the walk''s start)');
+            set(obj.h.p2, 'MarkerFaceColor', obj.WALK);
+            set(obj.h.l2, 'Color', obj.tint(obj.WALK, 0.4));
+            obj.h.level.Value = 100; obj.h.level.Label = 'start of the walk'; obj.h.level.Visible = 'on';
+            set(obj.h.start, 'XData', 0, 'YData', 100);
+            obj.fitLimits();
+        end
+
+        function walkPoints(obj, W)
+            % W: steps, bPct (after each move), best (index, 0 = the start), n, axis, b
+            set(obj.h.p2, 'XData', W.steps, 'YData', W.bPct);
+            set(obj.h.l2, 'XData', [0; W.steps(:)], 'YData', [100; W.bPct(:)]);
+            if ~isempty(W.steps), set(obj.h.now, 'XData', W.steps(end), 'YData', W.bPct(end)); end
+            if W.best > 0
+                obj.h.mid.Value = W.steps(W.best);
+                obj.h.mid.Label = sprintf('brightest: %+.1f%%', W.bPct(W.best) - 100);
+                obj.h.mid.Visible = 'on';
+            end
+            obj.fitLimits();
+            obj.statLine(W.b, sprintf('walk %s, move %d', W.axis, W.n), 'walk');
+        end
+
+        function walkEnd(obj, W)
+            % W: round, axis, gainPct: an orange mark in the progress graph
+            % between this round and the next
+            col = obj.WALK;
+            obj.h.walkMarks(end + 1) = xline(obj.axProg, W.round + 0.5, '-', sprintf('walk %s %+.1f%%', W.axis, W.gainPct), ...
+                'Color', col, 'LineWidth', 2, 'FontSize', 10, 'LabelVerticalAlignment', 'top', ...
+                'LabelOrientation', 'aligned', 'HandleVisibility', 'off');
+            obj.walkRounds(end + 1) = W.round + 0.5;
+            set(obj.h.now, 'XData', NaN, 'YData', NaN);
+            obj.drawProg();
+        end
     end
 
     % =====================================================================
@@ -281,8 +330,8 @@ classdef Graphs < handle
                 'MarkerFaceColor', obj.INK, 'MarkerEdgeColor', 'w', 'DisplayName', 'start of the round');
             obj.h.now = line(ax, NaN, NaN, 'LineStyle', 'none', 'Marker', 'o', 'MarkerSize', 13, 'LineWidth', 1.5, ...
                 'MarkerEdgeColor', obj.INK, 'HandleVisibility', 'off');
-            xlabel(ax, 'spot position along the sweep (camera px from where the round started)');
-            ylabel(ax, 'brightness (% of the round''s best)');
+            obj.h.walkMarks = gobjects(0);
+            obj.sweepLabels();
             lg = legend(ax, [obj.h.p1 obj.h.p2 obj.h.fit obj.h.start obj.h.ghostLeg], 'Location', 'northoutside', ...
                 'Orientation', 'horizontal', 'Box', 'off', 'FontSize', 10, 'TextColor', obj.INK2);
             lg.ItemTokenSize = [18 10];
@@ -343,6 +392,12 @@ classdef Graphs < handle
                 'LabelHorizontalAlignment', 'left', 'HandleVisibility', 'off');
             obj.h.progLeg = legend(ax, [obj.h.progX obj.h.progY], 'Location', 'northoutside', 'Orientation', 'horizontal', ...
                 'Box', 'off', 'FontSize', 10, 'TextColor', obj.INK2);
+        end
+
+        function sweepLabels(obj)
+            % the big graph's axis labels for a sweep (a walk changes them)
+            xlabel(obj.axSweep, 'spot position along the sweep (camera px from where the round started)');
+            ylabel(obj.axSweep, 'brightness (% of the round''s best)');
         end
 
         function clearSweep(obj)

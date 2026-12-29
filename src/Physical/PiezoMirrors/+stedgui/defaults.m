@@ -23,7 +23,16 @@ L = {
     'pair',           'sted',   'sted: sted2 walks, sted1 re-centres; green: green1 walks, green2 re-centres'
     'axes',           'xy',     'xy = each round: the far mirror x, then y, to the brightest point; then the near mirror centres. Or only x / only y'
     'scan',           'steps',  ['steps = a move, a picture, the next move (step sizes: edgeStep / edgeMinStep); ' ...
-                                 'continuous = one move per pass with every camera picture recorded, stopped at the edge']
+                                 'continuous = one move per pass with every camera picture recorded, stopped at the edge; ' ...
+                                 'the near mirror then also centres in one move per axis (stopped past the centre, then back)']
+    'walk',           false,    ['walk: when the rounds close in too slowly on an axis, the far and near mirror of that ' ...
+                                 'axis move together (in turns) towards more light until it stops getting brighter; then the rounds go on']
+    'walkRounds',     3,        'walk: starts when, at the pace of the last two rounds, more than this many rounds would still be needed'
+    'walkMinStep',    300,      'walk: far-mirror steps per move at least (else as many as it went in the last round)'
+    'walkMaxStep',    3000,     'walk: far-mirror steps per move at most'
+    'walkMaxMoves',   30,       'walk: at most this many moves'
+    'walkPatience',   2,        'walk: it ends after this many moves in a row without getting brighter'
+    'walkTol_px',     3,        'walk: if the near mirror''s one move leaves the spot further than this from the target (camera px), small moves follow'
     'edgeDrop',       0.15,     'an edge = where the spot is this much dimmer than the best of the round (0.15 = 15%)'
     'edgeStep',       100,      'steps per move while walking to an edge'
     'edgeMinStep',    20,       'the smallest step, close to an edge'

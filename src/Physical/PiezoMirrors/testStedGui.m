@@ -10,8 +10,8 @@ function ok = testStedGui(outDir)
 %   ok = testStedGui('C:\some\dir');
 %
 % Model: the red spot on the camera = c0 + a1 + a2 (sted1 / sted2 tilts in
-% px); the beam at the iris = a1 + 3*a2 - irisCentre (sted2 is upstream: 3x
-% the lever). Brightness exp(-|d|^2 / (2*30^2)) ('peak', iris almost closed).
+% px); the beam at the iris = a1 + lever*a2 - irisCentre (sted2 is upstream: lever
+% 3, the walk test 1.2). Brightness exp(-|d|^2 / (2*30^2)) (iris almost closed).
 % Green the same with green2 near / green1 far and its own iris. STED on =
 % the red spot; green on with STED off = the green spot.
 
@@ -39,6 +39,7 @@ laserLog = {};
 fakeL = struct('set', @setLaser, 'isOn', @isOnLaser, 'fresh', false);
 nPoll = 0; askAnswer = 'middle'; confirmAnswer = 'yes';
 irisW = 30; boost = 1;                % the iris's width (px at the iris); brightness x boost (saturation test)
+lever = 3;                            % the far mirror's lever at the iris (near = 1); close to 1 = slow rounds (walk test)
 deadCh = 0;                           % a channel whose steps do not move its mirror (a loose actuator)
 
 cfg.positionFile = '';
@@ -51,15 +52,19 @@ cfg.mirrors = { ...
     struct('name', 'green1', 'group', 'green', 'controller', 'green', 'channels', [1 2], 'maxSingleMove', 20000, ...
         'uradPerStep', 10 * [kUp(5) kDown(5); kUp(6) kDown(6)]), ...
     struct('name', 'green2', 'group', 'green', 'controller', 'green', 'channels', [3 4], 'maxSingleMove', 20000)};
+unplugged = false;                    % the camera unplugged: no frames (test 22)
 cam = ThorlabsCamera(struct('dummy', true, 'spotFcn', @spot, 'exposure_ms', 1, 'width', 800, 'height', 600, 'minExposure_ms', 0.064, ...
-    'realTime', true));                                   % (recordings at the camera's pace: exposure + 30 ms)
+    'realTime', true, 'unpluggedFcn', @isUnplugged));    % (recordings at the camera's pace: exposure + 30 ms)
+found = {cam.serial};                 % what "Find cameras" finds
 c0 = [(cam.width + 1) / 2, (cam.height + 1) / 2];
 greenBase = c0 + [0.6 -0.4];
 
 w = stedGui('camera', cam, 'mirrors', cfg, 'lasers', fakeL, 'visible', false, 'answers', @answer, ...
-    'outDir', outDir, 'logDir', outDir);
+    'outDir', outDir, 'logDir', outDir, 'cameraFinder', @findCams, 'cameraOpener', @(s) cam);
 ctrlS = PiezoMirrors.get('sted1').controller;
 ctrlG = PiezoMirrors.get('green1').controller;
+w.setRunBar('scan', 'steps');                             % (not the last choice kept in the preferences)
+w.setRunBar('walk', false);
 resetOptics([18 -14], [0 0]);
 fast = struct('settle_s', 0, 'nAvg', 1, 'greenSettle_s', 0);
 pause(1.5);
@@ -237,9 +242,9 @@ check(strcmp(l1, 'green') && strcmp(l2, 'green') && strcmp(l3, 'green') && strcm
     sprintf('Laser kept when the routine changes: green -> one axis %s, check %s, green onto red %s; sted -> align %s', ...
     l1, l2, l3, l4));
 
-% ---------------- 12. the Camera list: a camera given = only that one, no list read ----------------
+% ---------------- 12. the Camera list: the cameras found (here the one) ----------------
 [camItems, camOn] = w.cameraChoices();
-check(isequal(camItems, {cam.serial}) && ~camOn, sprintf('camera list: %s, can be changed: %d', ...
+check(isequal(camItems, {cam.serial}) && camOn, sprintf('camera list: %s, can be changed: %d', ...
     strjoin(camItems, ', '), camOn));
 
 % ---------------- 13. recording test (KIM101 at 500 steps/s, camera at its own pace) ----------------
@@ -266,12 +271,15 @@ w.snapshot(fullfile(outDir, '12_record.png'));
 irisR = irisR + [14 -11];
 [~, b0, d0] = model('red');
 t0 = tic;
-res = w.start('align', mergeS(fast, struct('scan', 'continuous', 'greenFirst', false, 'greenAfter', false)));
+res = w.start('align', mergeS(fast, struct('scan', 'continuous', 'greenFirst', false, 'greenAfter', false, 'walk', true)));
 [p1, b1, d1] = model('red');
 fr = arrayfun(@(R) R.nFrames, res.rounds);
 check(res.ok && norm(d1) < 0.25 * norm(d0) && b1 > b0 && all(strcmp({res.rounds.scan}, 'continuous')), ...
     sprintf(['continuous align: %d rounds in %.0f s (%s pictures a round), beam at the iris %.1f -> %.1f, ' ...
     'brightness %.3f -> %.3f (%s)'], numel(res.rounds), toc(t0), mat2str(fr), norm(d0), norm(d1), b0, b1, res.stopReason));
+check(isempty(res.walks), sprintf('continuous align, Walk ticked but the rounds close in fast: no walk (%d)', numel(res.walks)));
+summ = fileread(fullfile(res.runDir, 'summary.txt'));
+check(contains(summ, 'it passed the centre'), 'continuous align: the near mirror centred in one move past the centre');
 check(norm(p1 - c0) < 1, sprintf('continuous align: the spot ends %.2f px from the target', norm(p1 - c0)));
 whys = [res.rounds.why];
 check(any(contains(whys, 'past it')), sprintf('continuous align: past the edge before stopping (%s)', ...
@@ -344,6 +352,70 @@ check(~res.ok && contains(res.stopReason, 'sted1 y') && contains(res.stopReason,
     sprintf('stuck near mirror: "%s"', res.stopReason));
 res = w.start('centre', fast);                            % (working again: back on the target)
 
+% ---------------- 20. the near mirror centres continuously (Scan continuous) ----------------
+w.mirrors.selectMirror('sted1');
+w.mirrors.moveBy([450 -300]);
+waitMove();
+pOff = model('red');
+t0 = tic;
+res = w.start('centre', mergeS(fast, struct('scan', 'continuous')));
+pC = model('red');
+summ = fileread(fullfile(res.runDir, 'summary.txt'));
+nCross = numel(strfind(summ, 'it passed the centre'));
+check(res.ok && norm(pC - c0) <= 0.6 && nCross >= 1, sprintf(['continuous centring: %.1f -> %.2f px from the target ' ...
+    'in %.1f s, %d axis move(s) stopped past the centre'], norm(pOff - c0), norm(pC - c0), toc(t0), nCross));
+w.snapshot(fullfile(outDir, '17_centre_continuous.png'));
+
+% ---------------- 21. walk: the rounds close in slowly (far and near almost the same lever) ----------------
+res = w.start('centre', fast);
+lever = 1.2;
+resetOptics([10 -8], -irisG);
+cfgW = mergeS(fast, struct('greenFirst', false, 'greenAfter', false, 'maxRounds', 6));
+[~, b0, d0] = model('red');
+t0 = tic;
+res0 = w.start('align', cfgW);                            % without the walk
+[~, b1, d1] = model('red');
+check(~res0.aligned && isempty(res0.walks), sprintf(['no walk: %d rounds in %.0f s, not aligned: beam at the iris %.1f ' ...
+    '-> %.1f, brightness %.3f -> %.3f (%s)'], max([res0.rounds.round]), toc(t0), norm(d0), norm(d1), b0, b1, res0.stopReason));
+resetOptics([10 -8], -irisG);                             % the same start again
+t0 = tic;
+res1 = w.start('align', mergeS(cfgW, struct('walk', true, 'maxRounds', 10)));
+[p2, b2, d2] = model('red');
+nW = numel(res1.walks);
+wTxt = '';
+for k = 1:nW
+    wTxt = sprintf('%s %s after round %d: %d moves %+.1f%% (%s);', wTxt, res1.walks(k).axis, res1.walks(k).round, ...
+        res1.walks(k).moves, 100 * res1.walks(k).gain, res1.walks(k).endWhy);
+end
+gains = 0; if nW > 0, gains = [res1.walks.gain]; end
+check(res1.ok && res1.aligned && nW >= 1 && any(gains > 0.01) && norm(d2) < 0.3 * norm(d0) && norm(p2 - c0) < 1, ...
+    sprintf(['walk: aligned after %d rounds in %.0f s, %d walk(s):%s beam at the iris %.1f -> %.1f, brightness %.3f -> ' ...
+    '%.3f, spot %.2f px from the target (%s)'], max([res1.rounds.round]), toc(t0), nW, wTxt, norm(d0), norm(d2), b0, b2, ...
+    norm(p2 - c0), res1.stopReason));
+summ = fileread(fullfile(res1.runDir, 'summary.txt'));
+check(contains(summ, '==== WALK') && contains(summ, 'ended'), 'walk: its start and end are in the summary');
+w.snapshot(fullfile(outDir, '18_walk.png'));
+lever = 3;
+
+% ---------------- 22. the camera unplugged: the live picture stops; "Find cameras" opens it again ----------------
+unplugged = true; found = {};
+pause(2.5);                                               % live pictures fail: the camera is let go
+lostOk = ~w.hasCamera();
+w.snapshot(fullfile(outDir, '19_camera_lost.png'));
+w.pressFindCameras();                                     % nothing connected: nothing opened
+noneOk = ~w.hasCamera();
+unplugged = false; found = {cam.serial};                  % plugged in again
+w.pressFindCameras();                                     % one found: opened at once
+pause(1);
+logTxt = fileread(fullfile(outDir, 'piezoMirrorGuiLog.txt'));
+nLost = numel(strfind(logTxt, sprintf('Camera %s lost', cam.serial)));
+check(lostOk && noneOk && w.hasCamera() && nLost == 1, sprintf(['camera unplugged: let go %d time(s) (%d), ' ...
+    'Find cameras with none connected: none open (%d), plugged in + Find cameras: open again (%d)'], nLost, lostOk, ...
+    noneOk, w.hasCamera()));
+res = w.start('centre', fast);
+check(res.ok, sprintf('camera back: a run works again (%s)', res.stopReason));
+w.snapshot(fullfile(outDir, '20_camera_back.png'));
+
 w.snapshot(fullfile(outDir, '11_end.png'));
 delete(w);
 delete(cam);
@@ -364,12 +436,12 @@ if ok, fprintf('ALL CHECKS PASSED\n'); end
             a1 = tilt(1) * dirs(1, :) + tilt(2) * dirs(2, :);     % sted1 (near)
             a2 = tilt(3) * dirs(3, :) + tilt(4) * dirs(4, :);     % sted2 (far)
             p = c0 + a1 + a2;
-            d = (a1 + 3 * a2) - irisR;
+            d = (a1 + lever * a2) - irisR;
         else
             a2 = tilt(5) * dirs(5, :) + tilt(6) * dirs(6, :);     % green1 (far)
             a1 = tilt(7) * dirs(7, :) + tilt(8) * dirs(8, :);     % green2 (near)
             p = greenBase + a1 + a2;
-            d = (a1 + 3 * a2) - irisG;
+            d = (a1 + lever * a2) - irisG;
         end
         b = exp(-norm(d)^2 / (2 * irisW^2));
         L1 = lopOf(d, 80); L2 = lopOf(d, 50);
@@ -384,6 +456,14 @@ if ok, fprintf('ALL CHECKS PASSED\n'); end
         r = norm(d);
         if r == 0, L = [0 0]; return; end
         L = d / r * min(1, (r / D)^2);
+    end
+
+    function tf = isUnplugged()
+        tf = unplugged;
+    end
+
+    function L = findCams()
+        L = found;
     end
 
     function out = spot()

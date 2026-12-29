@@ -72,6 +72,7 @@ classdef ThorlabsCamera < handle
         expoPrev_ms = NaN       % the exposure before that change
         warnedStale = false     % warned once that frames kept the old exposure
         liveExpo = true         % false: this camera ignored an exposure change while running: stop it for each
+        hwBusy = false          % true while a call waits for a frame or starts / stops / restarts the camera
     end
 
     properties (Constant, Access = private)
@@ -81,6 +82,15 @@ classdef ThorlabsCamera < handle
         % far less often (the exposure changes while it runs) and never
         % within this long of starting it.
         ARM_GUARD_S = 0.5
+        % The MATLAB crashes of 29 Dec 2026 (and the one at 21:06 on 28 Dec)
+        % came right after the camera sent no frame for 3 s: the reader
+        % restarted it, and while it waited (pause) a button's colour check
+        % (or the live picture) also waited for the camera and restarted it
+        % too. The second start hit a running camera ("Callback cannot be
+        % set while the camera is armed") and the camera library crashed
+        % MATLAB a second later. Now: waiting for the camera lets no button
+        % or timer run (no pause), only one call uses the camera at a time
+        % (hwBusy), and a running camera is never started again.
         % Frames the camera keeps for the reader (the oldest dropped beyond
         % it). A recording (streamStart) of up to this many needs no restart.
         QUEUE = 16
@@ -135,6 +145,7 @@ classdef ThorlabsCamera < handle
             obj.strm = struct('t0', tic, 'n', 0, 'lastShown', -inf, 'tDummy', []);
             if ~isempty(obj.regKey), ThorlabsCamera.registry('set', obj.regKey, {'busy', true}); end
             if obj.isDummy, return; end
+            guard = obj.holdCamera(); %#ok<NASGU>
             c = obj.cam;
             if obj.isArmed() && double(c.MaximumNumberOfFramesToQueue) >= nQueue
                 obj.dropQueued();                     % the queue is big enough: no stop and restart needed
@@ -183,6 +194,7 @@ classdef ThorlabsCamera < handle
                 info.frameNo = obj.strm.n;
                 info.exposure_ms = obj.exposure_ms;
             else
+                guard = obj.holdCamera(); %#ok<NASGU>
                 if newest
                     c = obj.cam;
                     while c.NumberOfQueuedFrames > 1 && info.dropped < 100
@@ -211,6 +223,7 @@ classdef ThorlabsCamera < handle
             obj.strm = [];
             if ~isempty(obj.regKey), ThorlabsCamera.registry('set', obj.regKey, {'busy', false}); end
             if obj.isDummy || isempty(obj.cam), return; end
+            guard = obj.holdCamera(); %#ok<NASGU>
             c = obj.cam;
             if obj.isArmed() && double(c.MaximumNumberOfFramesToQueue) == obj.QUEUE, return; end   % already as normal
             obj.disarm();
@@ -237,6 +250,7 @@ classdef ThorlabsCamera < handle
                 obj.exposure_ms = max(ms, ThorlabsCamera.field(obj.dummyCfg, 'minExposure_ms', 0));
                 return
             end
+            guard = obj.holdCamera(); %#ok<NASGU>
             us = round(ms * 1000);
             try
                 r = obj.cam.ExposureTimeRange_us;
@@ -473,6 +487,7 @@ classdef ThorlabsCamera < handle
         end
 
         function startStream(obj)
+            if obj.isArmed(), obj.disarm(); end       % never start a running camera (29 Dec 2026: see ARM_GUARD_S)
             obj.cam.Arm();
             obj.armT = tic;
             obj.expoT = [];                           % a restart drops the frames taken before it
@@ -537,7 +552,9 @@ classdef ThorlabsCamera < handle
             if obj.isDummy
                 img = obj.dummyFrame();
             else
+                guard = obj.holdCamera(); %#ok<NASGU>
                 img = obj.grabHw();
+                clear guard
             end
             if ~isempty(key), ThorlabsCamera.registry('set', key, {'img', img, 't', tic}); end
         end
@@ -580,7 +597,7 @@ classdef ThorlabsCamera < handle
                 t0 = tic;
                 f = c.GetPendingFrameOrNull();
                 while isempty(f) && toc(t0) <= timeout
-                    pause(0.002);
+                    java.lang.Thread.sleep(2);        % not pause: no button or timer may use the camera meanwhile
                     f = c.GetPendingFrameOrNull();
                 end
                 if ~isempty(f), return; end
@@ -596,12 +613,31 @@ classdef ThorlabsCamera < handle
 
         function restartStream(obj)
             try, obj.disarm(); catch, end
-            pause(0.3);
+            java.lang.Thread.sleep(300);              % (not pause: see ARM_GUARD_S)
             obj.startStream();
+        end
+
+        function release = holdCamera(obj)
+            % One user of the camera at a time (see ARM_GUARD_S): a second
+            % call while one is still using it fails at once instead of
+            % starting or stopping the camera under it.
+            if obj.hwBusy
+                error('ThorlabsCamera:busy', 'Camera %s is busy (another part of the program is using it).', obj.serial);
+            end
+            obj.hwBusy = true;
+            release = onCleanup(@() obj.freeCamera());
+        end
+
+        function freeCamera(obj)
+            if isvalid(obj), obj.hwBusy = false; end
         end
 
         function img = dummyFrame(obj)
             cfg = obj.dummyCfg;
+            unplugged = ThorlabsCamera.field(cfg, 'unpluggedFcn', []);   % (tests: true = no frames, as an unplugged camera)
+            if isa(unplugged, 'function_handle') && unplugged()
+                error('ThorlabsCamera:timeout', 'Camera %s: no frame (unplugged).', obj.serial);
+            end
             full = 2^obj.bitDepth - 1;
             spotFcn = ThorlabsCamera.field(cfg, 'spotFcn', @() [obj.width obj.height] / 2);
             p = spotFcn();

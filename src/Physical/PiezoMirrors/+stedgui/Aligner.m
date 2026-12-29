@@ -25,10 +25,22 @@ classdef Aligner < handle
     %                 green mirrors; then red and green again: how far apart
     %   'centre'      the near mirror puts the spot on the target
     %
+    % Scan 'continuous': the far mirror sweeps in one move per pass (every
+    % picture recorded), and the near mirror centres in one move per axis
+    % past the target (stopped when the spot crosses it), back by the
+    % overshoot, then the small camera-guided moves.
+    %
+    % Walk (o.walk, align rounds): when an axis closes in too slowly (the far
+    % mirror goes the same way round after round and the near mirror undoes
+    % it), the far and near mirror of that axis move together, in turns,
+    % towards more light, until it stops getting brighter; then back to the
+    % brightest point and on with the rounds (walkWanted, walkAxis).
+    %
     % The window (ui) must have: say, stage, logLine, roundStart, sweepPoints,
     % sweepFit, landed, roundEnd, stepDone, stopKind, ask, greenFix,
-    % greenFixPoll, setTarget, snapshot, finished. Every camera frame reaches
-    % it through the camera's onSpot hook, which the window sets.
+    % greenFixPoll, setTarget, snapshot, finished, showSteps, walkStart,
+    % walkPoints, walkEnd. Every camera frame reaches it through the camera's
+    % onSpot hook, which the window sets.
 
     properties (SetAccess = private)
         o                       % settings (stedgui.defaults + changes)
@@ -63,6 +75,8 @@ classdef Aligner < handle
         satAccept = false       % the spot saturates at the shortest exposure: saturated pictures count (compressed)
         satWarn = ''             % that, said once at the end of the run
         stepNo = [0 0]          % align rounds: [step, steps in the round] (for the headings)
+        chips = []              % the status bar's step chips (stedgui.Window.showSteps), [] = none
+        walkedAt = struct('x', -Inf, 'y', -Inf)   % the round after which each axis last walked
     end
 
     methods
@@ -84,6 +98,7 @@ classdef Aligner < handle
             obj.T0 = tic;
             obj.stopNow = ''; obj.fatal = '';
             obj.satAccept = false; obj.satWarn = ''; obj.stepNo = [0 0];
+            obj.chips = []; obj.walkedAt = struct('x', -Inf, 'y', -Inf);
             obj.summaryLines = {};
             if obj.o.save && ~isempty(obj.o.outDir)
                 obj.runDir = fullfile(obj.o.outDir, sprintf('stedGui_%s_%s_%s', routine, obj.o.pair, ...
@@ -139,18 +154,26 @@ classdef Aligner < handle
                 res.green = msg;
                 if ~ok, res = obj.endRun(res, ['not aligned: ' msg]); return; end
             end
+            obj.chips = struct('round', NaN, 'maxRounds', obj.o.maxRounds, 'labels', ...
+                {{sprintf('NEAR  %s  %s  centre first', obj.near.name, char(8594))}}, 'kinds', {{'near'}}, ...
+                'current', 1, 'done', false);
+            obj.pushChips();
             obj.centreFirst();
             % A round: the far mirror to the brightest point along x, then
             % along y (each from where the last left it); then the near mirror
             % puts the spot back on the camera centre. Aligned (the end) only
             % when in one round the brightest point was at the centre on
             % every axis - the far mirror then had (almost) nothing to do.
+            % Walk ticked: after a round, an axis that closes in too slowly
+            % walks (far and near together), then the rounds go on.
             stopReason = '';
             axTxt = strjoin(cellstr(axList(:))', ' and ');
             for r = 1:obj.o.maxRounds
+                obj.chipsRound(r, axList);
                 allDone = true; anyMoved = false;
                 for i = 1:numel(axList)
                     obj.stepNo = [i, numel(axList) + 1];
+                    obj.chipAt(i);
                     R = obj.sweepRound(r, axList(i), 'align', i == numel(axList));
                     res.rounds = obj.addRound(res.rounds, R);
                     allDone = allDone && R.done;
@@ -158,6 +181,7 @@ classdef Aligner < handle
                     if obj.stopping(), break; end
                 end
                 obj.stepNo = [0 0];
+                if ~obj.stopping(), obj.chipAt(0); end
                 if obj.stopping(), break; end
                 if ~allDone && ~anyMoved
                     % the far mirror went back on every axis (nothing brighter
@@ -175,6 +199,18 @@ classdef Aligner < handle
                 if r == obj.o.maxRounds
                     stopReason = sprintf(['%d rounds done (the most allowed), not aligned yet: the brightest point ' ...
                         'is not at the centre on %s'], r, axTxt);
+                    break
+                end
+                % slow on an axis (Walk ticked): far and near walk together
+                if obj.o.walk
+                    for i = 1:numel(axList)
+                        W = obj.walkWanted(res.rounds, axList(i), r);
+                        if isempty(W), continue; end
+                        Wk = obj.walkAxis(axList(i), W, r);
+                        if isempty(res.walks), res.walks = Wk; else, res.walks(end + 1) = Wk; end
+                        if obj.stopping(), break; end
+                    end
+                    if obj.stopping(), break; end
                 end
             end
             if obj.o.pair == "sted" && obj.o.greenAfter && numel(axList) > 1 && ~obj.stopping() && ~isempty(res.rounds)
@@ -182,7 +218,13 @@ classdef Aligner < handle
             end
             res.ok = isempty(obj.fatal) && ~strcmp(obj.stopNow, 'now') && ~isempty(res.rounds);
             res.stopReason = stopReason;
-            if ~inner, res = obj.endRun(res, stopReason); end
+            extra = {};
+            for k = 1:numel(res.walks)
+                Wk = res.walks(k);
+                extra{end + 1} = sprintf('Walk %s after round %d: %d moves, brightness %+.1f%% (%s).', Wk.axis, Wk.round, ...
+                    Wk.moves, 100 * Wk.gain, Wk.endWhy); %#ok<AGROW>
+            end
+            if ~inner, res = obj.endRun(res, stopReason, extra); end
         end
 
         function res = checkRounds(obj)
@@ -533,7 +575,7 @@ classdef Aligner < handle
             else
                 obj.fatal = sprintf('no usable spot on the camera (%s)', q.msg);
                 obj.say('NO SPOT', {[upper(obj.fatal(1)) obj.fatal(2:end) '.'], ...
-                    'Bring the spot onto the camera first (mirror column), then start again.'});
+                    'Bring the spot onto the camera first (mirror column), then start again.'}, 'alert');
             end
         end
 
@@ -571,7 +613,7 @@ classdef Aligner < handle
                 'Nothing moved'], obj.far.name, obj.near.name, word, upper(col.name));
             fix = sprintf('Turn the %s beam on, or pick the %s pair (Laser), then START again.', ...
                 ifelse(strcmp(want, 'red'), 'STED', 'green'), ifelse(strcmp(want, 'red'), 'Green', 'STED'));
-            obj.say('WRONG BEAM COLOUR: NOT STARTED', {[upper(obj.fatal(1)) obj.fatal(2:end) '.'], fix});
+            obj.say('WRONG BEAM COLOUR: NOT STARTED', {[upper(obj.fatal(1)) obj.fatal(2:end) '.'], fix}, 'alert');
             obj.ui.alert(sprintf('NOT STARTED: %s.\n%s (%s)', obj.fatal, fix, col.why));
         end
 
@@ -587,7 +629,7 @@ classdef Aligner < handle
 
         function res = emptyResult(obj)
             res = struct('ok', false, 'stopReason', '', 'rounds', obj.emptyRound(), 'aligned', false, ...
-                'verdict', '', 'lines', {{}}, 'green', '', 'overlap', '', 'target', obj.target);
+                'verdict', '', 'lines', {{}}, 'green', '', 'overlap', '', 'target', obj.target, 'walks', []);
             res.rounds(1) = [];
         end
 
@@ -615,6 +657,10 @@ classdef Aligner < handle
             if isstruct(res.overlap) && isfield(res.overlap, 'msg'), lines{end + 1} = res.overlap.msg; end
             if ~isempty(obj.satWarn), lines{end + 1} = obj.satWarn; end
             obj.note('%s', strjoin(lines, ' '));
+            if ~isempty(obj.chips) && obj.chips.current > 0          % (no step running any more)
+                obj.chips.current = 0;
+                obj.pushChips();
+            end
             obj.ui.finished(res.ok, lines);
         end
 
@@ -779,11 +825,26 @@ classdef Aligner < handle
                 obj.goAlong(0, 'back to where the sweep started');
             end
             if obj.halted(), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
+            % where the far mirror went this round, in steps from the round's
+            % start (from the camera: the counter itself is no guide, + and -
+            % steps differ and the sweep went out and back), and the
+            % brightest point's distance as a share of the scan width (for
+            % the walk)
+            if ~strcmp(R.answer, 'back') && ~R.wentBack
+                R.farGo = obj.stepsFor(sGo);
+                if strcmp(R.answer, 'middle')
+                    R.goFrac = R.offFrac;
+                else
+                    good = obj.rec.ok & ~obj.rec.sat & isfinite(obj.rec.s);
+                    if nnz(good) >= 3, R.goFrac = abs(sGo) / max(max(obj.rec.s(good)) - min(obj.rec.s(good)), eps); end
+                end
+            end
 
             % 6. the near mirror re-centres (after the round's last axis, or
             % when Finish round was pressed); 7. brightness after
             if recentreAfter || obj.stopping('finish')
-                obj.say(hdrC, {sprintf('%s puts the spot back on the camera centre (x and y).', obj.near.name)});
+                if obj.stepNo(2) > 0, obj.chipAt(obj.stepNo(2)); end
+                obj.say([hdrC '  |  centring the spot'], {sprintf('%s puts the spot back on the camera centre (x and y).', obj.near.name)});
                 rc = obj.recentre();
                 R.centreSteps = rc.moved;
                 if obj.halted(), R.lightAfter = R.lightBefore; obj.ui.roundEnd(R); obj.saveRound(R); return; end
@@ -1277,7 +1338,7 @@ classdef Aligner < handle
                 'the mount). Stopped; nothing was moved back'], obj.far.name, obj.ax, r.cnt(k(end)) - r.cnt(k(1)), dPx);
             obj.say(sprintf('%s %s IS NOT MOVING THE SPOT: STOPPED', upper(obj.far.name), upper(obj.ax)), ...
                 {[upper(obj.fatal(1)) obj.fatal(2:end) '.'], ...
-                sprintf('Its counter is now off by about that many steps (the mirror did not follow).')});
+                sprintf('Its counter is now off by about that many steps (the mirror did not follow).')}, 'alert');
         end
 
         function d = camEdgeDist(obj, c)
@@ -1388,9 +1449,406 @@ classdef Aligner < handle
         end
 
         function r = recentre(obj)
+            % the near mirror puts the spot on the target: continuous scan =
+            % one move per axis past the target, then the small moves; in
+            % steps = the small camera-guided moves only
             obj.stage(sprintf('%s re-centres', obj.near.name));
-            r = obj.steer(obj.near, obj.target, 'xy');
+            if strcmp(obj.o.scan, 'continuous')
+                r = obj.centreContinuous(obj.near, obj.target);
+            else
+                r = obj.steer(obj.near, obj.target, 'xy');
+            end
             obj.note('%s re-centred: moved %s steps, spot %.2f px from the target', obj.near.name, mat2str(r.moved), r.finalDist);
+        end
+
+        function r = centreContinuous(obj, m, tgt)
+            % Mirror m (the near one) puts the spot on tgt, the continuous way:
+            % per axis ONE move towards the target, every camera picture
+            % looked at, the mirror stopped as soon as the spot has crossed
+            % the target along that axis' line; back by the overshoot (the
+            % same angle); then the small camera-guided moves (steer) finish.
+            % First time in a run: three probe moves per axis say which way
+            % the axis moves the spot (as steer does).
+            key = matlab.lang.makeValidName([m.name '_xy']);
+            start = m.getPosition();
+            maxNet = 2 * obj.o.maxSteps + 1000;
+            [c, q] = obj.cam.spotAuto(obj.o.nAvg);
+            if obj.usable(c, q)
+                for a = 1:2
+                    if obj.halted(), break; end
+                    M = obj.modelOf(key);
+                    if isnan(M.u(a, 1))
+                        [M, c, ok] = obj.probeAxis(m, a, M, c);
+                        obj.models.(key) = M;
+                        if ~ok || obj.halted(), break; end
+                    end
+                    e = (tgt - c) * M.u(a, :)';               % px to go along this axis' line
+                    if abs(e) <= max(2, 2 * obj.o.centreTol_px), continue; end   % (close: the small moves do it)
+                    dirn = sign(e);
+                    k = M.k(a, 1 + (dirn < 0));
+                    nEst = abs(e) / max(k, eps);
+                    n = round(max(1.5 * nEst, nEst + 300));    % past the target: stopped when the spot crosses it
+                    cur = m.getPosition();
+                    n = min([n, m.maxSingleMove, maxNet - dirn * (cur(a) - start(a))]);
+                    if n <= 0, continue; end
+                    S = obj.crossMove(m, a, dirn * n, tgt, M.u(a, :), c);
+                    if obj.halted(), break; end
+                    % what one step of this direction does on the camera
+                    if S.moved ~= 0 && abs(S.pxMoved) >= 2
+                        M.k(a, 1 + (S.moved < 0)) = abs(S.pxMoved / S.moved);
+                        if norm(S.dc) >= 2
+                            un = sign(S.moved) * S.dc / norm(S.dc);
+                            M.u(a, :) = (M.u(a, :) + un) / norm(M.u(a, :) + un);
+                        end
+                    end
+                    obj.models.(key) = M;
+                    c = S.cEnd;
+                    if S.crossed
+                        % back by what it went past: those steps' angle, in the other direction
+                        over = (c - tgt) * M.u(a, :)';
+                        nOver = round(abs(over) / max(M.k(a, 1 + (dirn < 0)), eps));
+                        if nOver > 0
+                            d = [0 0]; d(a) = m.stepsForAngle(a, -m.angleForSteps(a, dirn * nOver));
+                            obj.stage(sprintf('%s %s: back %+d steps (it went %.1f px past the centre)', m.name, ...
+                                ifelse(a == 1, 'x', 'y'), d(a), abs(over)));
+                            if obj.moveLive(m, d), break; end
+                            obj.settle(obj.o.settle_s);
+                        end
+                        [c, q] = obj.cam.spotAuto(obj.o.nAvg);
+                        if ~obj.usable(c, q), break; end
+                    end
+                end
+            end
+            if obj.halted()
+                r = struct('ok', false, 'finalDist', NaN, 'reason', 'stopped', 'moved', m.getPosition() - start, ...
+                    'spot', [NaN NaN], 'stuck', false);
+                return
+            end
+            r = obj.steer(m, tgt, 'xy');                      % the last px: small camera-guided moves
+            r.moved = m.getPosition() - start;
+        end
+
+        function M = modelOf(obj, key)
+            if isfield(obj.models, key), M = obj.models.(key); else, M = struct('u', nan(2, 2), 'k', nan(2, 2)); end
+        end
+
+        function [M, c, ok] = probeAxis(obj, m, a, M, c)
+            % +200, -200, -200 steps on axis a: which way it moves the spot
+            % and how far per step (as steer's probe); none moves it: fatal
+            ok = false;
+            p0 = m.getPosition();
+            for s = [1 -1 -1] * 200
+                d = [0 0]; d(a) = s;
+                if obj.moveLive(m, d), return; end
+                obj.settle(obj.o.settle_s);
+                [cn, qn] = obj.cam.spotAuto(obj.o.nAvg);
+                if ~obj.usable(cn, qn), continue; end
+                dc = cn - c; c = cn;
+                if norm(dc) >= 0.5
+                    M.u(a, :) = sign(s) * dc / norm(dc);
+                    M.k(a, :) = norm(dc) / abs(s);
+                    ok = true;
+                    return
+                end
+            end
+            reason = sprintf('%s %s does not move the spot (3 probe moves of 200 steps)', m.name, ifelse(a == 1, 'x', 'y'));
+            obj.fatal = sprintf(['%s: it moved %s steps without moving the spot. The actuator is probably not pushing ' ...
+                'the mirror (a loose screw, or not touching the mount). Stopped'], reason, mat2str(m.getPosition() - p0));
+            obj.say(sprintf('%s IS NOT MOVING THE SPOT: STOPPED', upper(m.name)), {[upper(obj.fatal(1)) obj.fatal(2:end) '.']}, 'alert');
+        end
+
+        function S = crossMove(obj, m, a, n, tgt, u, c0)
+            % One move of n steps on axis a of mirror m, every camera picture
+            % looked at; the mirror is stopped as soon as the spot has crossed
+            % tgt along u (or comes near the camera edge, or is lost, or the
+            % counter runs while the spot stays: stuck = fatal).
+            S = struct('crossed', false, 'moved', 0, 'pxMoved', 0, 'dc', [0 0], 'cEnd', c0, 'why', '');
+            dirn = sign(n);
+            nm = sprintf('%s %s', m.name, ifelse(a == 1, 'x', 'y'));
+            obj.stage(sprintf('%s %+d: one move towards the centre, stopped once the spot has passed it', nm, n));
+            p = m.getPosition(); cur = p(a);
+            d = [0 0]; d(a) = n;
+            obj.cam.streamStart(16);
+            endStream = onCleanup(@() obj.cam.streamStop());
+            tStart = tic; tCheck = tic;
+            m.startMoveBy(d);
+            moving = true; tEnd = []; nGone = 0; dCam0 = NaN; cLast = c0; nPic = 0;
+            cs = c0;
+            timeout = abs(n) / 20 + 15;
+            while true
+                if toc(tCheck) > 1, tCheck = tic; halt = obj.stopping('now'); else, halt = obj.stopAsked(); end
+                if halt, m.stop(); S.why = 'STOP'; break; end
+                [img, info] = obj.cam.streamNext();
+                if moving && ~m.isMoving(), moving = false; tEnd = tic; end
+                if ~info.stale
+                    [cc, okk, q] = obj.locate(img, cLast);
+                    obj.showLive(img, cc, q, info);
+                    if okk
+                        nGone = 0; cLast = cc; cs(end + 1, :) = cc; %#ok<AGROW>
+                        nPic = nPic + 1;
+                        if (tgt - cc) * u' * dirn <= 0
+                            m.stop(); S.crossed = true; S.why = 'it passed the centre'; break
+                        end
+                        dCam = obj.camEdgeDist(cc);
+                        if isnan(dCam0), dCam0 = dCam; end
+                        if dCam < obj.o.camMargin_px && dCam < dCam0 - 5
+                            m.stop(); S.why = 'the spot came to the camera edge'; break
+                        end
+                        if mod(nPic, 10) == 0                      % stuck: the counter runs, the spot does not move
+                            pp = m.getPosition();
+                            if abs(pp(a) - cur) >= obj.o.stuckSteps && max(sqrt(sum((cs - c0) .^ 2, 2))) < obj.o.stuckPx
+                                m.stop();
+                                obj.fatal = sprintf(['%s is not moving the spot: its counter went %+d steps but the spot ' ...
+                                    'moved only %.1f px. The actuator is probably not pushing the mirror (a loose screw, ' ...
+                                    'or not touching the mount). Stopped; nothing was moved back'], nm, pp(a) - cur, ...
+                                    max(sqrt(sum((cs - c0) .^ 2, 2))));
+                                obj.say(sprintf('%s IS NOT MOVING THE SPOT: STOPPED', upper(nm)), ...
+                                    {[upper(obj.fatal(1)) obj.fatal(2:end) '.']}, 'alert');
+                                S.why = obj.fatal; break
+                            end
+                        end
+                    else
+                        nGone = nGone + 1;
+                        if nGone >= 15, m.stop(); S.why = 'the spot was lost'; break; end
+                    end
+                end
+                if ~moving && toc(tEnd) > 0.15, S.why = 'the move ended before the centre'; break; end
+                if toc(tStart) > timeout, m.stop(); S.why = sprintf('the move took longer than %.0f s', timeout); break; end
+            end
+            % a stopped cube coasts for a moment (pictures meanwhile)
+            t1 = tic;
+            while toc(t1) < ifelse(m.controller.isDummy, 0.15, 0.35) && ~strcmp(S.why, 'STOP')
+                [img, info] = obj.cam.streamNext();
+                if ~info.stale
+                    [cc, okk, q] = obj.locate(img, cLast);
+                    if okk, cLast = cc; end
+                    obj.showLive(img, cc, q, info);
+                end
+            end
+            clear endStream
+            if ~obj.halted()
+                [cE, qE] = obj.cam.spotAuto(obj.o.nAvg);
+                if obj.usable(cE, qE), cLast = cE; end
+            end
+            S.cEnd = cLast;
+            p = m.getPosition(); S.moved = p(a) - cur;
+            S.dc = S.cEnd - c0; S.pxMoved = S.dc * u';
+            obj.note('%s %+d of %+d steps in one move (%s): the spot %+.1f px along the axis, %.1f px from the target', ...
+                nm, S.moved, n, S.why, S.pxMoved, norm(S.cEnd - tgt));
+        end
+
+        function [c, ok, q] = locate(obj, img, cc)
+            % the spot in a recorded picture, from the cut-out around cc
+            [crop, org] = obj.cutOut(img, cc);
+            [cq, q] = ThorlabsCamera.spotCentroid(crop, false, obj.fullRaw * obj.sc^2);
+            if ~q.ok && startsWith(q.msg, 'spot within'), q.ok = true; end   % the cut-out's border, not the sensor's
+            c = obj.sc * (cq + org - 1) - (obj.sc - 1) / 2;
+            ok = (q.ok || startsWith(q.msg, 'saturated')) && all(isfinite(c));
+        end
+
+        function showLive(obj, img, c, q, info)
+            % a recorded picture to the window (it draws a few per second)
+            if isempty(obj.cam.onSpot), return; end
+            ex = info.exposure_ms; if ~isfinite(ex), ex = obj.cam.exposure_ms; end
+            q.exposure_ms = ex; q.bayer = obj.cam.bayer;
+            try, obj.cam.onSpot(img, c, q); catch, end
+        end
+
+        % ---------------- the walk: far and near of one axis together ----------------
+        function W = walkWanted(obj, rounds, axr, r)
+            % After round r: does axis axr close in too slowly? Yes when in
+            % rounds r-1 and r the far mirror went the same way on it, the
+            % near mirror went back the same way each time, and at that pace
+            % (the brightest point's distance shrinking by rho a round) more
+            % than walkRounds rounds would still be needed. W = [] = no;
+            % else the walk's plan (and why).
+            W = [];
+            if r < 2 || r - obj.walkedAt.(axr) < 2 || isempty(rounds), return; end
+            rn = [rounds.round];
+            isAx = [rounds.axis] == axr & strcmp({rounds.mode}, 'align');
+            A = rounds(find(isAx & rn == r - 1, 1));
+            B = rounds(find(isAx & rn == r, 1));
+            if isempty(A) || isempty(B), return; end
+            nA = centreOf(r - 1); nB = centreOf(r);
+            fA = A.farGo; fB = B.farGo;
+            if ~all(isfinite([fA fB nA nB])) || fA == 0 || fB == 0 || ~any(nB), return; end
+            % the far the same way both rounds, and the near back the same
+            % way both times (its x and y together: its axes need not be
+            % parallel to the far mirror's)
+            if sign(fA) ~= sign(fB) || dot(nA, nB) <= 0, return; end
+            if isfinite(A.goFrac) && isfinite(B.goFrac) && A.goFrac > 0
+                rho = B.goFrac / A.goFrac;
+            else
+                rho = abs(fB) / abs(fA);
+            end
+            g = B.goFrac;
+            if ~isfinite(g), g = 1; end
+            if rho >= 0.95
+                nLeft = Inf;
+            elseif g <= obj.o.doneFrac
+                nLeft = 0;
+            else
+                nLeft = log(obj.o.doneFrac / g) / log(rho);
+            end
+            if nLeft <= obj.o.walkRounds, return; end
+            W = struct('farDir', sign(fB), 'farStep', min(obj.o.walkMaxStep, max(obj.o.walkMinStep, round(abs(fB)))), ...
+                'rho', rho, 'nLeft', nLeft, 'why', '');
+            W.why = sprintf(['the rounds close in slowly on %s: %s went %+d, then %+d steps, and %s %s, then %s back - ' ...
+                'only %.0f%% closer a round, %s more rounds at this pace'], axr, obj.far.name, fA, fB, obj.near.name, ...
+                mat2str(nA), mat2str(nB), 100 * (1 - min(rho, 1)), ifelse(isinf(nLeft), 'no end in', ...
+                sprintf('about %d', ceil(nLeft))));
+
+            function n = centreOf(rr)
+                % the near mirror's re-centring steps [x y] in round rr
+                n = [NaN NaN];
+                k = find(rn == rr & strcmp({rounds.mode}, 'align'));
+                for j = k
+                    cs = rounds(j).centreSteps;
+                    if all(isfinite(cs)), n = cs; end
+                end
+            end
+        end
+
+        function Wk = walkAxis(obj, axr, W, r)
+            % The walk on axis axr: the far mirror moves W.farStep steps the
+            % way the rounds kept going, then the near mirror puts the spot
+            % back on the target in one move (from its camera model; the
+            % small moves only if that missed by more than walkTol_px); the
+            % brightness after each such pair says when to stop: darker than
+            % the brightest by more than the noise, or walkPatience moves
+            % without getting brighter. Then both back to the brightest
+            % point (the far by the same angle, the near re-centres) and the
+            % rounds go on.
+            ai = 1 + (axr == 'y');
+            obj.ax = axr; obj.axi = ai;
+            Wk = struct('axis', axr, 'round', r, 'moves', 0, 'best', 0, 'gain', 0, 'farSteps', 0, ...
+                'why', W.why, 'endWhy', '');
+            keyN = matlab.lang.makeValidName([obj.near.name '_xy']);
+            M = obj.modelOf(keyN);
+            if any(isnan(M.u(:)))
+                obj.note('walk %s: not started (%s has no camera model yet)', axr, obj.near.name);
+                Wk.endWhy = 'not started'; return
+            end
+            obj.walkedAt.(axr) = r;
+            hdr = sprintf('WALK %s', axr);
+            F = W.farDir * W.farStep;
+            obj.chipWalk(axr, 'now');
+            obj.say(sprintf('%s  |  %s and %s walk together', hdr, obj.far.name, obj.near.name), ...
+                {sprintf('Switching to the walk: %s.', W.why), sprintf(['%s %s moves %+d steps at a time and %s puts ' ...
+                'the spot back after each, until it stops getting brighter; then back to the rounds.'], ...
+                obj.far.name, axr, F, obj.near.name)}, 'walk');
+            obj.note('==== WALK %s (after round %d): %s ====', axr, r, W.why);
+            obj.ui.walkStart(struct('axis', axr, 'far', obj.far.name, 'near', obj.near.name, 'round', r));
+            p0 = obj.far.getPosition();
+            L0 = obj.measureLight();
+            if ~L0.ok || ~(L0.b > 0)
+                Wk.endWhy = 'no usable spot to start from';
+            else
+                best = L0.b; bestK = 0; nWorse = 0;
+                dropTol = max(obj.o.minGain, 3 * max(L0.sigma / L0.b, 0));
+                steps = zeros(0, 1); bPct = zeros(0, 1);
+                farSum = 0; pxSum = 0;
+                why = sprintf('%d moves (the most allowed)', obj.o.walkMaxMoves);
+                for k = 1:obj.o.walkMaxMoves
+                    if obj.halted(), why = 'stopped'; break; end
+                    obj.say(sprintf('%s  |  move %d: %s %s %+d, then %s re-centres', hdr, k, obj.far.name, axr, F, ...
+                        obj.near.name), {});
+                    obj.stage(sprintf('walk %s, move %d: %s %s %+d steps', axr, k, obj.far.name, axr, F));
+                    [c0, q0] = obj.cam.spot(obj.o.nAvg);
+                    d = [0 0]; d(ai) = F;
+                    if obj.moveLive(obj.far, d), why = 'stopped'; break; end
+                    obj.settle(obj.o.settle_s);
+                    [c1, q1] = obj.cam.spotAuto(obj.o.nAvg);
+                    if ~obj.usable(c1, q1), why = sprintf('the spot was lost (%s)', q1.msg); break; end
+                    if obj.usable(c0, q0)                         % stuck far: the counter runs, the spot does not move
+                        farSum = farSum + abs(F); pxSum = pxSum + norm(c1 - c0);
+                        if farSum >= obj.o.stuckSteps && pxSum < obj.o.stuckPx
+                            obj.fatal = sprintf(['%s %s is not moving the spot: its counter went %+d steps in the walk but ' ...
+                                'the spot moved only %.1f px. The actuator is probably not pushing the mirror (a loose ' ...
+                                'screw, or not touching the mount). Stopped; nothing was moved back'], obj.far.name, axr, ...
+                                k * F, pxSum);
+                            obj.say(sprintf('%s %s IS NOT MOVING THE SPOT: STOPPED', upper(obj.far.name), upper(axr)), ...
+                                {[upper(obj.fatal(1)) obj.fatal(2:end) '.']}, 'alert');
+                            why = obj.fatal; break
+                        end
+                    end
+                    % the near mirror: the spot back on the target in one move (its model)
+                    nn = obj.nearSteps(M, obj.target - c1);
+                    if all(isfinite(nn)) && any(nn ~= 0)
+                        obj.stage(sprintf('walk %s, move %d: %s %s steps', axr, k, obj.near.name, mat2str(nn)));
+                        if obj.moveLive(obj.near, nn), why = 'stopped'; break; end
+                        obj.settle(obj.o.settle_s);
+                    end
+                    L = obj.measureLight();
+                    if L.ok && norm(L.c - obj.target) > obj.o.walkTol_px      % the model was off: the small moves
+                        obj.steer(obj.near, obj.target, 'xy');
+                        M = obj.modelOf(keyN);
+                        if obj.halted(), why = 'stopped'; break; end
+                        L = obj.measureLight();
+                    end
+                    if ~L.ok, why = 'the spot was lost'; break; end
+                    b = L.b;
+                    steps(k, 1) = k * F; bPct(k, 1) = 100 * b / L0.b;
+                    Wk.moves = k;
+                    if b > best * (1 + obj.o.minGain / 2), best = b; bestK = k; nWorse = 0; else, nWorse = nWorse + 1; end
+                    obj.ui.walkPoints(struct('steps', steps, 'bPct', bPct, 'best', bestK, 'n', k, 'axis', axr, 'b', b));
+                    obj.note('walk %s move %d: %s %s %+d, %s %s: brightness %.5g (%+.2f%% of the start; brightest %+.2f%% at move %d)', ...
+                        axr, k, obj.far.name, axr, F, obj.near.name, mat2str(nn), b, 100 * (b / L0.b - 1), ...
+                        100 * (best / L0.b - 1), bestK);
+                    if b < best * (1 - dropTol)
+                        why = sprintf('%.1f%% darker than at move %d: past the brightest point', 100 * (1 - b / best), bestK);
+                        break
+                    end
+                    if nWorse >= obj.o.walkPatience
+                        why = sprintf('no brighter for %d moves', nWorse);
+                        break
+                    end
+                end
+                % back to the brightest point: the far by the same angle, then the near re-centres
+                if ~obj.halted() && Wk.moves > bestK
+                    nBack = (Wk.moves - bestK) * F;
+                    back = [0 0]; back(ai) = obj.far.stepsForAngle(ai, -obj.far.angleForSteps(ai, nBack));
+                    obj.say(sprintf('%s  |  back to the brightest point (move %d)', hdr, bestK), {});
+                    obj.stage(sprintf('walk %s: %s %s %+d steps back', axr, obj.far.name, axr, back(ai)));
+                    if ~obj.moveLive(obj.far, back)
+                        obj.settle(obj.o.settle_s);
+                        obj.recentre();
+                    end
+                end
+                Wk.best = bestK; Wk.endWhy = why;
+                if ~obj.halted()
+                    Lend = obj.measureLight();
+                    Wk.gain = Lend.b / L0.b - 1;
+                end
+            end
+            p1 = obj.far.getPosition();
+            Wk.farSteps = p1(ai) - p0(ai);
+            obj.note('==== WALK %s ended (%s): %d moves, brightness %+.1f%%, %s %s %+d steps net: back to the rounds ====', ...
+                axr, Wk.endWhy, Wk.moves, 100 * Wk.gain, obj.far.name, axr, Wk.farSteps);
+            obj.ui.walkEnd(struct('round', r, 'axis', axr, 'gainPct', 100 * Wk.gain));
+            obj.chipWalk(axr, 'done', sprintf('%+.1f%%', 100 * Wk.gain));
+            if ~obj.halted()
+                obj.say(sprintf('%s  |  done: back to the rounds', hdr), {sprintf(['Walk %s ended (%s): brightness ' ...
+                    '%+.1f%% after %d moves. Back to the rounds.'], axr, Wk.endWhy, 100 * Wk.gain, Wk.moves)}, 'run');
+            end
+        end
+
+        function n = nearSteps(~, M, dpx)
+            % near-mirror steps [x y] that move the spot by dpx (camera px),
+            % from its camera model (+ and - steps differ); NaN if unknown
+            n = [NaN NaN];
+            kAvg = mean(M.k, 2, 'omitnan');
+            if any(~isfinite(kAvg)) || any(isnan(M.u(:))), return; end
+            A = [M.u(1, :)' * kAvg(1), M.u(2, :)' * kAvg(2)];
+            if rcond(A) < 1e-6, return; end
+            v = A \ dpx(:);
+            for it = 1:2                                  % the step size of the direction each axis goes
+                kk = [M.k(1, 1 + (v(1) < 0)), M.k(2, 1 + (v(2) < 0))];
+                kk(~isfinite(kk)) = kAvg(~isfinite(kk));
+                A = [M.u(1, :)' * kk(1), M.u(2, :)' * kk(2)];
+                v = A \ dpx(:);
+            end
+            n = round(v');
         end
 
         function r = steer(obj, m, tgt, axesStr)
@@ -1434,7 +1892,7 @@ classdef Aligner < handle
             if r.stuck && isempty(obj.fatal)
                 obj.fatal = sprintf(['%s: it moved %s steps without moving the spot. The actuator is probably not pushing ' ...
                     'the mirror (a loose screw, or not touching the mount). Stopped'], reason, mat2str(r.moved));
-                obj.say(sprintf('%s IS NOT MOVING THE SPOT: STOPPED', upper(m.name)), {[upper(obj.fatal(1)) obj.fatal(2:end) '.']});
+                obj.say(sprintf('%s IS NOT MOVING THE SPOT: STOPPED', upper(m.name)), {[upper(obj.fatal(1)) obj.fatal(2:end) '.']}, 'alert');
             end
 
             function [why, stopAll] = searchAxis(a, cap)
@@ -1654,7 +2112,7 @@ classdef Aligner < handle
             if ~ok
                 obj.ui.greenFix(true, msg);
                 while ~ok
-                    obj.say(hdr, {['NOT YET: ' msg '.'], 'Fix the green laser while watching the camera (the green + is the target), then press "Check green again". STOP = no alignment.'});
+                    obj.say(hdr, {['NOT YET: ' msg '.'], 'Fix the green laser while watching the camera (the green + is the target), then press "Check green again". STOP = no alignment.'}, 'ask');
                     a = '';
                     while isempty(a)
                         obj.cam.spotAuto(1);
@@ -1785,9 +2243,64 @@ classdef Aligner < handle
                 'axis', R.axis, 'round', R.round, 'kind', R.mode));
         end
 
-        function say(obj, header, lines)
+        function say(obj, header, lines, kind)
+            % kind: '' (a step of the run) or 'alert' / 'ask' / 'info' /
+            % 'walk' / 'run' (the window shows the lines too; Window.say)
             if ischar(lines), lines = {lines}; end
-            obj.ui.say(header, lines);
+            if nargin < 4 || isempty(kind)
+                obj.ui.say(header, lines);
+            else
+                obj.ui.say(header, lines, kind);
+            end
+        end
+
+        % ---------------- the step chips of the status bar ----------------
+        function chipsRound(obj, r, axList)
+            % round r: the far mirror per axis, then the near mirror
+            labels = {}; kinds = {};
+            for a = axList(:)'
+                labels{end + 1} = sprintf('FAR  %s %s  %s  brightest', obj.far.name, a, char(8594)); %#ok<AGROW>
+                kinds{end + 1} = 'far'; %#ok<AGROW>
+            end
+            labels{end + 1} = sprintf('NEAR  %s  %s  centre', obj.near.name, char(8594));
+            kinds{end + 1} = 'near';
+            obj.chips = struct('round', r, 'maxRounds', obj.o.maxRounds, 'labels', {labels}, 'kinds', {kinds}, ...
+                'current', 0, 'done', false(1, numel(labels)));
+            obj.pushChips();
+        end
+
+        function chipAt(obj, k)
+            % step k runs now (the one before is done); 0 = none
+            if isempty(obj.chips), return; end
+            c = obj.chips.current;
+            if c > 0 && c ~= k, obj.chips.done(c) = true; end
+            obj.chips.current = k;
+            obj.pushChips();
+        end
+
+        function chipWalk(obj, axr, state, txt)
+            % the walk's chip: state 'now' (runs) or 'done' (txt: its result)
+            if isempty(obj.chips), return; end
+            lab = sprintf('WALK %s  %s + %s', axr, obj.far.name, obj.near.name);
+            if nargin >= 4, lab = sprintf('%s  %s', lab, txt); end
+            k = find(strcmp(obj.chips.kinds, 'walk') & startsWith(obj.chips.labels, ['WALK ' axr ' ']), 1);
+            if isempty(k)
+                obj.chips.labels{end + 1} = lab; obj.chips.kinds{end + 1} = 'walk'; obj.chips.done(end + 1) = false;
+                k = numel(obj.chips.labels);
+            else
+                obj.chips.labels{k} = lab;
+            end
+            if strcmp(state, 'now')
+                obj.chipAt(k);
+            else
+                obj.chips.done(k) = true;
+                if obj.chips.current == k, obj.chips.current = 0; end
+                obj.pushChips();
+            end
+        end
+
+        function pushChips(obj)
+            try, obj.ui.showSteps(obj.chips); catch, end
         end
 
         function stage(obj, txt)
@@ -1866,7 +2379,7 @@ classdef Aligner < handle
                 'edgeSteps', NaN, 'why', {{}}, 'nFrames', 0, 'fit', [], 'middle', NaN, 'sigma', NaN, 'fitMsg', '', ...
                 'offFrac', NaN, 'width', NaN, 'offsetSteps', NaN, 'possibleGain', NaN, 'answer', '', ...
                 'wentBack', false, 'centreSteps', [NaN NaN], 'gain', 0, 'improved', false, 'done', false, ...
-                'scan', 'steps', 'record', [], 'brightest', NaN);
+                'scan', 'steps', 'record', [], 'brightest', NaN, 'farGo', NaN, 'goFrac', NaN);
         end
 
         function list = addRound(list, R)

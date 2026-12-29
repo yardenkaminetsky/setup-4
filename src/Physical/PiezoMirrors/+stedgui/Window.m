@@ -22,6 +22,14 @@ classdef Window < handle
     %   'outDir', 'logDir'
     %   'liveFps'  live pictures per second (default: the last value set
     %              in the window, saved with setpref; first time 10)
+    %   'cameraFinder', 'cameraOpener'   tests: @() serials and @(serial) cam,
+    %              for "Find cameras" and the Camera list instead of the real ones
+    %
+    % The camera: "Find cameras" reads which cameras are connected; none open
+    % (none when the window opened, or the camera was lost) and one found =
+    % it is opened, several = pick one in the Camera list. A camera that stops
+    % sending pictures (unplugged) is let go: the live picture stops and says
+    % so, until "Find cameras" opens one again.
 
     properties (Constant)
         FPS_MAX = 20                    % the "Live" box goes up to this (the screen takes at most 20 /s: drawnow limitrate)
@@ -61,10 +69,15 @@ classdef Window < handle
         outDir = ''
         ownCam = false
         camChoice = false               % true: the window opened the real camera itself (the Camera list offers the others)
+        camFinder = []                  % tests: @() serials, instead of ThorlabsCamera.list
+        camOpener = []                  % tests: @(serial) a ThorlabsCamera, instead of opening the real one
         switchingCam = false            % another camera is being opened: no live pictures meanwhile
         oldOnSpot = []
         tDraw; tDrawnow; tCounters
         tSeen = []                      % tic of the last "camera sees" colour
+        chipsOn = false                 % the status bar shows step chips (the header's context is in them)
+        tHold = []                      % tic of a message that stays in the detail line a few seconds
+        tRun = []; tClock = []          % tic of START, of the last clock update
         img = []
         spotC = [NaN NaN]
         spotQ = []
@@ -81,9 +94,15 @@ classdef Window < handle
         ROUTINES = {'align', 'axis', 'check', 'steps', 'greenOnRed', 'centre', 'record'}
         ROUTINE_LABELS = {'Align (x and y rounds)', 'One axis', 'Check (nothing changes)', ...
             'Brightness steps', 'Green onto red', 'Centre the spot', 'Recording test'}
-        RUNBAR = {'routine', 'pair', 'axes', 'scan', 'edgeDrop', 'doneFrac', 'maxRounds', 'ask', 'greenFirst', 'greenAfter', 'save'}
-        C_IDLE = [0.95 0.95 0.95]; C_RUN = [0.90 0.94 1.00]; C_ASK = [1.00 0.95 0.82]
-        C_OK = [0.88 0.96 0.89]; C_BAD = [1.00 0.90 0.89]
+        RUNBAR = {'routine', 'pair', 'axes', 'scan', 'edgeDrop', 'doneFrac', 'maxRounds', 'ask', 'walk', 'greenFirst', ...
+            'greenAfter', 'save'}
+        C_IDLE = [0.95 0.95 0.95]; C_RUN = [0.92 0.95 1.00]; C_ASK = [1.00 0.95 0.82]
+        C_OK = [0.88 0.96 0.89]; C_BAD = [1.00 0.90 0.89]; C_WALK = [1.00 0.92 0.82]
+        % the step chips of the status bar
+        N_CHIPS = 6
+        K_ROUND = [0.25 0.25 0.25]; K_FAR = [0.20 0.36 0.75]; K_NEAR = [0.00 0.50 0.45]
+        K_WALK = [0.86 0.43 0.04]; K_OTHER = [0.35 0.35 0.45]
+        INK = [0.10 0.10 0.10]; INK2 = [0.38 0.38 0.38]
     end
 
     methods
@@ -98,8 +117,12 @@ classdef Window < handle
             p.addParameter('outDir', '');
             p.addParameter('logDir', 'C:\lab');
             p.addParameter('liveFps', []);
+            p.addParameter('cameraFinder', []);
+            p.addParameter('cameraOpener', []);
             p.parse(varargin{:});
             a = p.Results;
+            obj.camFinder = a.cameraFinder;
+            obj.camOpener = a.cameraOpener;
             if isempty(a.liveFps)
                 try, a.liveFps = getpref('stedGui', 'liveFps', 10); catch, a.liveFps = 10; end
             end
@@ -163,6 +186,15 @@ classdef Window < handle
             enabled = strcmp(obj.ui.camSel.Enable, 'on');
         end
 
+        function pressFindCameras(obj)
+            obj.findCameras();
+        end
+
+        function tf = hasCamera(obj)
+            % a camera is open (tests)
+            tf = ~isempty(obj.cam) && isvalid(obj.cam);
+        end
+
         function p = laserPicked(obj)
             % the Laser list's value ('sted' / 'green'; tests)
             p = obj.ui.pair.Value;
@@ -178,6 +210,7 @@ classdef Window < handle
                 case 'doneFrac', obj.ui.done.Value = 100 * value;
                 case 'maxRounds', obj.ui.rounds.Value = value;
                 case 'ask', obj.ui.ask.Value = value;
+                case 'walk', obj.ui.walk.Value = value;
                 case 'greenFirst', obj.ui.greenFirst.Value = value;
                 case 'greenAfter', obj.ui.greenAfter.Value = value;
                 case 'save', obj.ui.save.Value = value;
@@ -263,15 +296,120 @@ classdef Window < handle
         % what the engine (stedgui.Aligner) calls
         % =====================================================================
         function say(obj, header, lines, colour)
+            % header: 'CONTEXT  |  action' (with step chips shown only the
+            % action: the chips say the context). lines: the explanation -
+            % in the tooltip and, for a question, an error, the result or a
+            % change of method, in the detail line. colour: an RGB, or
+            % 'ask' / 'alert' / 'info' / 'walk' / 'run'.
             if ischar(lines), lines = {lines}; end
-            obj.ui.header.Text = header;
-            obj.ui.detail.Text = strjoin(lines, newline);
-            if nargin >= 4, obj.setStatusColour(colour); end
+            lines = lines(~cellfun(@isempty, lines));
+            show = false;
+            if nargin >= 4
+                if ischar(colour)
+                    switch colour
+                        case 'ask',   obj.setStatusColour(obj.C_ASK);
+                        case 'alert', obj.setStatusColour(obj.C_BAD);
+                        case 'walk',  obj.setStatusColour(obj.C_WALK);
+                        case 'run',   obj.setStatusColour(obj.C_RUN);
+                    end
+                    show = true;
+                else
+                    obj.setStatusColour(colour);
+                    show = ~isequal(colour, obj.C_RUN);
+                end
+            end
+            txt = header;
+            if obj.chipsOn && (~show || (nargin >= 4 && ischar(colour) && any(strcmp(colour, {'info', 'walk', 'run'}))))
+                parts = strsplit(header, '  |  ');
+                if numel(parts) > 1, txt = strjoin(parts(2:end), '  ·  '); end
+            end
+            obj.ui.header.Text = txt;
+            obj.ui.header.Tooltip = strjoin([{header}, lines], newline);
+            if show
+                obj.ui.detail.Text = strjoin(lines(1:min(end, 3)), newline);
+                obj.ui.detail.FontColor = obj.INK;
+                obj.ui.detail.Tooltip = strjoin(lines, newline);
+                obj.tHold = tic;
+            elseif isempty(obj.tHold) || toc(obj.tHold) > 4
+                obj.ui.detail.Text = '';
+                obj.ui.detail.FontColor = obj.INK2;
+            end
             drawnow limitrate;
         end
 
-        function stage(obj, txt)
-            obj.ui.stage.Text = txt;
+        function stage(obj, txt, force)
+            % the live detail (small, grey) - not over a message that has to
+            % stay (unless force: STOP, Finish round)
+            if nargin < 3, force = false; end
+            if ~force && ~isempty(obj.tHold) && toc(obj.tHold) <= 4, return; end
+            if force, obj.tHold = tic; end
+            obj.ui.detail.Text = txt;
+            obj.ui.detail.FontColor = obj.INK2;
+            obj.ui.detail.Tooltip = txt;
+        end
+
+        function showSteps(obj, S)
+            % The step chips. S: round, maxRounds (round chip; NaN = none),
+            % labels, kinds ('far' / 'near' / 'walk' / 'other'), current
+            % (index, 0 = none), done (logical). [] = no chips.
+            ch = obj.ui.chip;
+            cw = [repmat({0}, 1, obj.N_CHIPS), {'1x', 70}];
+            set(ch, 'Visible', 'off');
+            if isempty(S)
+                obj.chipsOn = false;
+                obj.ui.chipGrid.ColumnWidth = cw;
+                return
+            end
+            items = {}; kinds = {}; state = {};
+            if isfinite(S.round)
+                items{end + 1} = sprintf('ROUND %d / %d', S.round, S.maxRounds); kinds{end + 1} = 'round'; state{end + 1} = 'now';
+            end
+            for k = 1:numel(S.labels)
+                items{end + 1} = S.labels{k}; kinds{end + 1} = S.kinds{k}; %#ok<AGROW>
+                if k == S.current, state{end + 1} = 'now'; %#ok<AGROW>
+                elseif S.done(k), state{end + 1} = 'done'; %#ok<AGROW>
+                else, state{end + 1} = 'todo'; %#ok<AGROW>
+                end
+            end
+            n = min(numel(items), obj.N_CHIPS);
+            for k = 1:n
+                col = obj.kindColour(kinds{k});
+                switch state{k}
+                    case 'now'
+                        t = items{k}; if ~strcmp(kinds{k}, 'round'), t = [char(9654) '  ' t]; end
+                        set(ch(k), 'Text', t, 'BackgroundColor', col, 'FontColor', [1 1 1], 'FontWeight', 'bold');
+                    case 'done'
+                        set(ch(k), 'Text', [char(10003) '  ' items{k}], 'BackgroundColor', col + (1 - col) * 0.78, ...
+                            'FontColor', col * 0.85, 'FontWeight', 'normal');
+                    otherwise
+                        set(ch(k), 'Text', items{k}, 'BackgroundColor', [0.97 0.97 0.97], 'FontColor', [0.55 0.55 0.55], ...
+                            'FontWeight', 'normal');
+                end
+                ch(k).Visible = 'on';
+                cw{k} = max(96, round(7.3 * numel(ch(k).Text)) + 26);
+            end
+            obj.ui.chipGrid.ColumnWidth = cw;
+            obj.chipsOn = true;
+            cur = find(strcmp(state, 'now') & ~strcmp(kinds, 'round'), 1);
+            if isempty(cur), obj.ui.header.FontColor = obj.INK;
+            else, obj.ui.header.FontColor = 0.8 * obj.kindColour(kinds{cur});
+            end
+            drawnow limitrate;
+        end
+
+        function walkStart(obj, info)
+            obj.graphs.walkStart(info);
+            drawnow limitrate;
+        end
+
+        function walkPoints(obj, W)
+            obj.graphs.walkPoints(W);
+            drawnow limitrate;
+        end
+
+        function walkEnd(obj, W)
+            obj.graphs.walkEnd(W);
+            drawnow limitrate;
         end
 
         function logLine(obj, line)
@@ -399,18 +537,32 @@ classdef Window < handle
                 'BackgroundColor', obj.fig.Color);
 
             % ---- status bar ----
+            % row 1: the steps of the round (chips: far = blue, near = teal,
+            %        walk = orange; the one running is filled) and the run clock
+            % row 2: what is happening now (short, bold)
+            % row 3: the live detail (small, grey); for a question, an error or
+            %        the result: the message itself (the full text is in the
+            %        tooltip and the Log tab)
             sb = uigridlayout(g, [1 4], 'ColumnWidth', {'1x', 0, 140, 170}, 'Padding', [12 6 8 6], 'ColumnSpacing', 10);
             obj.ui.sb = sb;
-            % what is happening (bold) and the step now (small, right), the details below
-            st = uigridlayout(sb, [2 2], 'RowHeight', {26, '1x'}, 'ColumnWidth', {'1x', '0.8x'}, 'Padding', 0, ...
-                'RowSpacing', 2, 'BackgroundColor', sb.BackgroundColor);
+            st = uigridlayout(sb, [3 1], 'RowHeight', {26, 26, '1x'}, 'Padding', 0, 'RowSpacing', 3, ...
+                'BackgroundColor', sb.BackgroundColor);
             obj.ui.stGrid = st;
-            obj.ui.header = uilabel(st, 'Text', '', 'FontSize', 17, 'FontWeight', 'bold', 'FontColor', [0.1 0.1 0.1]);
-            obj.ui.stage = uilabel(st, 'Text', '', 'FontSize', 12, 'FontAngle', 'italic', 'FontColor', [0.35 0.35 0.35], ...
-                'HorizontalAlignment', 'right');
-            obj.ui.detail = uilabel(st, 'Text', '', 'FontSize', 13, 'WordWrap', 'on', 'VerticalAlignment', 'top', ...
-                'FontColor', [0.1 0.1 0.1]);
-            obj.ui.detail.Layout.Column = [1 2];
+            cw = [repmat({0}, 1, obj.N_CHIPS), {'1x', 70}];
+            ch = uigridlayout(st, [1 obj.N_CHIPS + 2], 'ColumnWidth', cw, 'Padding', 0, 'ColumnSpacing', 6, ...
+                'BackgroundColor', sb.BackgroundColor);
+            obj.ui.chipGrid = ch;
+            obj.ui.chip = gobjects(1, obj.N_CHIPS);
+            for k = 1:obj.N_CHIPS
+                obj.ui.chip(k) = uilabel(ch, 'Text', '', 'FontSize', 12, 'FontWeight', 'bold', ...
+                    'HorizontalAlignment', 'center', 'Visible', 'off');
+            end
+            uilabel(ch, 'Text', '');
+            obj.ui.clock = uilabel(ch, 'Text', '', 'FontSize', 12, 'FontColor', [0.45 0.45 0.45], ...
+                'HorizontalAlignment', 'right', 'Tooltip', 'Time since START');
+            obj.ui.header = uilabel(st, 'Text', '', 'FontSize', 16, 'FontWeight', 'bold', 'FontColor', obj.INK);
+            obj.ui.detail = uilabel(st, 'Text', '', 'FontSize', 12, 'WordWrap', 'on', 'VerticalAlignment', 'top', ...
+                'FontColor', obj.INK2);
             qb = uigridlayout(sb, [2 1], 'Padding', 0, 'RowSpacing', 6, 'BackgroundColor', sb.BackgroundColor);
             obj.ui.qGrid = qb;
             obj.ui.q = gobjects(1, 2);
@@ -426,7 +578,7 @@ classdef Window < handle
                 'Tooltip', 'Stops every mirror at once; a run ends where it is', 'ButtonPushedFcn', @(~, ~) obj.onStop());
 
             % ---- run bar ----
-            w = {54, 190, 44, 175, 36, 76, 36, 104, 54, 60, 62, 92, 58, 70, 50, 56, 82, 100, 116, 52, '1x', 130, 104};
+            w = {54, 170, 44, 160, 36, 76, 36, 104, 50, 60, 58, 86, 58, 64, 48, 56, 82, 58, 96, 110, 52, '1x', 110, 96};
             rb = uigridlayout(g, [1 numel(w)], 'ColumnWidth', w, 'Padding', [8 4 8 4], 'ColumnSpacing', 4, ...
                 'BackgroundColor', [1 1 1]);
             obj.ui.rb = rb;
@@ -440,7 +592,8 @@ classdef Window < handle
             uilabel(rb, 'Text', 'Axes', 'HorizontalAlignment', 'right');
             obj.ui.axes = uidropdown(rb, 'Items', {'x and y', 'x', 'y'}, 'ItemsData', {'xy', 'x', 'y'});
             scanTip = ['In steps: a move, a picture, the next move. Continuous: one move per pass, every camera ' ...
-                'picture recorded, the mirror stopped at the edge (try the Recording test first). Kept until changed.'];
+                'picture recorded, the mirror stopped at the edge (try the Recording test first); the near mirror ' ...
+                'centres the same way: one move past the centre, then back. Kept until changed.'];
             uilabel(rb, 'Text', 'Scan', 'HorizontalAlignment', 'right', 'Tooltip', scanTip);
             obj.ui.scan = uidropdown(rb, 'Items', {'in steps', 'continuous'}, 'ItemsData', {'steps', 'continuous'}, ...
                 'Tooltip', scanTip);
@@ -456,6 +609,11 @@ classdef Window < handle
             obj.ui.rounds = uispinner(rb, 'Value', 20, 'Limits', [1 100], 'Step', 1, 'RoundFractionalValues', 'on', ...
                 'Tooltip', 'At most this many rounds');
             obj.ui.ask = uicheckbox(rb, 'Text', 'Ask first', 'Tooltip', 'Ask before the far mirror goes to the middle');
+            obj.ui.walk = uicheckbox(rb, 'Text', 'Walk', 'Value', false, 'Tooltip', ['When the rounds close in too slowly ' ...
+                'on an axis (far one way, near back, round after round), the far and near mirror of that axis move ' ...
+                'together towards more light (in turns), until it stops getting brighter; then the rounds go on. ' ...
+                'Kept until changed.'], 'ValueChangedFcn', @(~, ~) obj.onWalkPick());
+            try, obj.ui.walk.Value = logical(getpref('stedGui', 'walk', false)); catch, end
             try, obj.ui.scan.Value = getpref('stedGui', 'scan', 'steps'); catch, end
             obj.ui.scan.ValueChangedFcn = @(~, ~) obj.onScanPick();
             obj.ui.greenFirst = uicheckbox(rb, 'Text', 'Green check', 'Value', true, ...
@@ -508,7 +666,7 @@ classdef Window < handle
             obj.ui.camInfo = text(ax, 0.012, 0.988, 'No camera', 'Units', 'normalized', 'VerticalAlignment', 'top', ...
                 'FontSize', 12, 'Color', [1 1 1], 'BackgroundColor', [0 0 0], 'Margin', 3, 'Interpreter', 'none');
             % row 1: which camera, zoom, live rate, pause; row 2: exposure
-            r = uigridlayout(cgr, [1 9], 'ColumnWidth', {50, 110, 38, 96, '1x', 28, 52, 64, 56}, ...
+            r = uigridlayout(cgr, [1 10], 'ColumnWidth', {50, 110, 96, 38, 96, '1x', 28, 52, 64, 56}, ...
                 'Padding', 0, 'ColumnSpacing', 5, 'BackgroundColor', [1 1 1]);
             r.Layout.Row = 1;
             r2 = uigridlayout(cgr, [1 6], 'ColumnWidth', {56, 56, 18, 66, 106, '1x'}, ...
@@ -519,6 +677,9 @@ classdef Window < handle
             uilabel(r, 'Text', 'Camera', 'Tooltip', camTip);
             obj.ui.camSel = uidropdown(r, 'Items', {'none'}, 'ItemsData', {''}, 'Tooltip', camTip, ...
                 'DropDownOpeningFcn', @(~, ~) obj.fillCameraList(), 'ValueChangedFcn', @(~, ~) obj.onCameraPick());
+            obj.ui.find = uibutton(r, 'Text', 'Find cameras', 'ButtonPushedFcn', @(~, ~) obj.findCameras(), ...
+                'Tooltip', ['Reads which cameras are connected (a camera plugged in later, a second one). No camera ' ...
+                'open: one found is opened at once; several: pick one in the Camera list.']);
             uilabel(r, 'Text', 'Zoom');
             pm = char(177);
             obj.ui.zoom = uidropdown(r, 'Items', {[pm '40 px'], [pm '80 px'], [pm '160 px'], [pm '320 px'], ...
@@ -639,7 +800,7 @@ classdef Window < handle
             if exist('ThorlabsCamera', 'class') ~= 8
                 addpath(fullfile(fileparts(fileparts(fileparts(mfilename('fullpath')))), 'Camera'));
             end
-            obj.camChoice = isempty(c);
+            obj.camChoice = isempty(c) || ~isempty(obj.camFinder);
             try
                 if isa(c, 'ThorlabsCamera')
                     obj.cam = c;
@@ -653,9 +814,94 @@ classdef Window < handle
                 obj.attachCamera();
             catch err
                 obj.cam = [];
-                obj.ui.camInfo.String = ['No camera: ' err.message];
+                obj.noCameraText(['No camera: ' err.message]);
                 obj.log('Camera not opened: %s', err.message);
             end
+            obj.fillCameraList();
+        end
+
+        function noCameraText(obj, msg)
+            % the camera picture says why there is none and what to do
+            if obj.camChoice
+                msg = sprintf('%s\nPlug the camera in (close ThorCam), then press "Find cameras".', msg);
+            end
+            obj.ui.camInfo.String = msg;
+            set(obj.ui.img, 'CData', zeros(2, 2, 3, 'uint8'));
+            set([obj.ui.spot obj.ui.path], 'XData', NaN, 'YData', NaN);
+        end
+
+        function L = listCameras(obj)
+            % the serial numbers of the cameras connected now
+            L = {};
+            try
+                if ~isempty(obj.camFinder), L = obj.camFinder(); else, L = ThorlabsCamera.list(); end
+            catch err
+                obj.log('Cameras could not be listed: %s', err.message);
+            end
+            L = cellstr(L);
+            L = L(~cellfun(@isempty, L));
+            L = L(:)';
+        end
+
+        function findCameras(obj)
+            % "Find cameras": reads the cameras connected into the Camera
+            % list; with none open, one found is opened at once
+            if obj.busy || ~obj.camChoice, return; end
+            obj.ui.find.Enable = 'off';                   % (on again in fillCameraList)
+            drawnow limitrate;
+            L = obj.listCameras();
+            haveCam = ~isempty(obj.cam) && isvalid(obj.cam);
+            obj.fillCameraList(L);
+            if isempty(L)
+                obj.log('Find cameras: none found');
+                if ~haveCam, obj.noCameraText('No camera found (is its USB cable in? Is ThorCam closed?)'); end
+            elseif ~haveCam && isscalar(L)
+                obj.log('Find cameras: %s found, opening it', L{1});
+                obj.openSerial(L{1});
+            elseif ~haveCam
+                obj.log('Find cameras: %d found (%s): pick one in the Camera list', numel(L), strjoin(L, ', '));
+                obj.noCameraText(sprintf('%d cameras found (%s): pick one in the Camera list.', numel(L), strjoin(L, ', ')));
+            else
+                obj.log('Find cameras: %s (using %s; pick another in the Camera list to change)', strjoin(L, ', '), obj.cam.serial);
+            end
+        end
+
+        function loseCamera(obj, msg)
+            % the camera stopped sending pictures (unplugged, ...): let it go,
+            % the live picture stops and says so, until "Find cameras"
+            if isempty(obj.cam), return; end
+            serial = obj.cam.serial;
+            obj.log('Camera %s lost: %s. The live picture stops (Find cameras to open one again)', serial, msg);
+            try, obj.releaseCamera(); catch, end
+            obj.cam = []; obj.img = []; obj.spotC = [NaN NaN]; obj.spotQ = [];
+            obj.noCameraText(sprintf('Camera %s lost: %s', serial, msg));
+            obj.fillCameraList({});
+        end
+
+        function openSerial(obj, s)
+            % the camera s opened (first, the camera library stays open
+            % meanwhile), then the old one let go
+            obj.switchingCam = true;
+            back = onCleanup(@() obj.endSwitch()); %#ok<NASGU>
+            obj.ui.camInfo.String = sprintf('Opening camera %s ...', s);
+            drawnow limitrate;
+            try
+                if ~isempty(obj.camOpener)
+                    newCam = obj.camOpener(s);
+                else
+                    newCam = ThorlabsCamera(struct('serial', s, 'exposure_ms', obj.EXPOSURE_START_MS));
+                end
+            catch err
+                obj.alert(sprintf('Camera %s could not be opened: %s', s, err.message));
+                obj.log('Camera %s not opened: %s', s, err.message);
+                if isempty(obj.cam), obj.noCameraText(sprintf('Camera %s could not be opened: %s', s, err.message)); end
+                obj.fillCameraList();
+                return
+            end
+            obj.releaseCamera();
+            obj.cam = newCam;
+            obj.ownCam = isempty(obj.camOpener);            % (a test's camera stays the test's)
+            obj.attachCamera();
             obj.fillCameraList();
         end
 
@@ -685,27 +931,32 @@ classdef Window < handle
             obj.streaming = false;
             obj.log('Camera %s (%d x %d px), target = the sensor centre (%.1f, %.1f)', obj.cam.serial, ...
                 obj.cam.width, obj.cam.height, obj.target);
-            if obj.camChoice, try, setpref('stedGui', 'camera', obj.cam.serial); catch, end, end
+            if obj.camChoice && ~obj.cam.isDummy, try, setpref('stedGui', 'camera', obj.cam.serial); catch, end, end
         end
 
-        function fillCameraList(obj)
-            % the Camera list: the cameras connected (read again each time
-            % it opens), the one in use picked
+        function fillCameraList(obj, L)
+            % the Camera list: the cameras connected (L, or read now: also
+            % each time the list opens), the one in use picked
             dd = obj.ui.camSel;
             cur = '';
             if ~isempty(obj.cam) && isvalid(obj.cam), cur = obj.cam.serial; end
-            L = {};
-            if obj.camChoice
-                try, L = ThorlabsCamera.list(); catch, end
+            if nargin < 2
+                L = {};
+                if obj.camChoice, L = obj.listCameras(); end
             end
             if ~isempty(cur) && ~any(strcmp(L, cur)), L = [{cur} L]; end
             if isempty(cur)
-                dd.Items = [{'none open'} L]; dd.ItemsData = [{''} L]; dd.Value = '';
+                if isempty(L), first = 'none: Find cameras'; else, first = 'none: pick one'; end
+                dd.Items = [{first} L]; dd.ItemsData = [{''} L]; dd.Value = '';
             else
                 dd.Items = L; dd.ItemsData = L; dd.Value = cur;
             end
-            dd.Enable = ifelse(obj.camChoice && ~obj.busy, 'on', 'off');   % on with one camera too: opening it reads the list again
-            if ~obj.camChoice, dd.Tooltip = 'The camera given when the window was opened'; end
+            on = ifelse(obj.camChoice && ~obj.busy, 'on', 'off');      % on with one camera too: opening it reads the list again
+            dd.Enable = on; obj.ui.find.Enable = on;
+            if ~obj.camChoice
+                dd.Tooltip = 'The camera given when the window was opened';
+                obj.ui.find.Tooltip = 'The camera was given when the window was opened';
+            end
         end
 
         function onCameraPick(obj)
@@ -713,23 +964,7 @@ classdef Window < handle
             % library stays open meanwhile), then the old one is let go
             s = obj.ui.camSel.Value;
             if obj.busy || isempty(s) || (~isempty(obj.cam) && isvalid(obj.cam) && strcmp(s, obj.cam.serial)), return; end
-            obj.switchingCam = true;
-            back = onCleanup(@() obj.endSwitch()); %#ok<NASGU>
-            obj.ui.camInfo.String = sprintf('Opening camera %s ...', s);
-            drawnow limitrate;
-            try
-                newCam = ThorlabsCamera(struct('serial', s, 'exposure_ms', obj.EXPOSURE_START_MS));
-            catch err
-                obj.alert(sprintf('Camera %s could not be opened: %s', s, err.message));
-                obj.log('Camera %s not opened: %s', s, err.message);
-                obj.fillCameraList();
-                return
-            end
-            obj.releaseCamera();
-            obj.cam = newCam;
-            obj.ownCam = true;
-            obj.attachCamera();
-            obj.fillCameraList();
+            obj.openSerial(s);
         end
 
         function endSwitch(obj)
@@ -763,6 +998,7 @@ classdef Window < handle
                 obj.tCounters = tic;
                 obj.mirrors.counters();
             end
+            if obj.busy, obj.showClock(); end
         end
 
         function redraw(obj)
@@ -770,7 +1006,7 @@ classdef Window < handle
             % the spot nears its edge) or the whole sensor; 2x2 pixels -> one
             % colour pixel, square-root scale
             im = obj.img;
-            if isempty(im), return; end
+            if isempty(im) || isempty(obj.cam), return; end
             [h, w] = size(im);
             c = obj.spotC;
             good = obj.located(obj.spotQ, c);
@@ -869,7 +1105,12 @@ classdef Window < handle
                     obj.cam.freeStale();
                 end
                 obj.tInUse = [];
-                obj.cam.streamStart(4);
+                try
+                    obj.cam.streamStart(4);
+                catch err
+                    obj.cameraFailed(err);
+                    return
+                end
                 obj.streaming = true;
                 obj.skipFrames = 1;
             end
@@ -877,8 +1118,7 @@ classdef Window < handle
             try
                 [img, info] = obj.cam.streamNext(true);   % the newest frame (older ones waiting: dropped unread)
             catch err
-                obj.stopStream();
-                obj.ui.camInfo.String = ['Camera: ' err.message];
+                obj.cameraFailed(err);
                 return
             end
             tGrab = toc(t0);
@@ -918,8 +1158,25 @@ classdef Window < handle
             end
         end
 
+        function cameraFailed(obj, err)
+            % a live picture failed: busy (another part uses the camera) =
+            % try again next time; else the camera is gone (ThorlabsCamera
+            % already restarted it twice before giving up): let it go
+            if strcmp(err.identifier, 'ThorlabsCamera:busy'), return; end
+            if stedgui.Window.isCameraError(err)
+                obj.loseCamera(firstLine(err.message));
+            else                                      % something else went wrong: say it, try again next time
+                obj.stopStream();
+                obj.ui.camInfo.String = ['Camera: ' firstLine(err.message)];
+            end
+        end
+
         function img = freshPicture(obj)
-            % a picture taken now (for the colour check before a move)
+            % a picture taken now (for the colour check before a move; not
+            % an older live one: the laser may just have been switched). Two
+            % readers restarting the camera at once crashed MATLAB on 29 Dec:
+            % ThorlabsCamera now lets no button or timer in while it waits,
+            % and a second reader gets an error (the check is then skipped).
             if obj.streaming
                 for k = 1:4                           % (not one from before an exposure change)
                     [img, info] = obj.cam.streamNext(true);
@@ -1062,7 +1319,10 @@ classdef Window < handle
         function res = runRoutine(obj, changes)
             res = [];
             if obj.busy, return; end
-            if isempty(obj.cam), obj.alert('No camera: nothing can run.'); return; end
+            if isempty(obj.cam)
+                obj.alert('No camera: nothing can run. Plug the camera in and press "Find cameras" (above the camera picture).');
+                return
+            end
             if ~obj.mirrors.ready(), obj.alert('The mirrors are not connected (Mirrors tab: Connect).'); return; end
             o = obj.collectSettings();
             fn = fieldnames(changes);
@@ -1076,15 +1336,21 @@ classdef Window < handle
             obj.setRunning(true);
             obj.graphs.reset(routine, o);
             obj.path = zeros(0, 2);
+            obj.tRun = tic; obj.tClock = []; obj.tHold = [];
+            obj.ui.clock.Text = '0:00';
+            obj.showSteps(struct('round', NaN, 'maxRounds', NaN, 'labels', {{obj.routineLabel()}}, ...
+                'kinds', {{'other'}}, 'current', 1, 'done', false));
             obj.say(sprintf('STARTING  |  %s', obj.routineLabel()), {sprintf('%s walks, %s re-centres.', farName, nearName)}, obj.C_RUN);
             obj.log('%s started (%s): %s at %s, %s at %s', obj.routineLabel(), o.pair, farName, ...
                 mat2str(PiezoMirrors.get(farName).getPosition()), nearName, mat2str(PiezoMirrors.get(nearName).getPosition()));
+            camErr = [];
             try
                 A = stedgui.Aligner(obj.cam, obj, o, obj.target, obj.lasers);
                 res = A.run(routine);
                 obj.lastResult = res;
                 if ~isempty(res.runDir), obj.log('Saved in %s', res.runDir); end
             catch err
+                if stedgui.Window.isCameraError(err), camErr = err; end   % the camera failed: let go of it after the run
                 obj.stopMirrors();
                 where = '';
                 if ~isempty(err.stack), where = sprintf(' (%s, line %d)', err.stack(1).name, err.stack(1).line); end
@@ -1097,9 +1363,11 @@ classdef Window < handle
                 try, obj.log('%s: done, at %s', nm{1}, mat2str(PiezoMirrors.get(nm{1}).getPosition())); catch, end
             end
             obj.busy = false;
+            obj.tClock = []; obj.showClock(); obj.tRun = [];
             obj.runTarget = [];
             obj.setRunning(false);
             obj.mirrors.counters();
+            if ~isempty(camErr), obj.loseCamera(firstLine(camErr.message)); end
             if obj.closeAfterRun, obj.onClose(); end
         end
 
@@ -1115,6 +1383,7 @@ classdef Window < handle
             o.doneFrac = obj.ui.done.Value / 100;
             o.maxRounds = obj.ui.rounds.Value;
             o.ask = obj.ui.ask.Value;
+            o.walk = obj.ui.walk.Value;
             o.greenFirst = obj.ui.greenFirst.Value && strcmp(o.pair, 'sted');
             o.greenAfter = obj.ui.greenAfter.Value && strcmp(o.pair, 'sted');
             o.save = obj.ui.save.Value;
@@ -1124,8 +1393,8 @@ classdef Window < handle
         function setRunning(obj, tf)
             on = ifelse(tf, 'off', 'on');
             set([obj.ui.routine obj.ui.pair obj.ui.axes obj.ui.scan obj.ui.edge obj.ui.done obj.ui.rounds obj.ui.ask ...
-                obj.ui.greenFirst obj.ui.greenAfter obj.ui.save obj.ui.start obj.ui.autoNow obj.ui.expo obj.ui.set], 'Enable', on);
-            obj.ui.camSel.Enable = ifelse(~tf && obj.camChoice, 'on', 'off');
+                obj.ui.walk obj.ui.greenFirst obj.ui.greenAfter obj.ui.save obj.ui.start obj.ui.autoNow obj.ui.expo obj.ui.set], 'Enable', on);
+            set([obj.ui.camSel obj.ui.find], 'Enable', ifelse(~tf && obj.camChoice, 'on', 'off'));
             obj.ui.finish.Enable = ifelse(tf, 'on', 'off');
             obj.mirrors.setBusy(tf);
             if ~tf, obj.onRoutine(true); end
@@ -1134,7 +1403,7 @@ classdef Window < handle
         function onStop(obj)
             if obj.busy
                 obj.stopFlag = 'now';
-                obj.stage('STOP pressed: stopping ...');
+                obj.stage('STOP pressed: stopping ...', true);
             end
             obj.stopMirrors();
             obj.log('STOP pressed');
@@ -1144,7 +1413,7 @@ classdef Window < handle
             if obj.busy && isempty(obj.stopFlag)
                 obj.stopFlag = 'finish';
                 obj.ui.finish.Enable = 'off';
-                obj.stage('Finish round pressed: the run ends after this round');
+                obj.stage('Finish round pressed: the run ends after this round', true);
                 obj.log('Finish round pressed');
             end
         end
@@ -1171,7 +1440,29 @@ classdef Window < handle
         end
 
         function setStatusColour(obj, c)
-            set([obj.ui.sb obj.ui.stGrid obj.ui.qGrid], 'BackgroundColor', c);
+            set([obj.ui.sb obj.ui.stGrid obj.ui.qGrid obj.ui.chipGrid], 'BackgroundColor', c);
+        end
+
+        function c = kindColour(obj, kind)
+            switch kind
+                case 'round', c = obj.K_ROUND;
+                case 'far',   c = obj.K_FAR;
+                case 'near',  c = obj.K_NEAR;
+                case 'walk',  c = obj.K_WALK;
+                otherwise,    c = obj.K_OTHER;
+            end
+        end
+
+        function showClock(obj)
+            % the time since START (right of the chips), once a second
+            if isempty(obj.tRun) || (~isempty(obj.tClock) && toc(obj.tClock) < 1), return; end
+            obj.tClock = tic;
+            s = round(toc(obj.tRun));
+            obj.ui.clock.Text = sprintf('%d:%02d', floor(s / 60), mod(s, 60));
+        end
+
+        function onWalkPick(obj)
+            try, setpref('stedGui', 'walk', obj.ui.walk.Value); catch, end
         end
 
         function onClose(obj)
@@ -1224,7 +1515,8 @@ classdef Window < handle
             en = @(h, tf) set(h, 'Enable', ifelse(tf, 'on', 'off'));
             en(obj.ui.pair, ~strcmp(r, 'greenOnRed'));
             en(obj.ui.axes, ~any(strcmp(r, {'centre', 'greenOnRed'})));
-            en(obj.ui.scan, ~any(strcmp(r, {'centre', 'record'})));   % (the scan choice stays as picked)
+            en(obj.ui.scan, ~strcmp(r, 'record'));       % (the scan choice stays as picked; centre: how the near mirror moves)
+            en(obj.ui.walk, any(strcmp(r, {'align', 'axis', 'greenOnRed'})));   % (stays as picked)
             en(obj.ui.edge, ~any(strcmp(r, {'centre', 'record'})));
             en(obj.ui.done, any(strcmp(r, {'align', 'check'})));
             en(obj.ui.rounds, any(strcmp(r, {'align', 'axis', 'greenOnRed'})));
@@ -1305,6 +1597,13 @@ classdef Window < handle
     end
 
     methods (Static, Access = private)
+        function tf = isCameraError(err)
+            % the camera itself failed (no frames after two restarts, the
+            % camera library's own errors), not "busy" or a bug elsewhere
+            tf = (startsWith(err.identifier, 'ThorlabsCamera:') && ~any(strcmp(err.identifier, {'ThorlabsCamera:busy', 'ThorlabsCamera:stream'}))) || ...
+                contains(err.message, 'TLCamera') || isa(err, 'NET.NetException');
+        end
+
         function tf = located(q, c)
             tf = ~isempty(q) && (q.ok || startsWith(q.msg, 'saturated')) && all(isfinite(c));
         end
@@ -1339,4 +1638,8 @@ end
 
 function v = ifelse(c, a, b)
 if c, v = a; else, v = b; end
+end
+
+function s = firstLine(msg)
+s = strtrim(strtok(char(msg), newline));
 end
